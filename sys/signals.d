@@ -14,6 +14,8 @@
 module ae.sys.signals;
 version(Posix):
 
+import core.atomic : MemoryOrder, atomicLoad, atomicStore;
+
 import std.exception;
 
 public import core.sys.posix.signal;
@@ -99,13 +101,35 @@ private:
 
 enum SIGMAX = 100;
 
+/// A snapshot of the handlers registered for one signal.
+/// Never modified after being published to `sighandle`.
+struct HandlerList
+{
+	const(SignalHandler)[] fns;
+}
+
+immutable HandlerList noHandlers;
+
 synchronized class HandlerSet
 {
 	alias T = SignalHandler;
 	private immutable int signum;
-	private T[] handlers;
+	/// The handlers which `sighandle` calls. Replaced as a whole
+	/// (by `publish`) and read with a single atomic load, so that
+	/// `sighandle` never takes a lock or sees a partially-built list,
+	/// even when it interrupts the thread which is updating it.
+	/// Superseded lists are left to the GC.
+	/// Invariant: `sighandle` is installed only while this is non-empty.
+	/// To uphold it, `sighandle` is installed after publishing a
+	/// non-empty list and uninstalled before publishing an empty one.
+	/// A signal that interrupts the updating thread, or whose dispatch
+	/// begins after the update, reaches a registered handler or the
+	/// original disposition. A signal already in flight on another
+	/// thread during last-handler removal or close may load the empty
+	/// list and be dropped.
+	private const(HandlerList)* list = &noHandlers;
 	/// The disposition which was in effect before `sighandle` was installed.
-	/// Valid while `handlers` is non-empty.
+	/// Valid while `sighandle` is installed.
 	private sigaction_t original;
 	/// Set during runtime shutdown, after which the set may no longer change.
 	private bool closed;
@@ -115,33 +139,43 @@ synchronized class HandlerSet
 	void add(T fn)
 	{
 		assert(!closed, "Signal handler registered after runtime shutdown");
-		if (handlers.length == 0)
+		auto old = current;
+		publish(new HandlerList(old.fns ~ fn));
+		if (old.fns.length == 0)
+		{
+			scope(failure) publish(old);
 			install();
-		handlers ~= cast(shared)fn;
+		}
 	}
 	void remove(T fn)
 	{
 		assert(!closed, "Signal handler unregistered after runtime shutdown");
-		foreach (i, lfn; handlers)
+		auto fns = current.fns;
+		foreach (i, lfn; fns)
 			if (lfn is fn)
 			{
-				handlers = handlers[0..i] ~ handlers[i+1..$];
-				if (handlers.length == 0)
+				auto rest = new HandlerList(fns[0..i] ~ fns[i+1..$]);
+				if (rest.fns.length == 0)
 					uninstall();
+				publish(rest);
 				return;
 			}
 		assert(false, "Handler not found");
 	}
 	/// Restore the original disposition if `sighandle` is installed.
 	/// Called during runtime shutdown, before the GC releases the
-	/// storage referenced by `handlers` and the delegate contexts.
+	/// storage referenced by `list` and the delegate contexts.
 	void close()
 	{
-		if (handlers.length)
+		if (current.fns.length)
 			uninstall();
+		publish(&noHandlers);
 		closed = true;
 	}
-	const(T)[] get() pure nothrow @nogc { return cast(const(T[]))handlers; }
+
+	/// Writers are serialized by the monitor, so they may read `list` directly.
+	private const(HandlerList)* current() { return cast(const(HandlerList)*)list; }
+	private void publish(const(HandlerList)* newList) { atomicStore!(MemoryOrder.rel)(list, cast(shared)newList); }
 
 	private void install()
 	{
@@ -168,11 +202,15 @@ shared static this() { foreach (signum, ref h; handlers) h = new shared HandlerS
 // `sighandle` while the delegates it dereferences are still alive.
 shared static ~this() { foreach (h; handlers) h.close(); }
 
+// Must be async-signal-safe: no locks, no GC allocation.
+// The loaded list stays alive while it is in use: the GC scans
+// the interrupted thread's stack (including this frame and the
+// kernel's signal frames) conservatively.
 extern(C) void sighandle(int signum) nothrow @system
 {
-	if (signum >= 0 && signum < handlers.length)
-		foreach (fn; handlers[signum].get())
-			fn();
+	auto list = cast(const(HandlerList)*)atomicLoad!(MemoryOrder.acq)(handlers[signum].list);
+	foreach (fn; list.fns)
+		fn();
 }
 
 // ***************************************************************************
@@ -207,6 +245,55 @@ debug(ae_unittest)
 			fflush(null);
 			_exit(1);
 		}
+	}
+}
+
+// `sighandle` calls every registered handler.
+debug(ae_unittest) unittest
+{
+	int calls1, calls2;
+	SignalHandler fn1 = { calls1++; }, fn2 = { calls2++; };
+
+	addSignalHandler(testSignal, fn1);
+	addSignalHandler(testSignal, fn2);
+	raise(testSignal);
+	assert(calls1 == 1 && calls2 == 1);
+
+	removeSignalHandler(testSignal, fn1);
+	raise(testSignal);
+	assert(calls1 == 1 && calls2 == 2);
+
+	removeSignalHandler(testSignal, fn2);
+}
+
+// Signals delivered to the thread which is changing the handler set
+// must only ever observe a consistent set.
+debug(ae_unittest) unittest
+{
+	import core.sys.posix.pthread : pthread_self;
+	import core.thread : Thread;
+	import core.time : MonoTime, msecs;
+
+	auto target = pthread_self();
+	shared bool done;
+	auto sender = new Thread({
+		while (!atomicLoad(done))
+			pthread_kill(target, testSignal);
+	}).start();
+	scope(exit)
+	{
+		atomicStore(done, true);
+		sender.join();
+	}
+
+	SignalHandler fn1 = {}, fn2 = {};
+	auto end = MonoTime.currTime + 200.msecs;
+	while (MonoTime.currTime < end)
+	{
+		addSignalHandler(testSignal, fn1);
+		addSignalHandler(testSignal, fn2);
+		removeSignalHandler(testSignal, fn1);
+		removeSignalHandler(testSignal, fn2);
 	}
 }
 
