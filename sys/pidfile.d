@@ -78,17 +78,32 @@ debug(ae_unittest) unittest
 		{
 			// Since locks are per-process, we cannot test lock failures within
 			// the same process. fork() is used to create a second process.
-			import core.sys.posix.sys.wait : wait;
+			import core.stdc.stdio : fprintf, stderr;
+			import core.sys.posix.sys.wait : waitpid;
 			import core.sys.posix.unistd : fork, _exit;
-			int child, status;
-			if ((child = fork()) == 0)
+			int child = fork();
+			errnoEnforce(child != -1, "fork");
+			if (child == 0)
 			{
-				code();
+				// The child must not return into the test runner,
+				// which would run the remaining tests in this process.
+				try
+					code();
+				catch (Throwable e)
+				{
+					fprintf(stderr, "%.*s(%zu): %.*s\n",
+						cast(int)e.file.length, e.file.ptr, e.line,
+						cast(int)e.msg.length, e.msg.ptr);
+					_exit(1);
+				}
 				_exit(0);
 			}
 			else
 			{
-				assert(wait(&status) != -1);
+				int status;
+				// Wait for this child specifically: another test may have
+				// left an unreaped child behind.
+				errnoEnforce(waitpid(child, &status, 0) == child, "waitpid");
 				assert(status == 0, "Fork crashed");
 			}
 		}
