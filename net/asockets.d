@@ -2761,9 +2761,12 @@ static if (eventLoopMechanism == EventLoopMechanism.iocp)
 				outBufferSize, inBufferSize, 0,
 				securityAttributes);
 			if (_pendingHandle == INVALID_HANDLE_VALUE)
+			{
+				immutable error = GetLastError();
 				throw new Exception(
 					"CreateNamedPipeW(" ~ pipeName ~ ") failed: "
-					~ GetLastError().to!string);
+					~ error.to!string);
+			}
 
 			auto port = socketManager.getIocpPort();
 			auto rc = CreateIoCompletionPort(_pendingHandle, port,
@@ -2869,10 +2872,11 @@ static if (eventLoopMechanism == EventLoopMechanism.iocp)
 					securityAttributes);
 				if (_pendingHandle == INVALID_HANDLE_VALUE)
 				{
+					immutable error = GetLastError();
 					_listening = false;
 					throw new Exception(
 						"CreateNamedPipeW(" ~ pipeName ~ ") failed: "
-						~ GetLastError().to!string);
+						~ error.to!string);
 				}
 				auto port = socketManager.getIocpPort();
 				auto rc = CreateIoCompletionPort(_pendingHandle, port,
@@ -3783,6 +3787,21 @@ debug (ASOCKETS_SLOW_EVENT_HANDLER)
 			write(STDERR_FILENO, footer.ptr, footer.length);
 		}
 
+		void installSignalHandler(int signal)
+		{
+			import core.stdc.errno : errno;
+
+			sigaction_t sa;
+			sa.sa_handler = &stackTraceHandler;
+			sigemptyset(&sa.sa_mask);
+			sa.sa_flags = 0;
+			if (sigaction(signal, &sa, null) == -1)
+			{
+				immutable error = errno;
+				throw new ErrnoException("sigaction failed", error);
+			}
+		}
+
 		shared static this()
 		{
 			import std.process : environment;
@@ -3791,15 +3810,7 @@ debug (ASOCKETS_SLOW_EVENT_HANDLER)
 			signal = environment.get("AE_SLOW_EVENT_HANDLER_SIGNAL", SIGUSR1.to!string).to!int;
 			timeout = parseDuration(environment.get("AE_SLOW_EVENT_HANDLER_TIMEOUT", "100ms"));
 
-			// Install signal handler
-			{
-				sigaction_t sa;
-				sa.sa_handler = &stackTraceHandler;
-				sigemptyset(&sa.sa_mask);
-				sa.sa_flags = 0;
-				if (sigaction(signal, &sa, null) == -1)
-					throw new ErrnoException("sigaction failed");
-			}
+			installSignalHandler(signal);
 
 			// Initialize mutex for tracking all watchdog threads
 			allThreadsMutex = new Mutex();
@@ -3902,6 +3913,20 @@ debug (ASOCKETS_SLOW_EVENT_HANDLER)
 				thread.deadline = MonoTime.init;
 			thread.cond.notify();
 		}
+	}
+
+	debug(ae_unittest) unittest
+	{
+		import core.stdc.errno : EINVAL;
+
+		try
+			SlowEventHandlerWatchdog.installSignalHandler(-1);
+		catch (ErrnoException ex)
+		{
+			assert(ex.errno == EINVAL);
+			return;
+		}
+		assert(false, "Expected sigaction to reject signal -1");
 	}
 }
 
