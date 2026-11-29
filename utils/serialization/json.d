@@ -153,6 +153,12 @@ private immutable Escapes escapes = {
 	return e;
 }();
 
+package(ae) void enforceJsonStringChar(C)(C c)
+{
+	if (c < 0x20)
+		throw new Exception("Unescaped control character in JSON string");
+}
+
 package(ae) void enforceJsonNumber(C)(const(C)[] number)
 {
 	import std.ascii : isDigit;
@@ -533,7 +539,10 @@ struct JsonParser(C = immutable(char), JsonOptions options = JsonOptions.init)
 				break;
 			}
 			else
+			{
+				enforceJsonStringChar(c);
 				skip();
+			}
 		}
 
 		// Slow path: build with escape processing
@@ -606,6 +615,7 @@ struct JsonParser(C = immutable(char), JsonOptions options = JsonOptions.init)
 			}
 			else
 			{
+				enforceJsonStringChar(c);
 				static if (decode) buf ~= c;
 				skip();
 			}
@@ -2258,4 +2268,54 @@ debug(ae_unittest) unittest
 	parser = JsonParser!()("1E+5,");
 	assert(parser.readNumeric() == "1E+5");
 	assert(parser.peek() == ',');
+}
+
+debug(ae_unittest) unittest
+{
+	import std.meta : AliasSeq;
+
+	@IgnoreUnknown static struct Partial { int kept; }
+
+	static struct IgnoreString
+	{
+		void handle(T)(T event) {}
+	}
+
+	IgnoreString sink;
+	static foreach (S; AliasSeq!(string, wstring, dstring))
+	{{
+		alias Parser = JsonParser!(typeof(S.init[0]));
+
+		foreach (i; 0 .. 0x20)
+		{
+			auto c = cast(char) i;
+			foreach (input; ["\"x" ~ c ~ "y\"", "\"\\n" ~ c ~ '"'])
+			{
+				auto wide = input.to!S;
+				assertThrown(jsonParse!string(wide));
+				auto decoder = Parser(wide[1 .. $]);
+				assertThrown(decoder.readWholeString());
+				auto skipper = Parser(wide);
+				assertThrown(skipper.skipValue());
+				auto reader = Parser(wide);
+				assertThrown(reader.read(&sink));
+				assertThrown(jsonParse!Partial(("{\"kept\":1,\"ignored\":" ~ input ~ "}").to!S));
+				assertThrown(jsonParse!(int[string])(("{" ~ input ~ ":1}").to!S));
+			}
+		}
+
+		auto input = ("\"\\t\\n\\r\\b\\f\\u0000\\u001f" ~ "\x7Fé🥀\"").to!S;
+		auto expected = "\t\n\r\b\f\0\x1f\x7Fé🥀".to!S;
+		assert(jsonParse!S(input) == expected);
+		auto decoder = Parser(input[1 .. $]);
+		assert(decoder.readWholeString() == expected);
+		auto reader = Parser(input);
+		reader.read(&sink);
+		assert(reader.eof());
+		auto skipper = Parser(input);
+		skipper.skipValue();
+		assert(skipper.eof());
+		assert(jsonParse!Partial(("{\"kept\":1,\"ignored\":" ~ input.to!string ~ "}").to!S).kept == 1);
+		assert(jsonParse!(int[S])(("{" ~ input.to!string ~ ":1}").to!S)[expected] == 1);
+	}}
 }

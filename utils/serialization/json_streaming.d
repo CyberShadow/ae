@@ -31,7 +31,7 @@ import std.utf;
 
 import ae.utils.text : fromHex;
 
-import ae.utils.serialization.json : enforceJsonNumber;
+import ae.utils.serialization.json : enforceJsonNumber, enforceJsonStringChar;
 import ae.utils.serialization.serialization;
 
 /// Heap-allocated fiber-based streaming parser for one JSON document.
@@ -434,7 +434,10 @@ private:
 				}
 			}
 			else
+			{
+				enforceJsonStringChar(c);
 				buf ~= c;
+			}
 		}
 	}
 
@@ -1007,4 +1010,35 @@ debug(ae_unittest) unittest
 	string[string] object;
 	readTestJson!true(`{"a":0,"b":1e-05}`, deserializer(&object));
 	assert(object == ["a": "0", "b": "1e-05"]);
+}
+
+debug(ae_unittest) unittest
+{
+	@IgnoreUnknown static struct Partial { int kept; }
+
+	foreach (i; 0 .. 0x20)
+	{
+		auto c = cast(char) i;
+		foreach (input; ["\"x" ~ c ~ "y\"", "\"\\n" ~ c ~ '"'])
+		{
+			string value;
+			assertThrown(readTestJson!true(input, deserializer(&value)));
+			Partial partial;
+			assertThrown(readTestJson!true("{\"kept\":1,\"ignored\":" ~ input ~ "}", deserializer(&partial)));
+			int[string] object;
+			assertThrown(readTestJson!true("{" ~ input ~ ":1}", deserializer(&object)));
+		}
+	}
+
+	auto input = "\"\\t\\n\\r\\b\\f\\u0000\\u001f" ~ "\x7Fé🥀\"";
+	auto expected = "\t\n\r\b\f\0\x1f\x7Fé🥀";
+	string value;
+	readTestJson!true(input, deserializer(&value));
+	assert(value == expected);
+	Partial partial;
+	readTestJson!true("{\"kept\":1,\"ignored\":" ~ input ~ "}", deserializer(&partial));
+	assert(partial.kept == 1);
+	int[string] object;
+	readTestJson!true("{" ~ input ~ ":1}", deserializer(&object));
+	assert(object[expected] == 1);
 }

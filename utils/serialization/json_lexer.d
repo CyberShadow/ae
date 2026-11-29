@@ -29,7 +29,7 @@ import std.utf;
 
 import ae.utils.text : fromHex;
 
-import ae.utils.serialization.json : enforceJsonNumber;
+import ae.utils.serialization.json : enforceJsonNumber, enforceJsonStringChar;
 
 // ===========================================================================
 // Token types
@@ -238,6 +238,7 @@ private:
 			}
 			else
 			{
+				enforceJsonStringChar(c);
 				strBuf ~= c;
 			}
 			return;
@@ -1254,4 +1255,33 @@ debug(ae_unittest) unittest
 	auto json = `{"a":[-0,1E+5],"b":1e-05 ,"c":-0.5}`;
 	assert(tokensToString(tokenizeByteByByte(json)) == json);
 	assert(jsonModifyPreservingFormat!modify(json) == json);
+}
+
+debug(ae_unittest) unittest
+{
+	import ae.utils.serialization.store : SerializedObject;
+	static void modify(ref SerializedObject!(immutable(char)) value) {}
+
+	foreach (i; 0 .. 0x20)
+	{
+		auto c = cast(char) i;
+		foreach (input; ["\"x" ~ c ~ "y\"", "\"\\n" ~ c ~ '"'])
+		{
+			auto object = "{" ~ input ~ ":1}";
+			assertThrown(tokenizeByteByByte(input));
+			assertThrown(tokenizeByteByByte(object));
+			assertThrown(jsonModifyPreservingFormat!modify(input));
+			assertThrown(jsonModifyPreservingFormat!modify(object));
+		}
+	}
+
+	auto input = "\"\\t\\n\\r\\b\\f\\u0000\\u001f" ~ "\x7Fé🥀\"";
+	auto expected = "\t\n\r\b\f\0\x1f\x7Fé🥀";
+	auto tokens = tokenizeByteByByte(input);
+	assert(tokens.length == 1 && tokens[0].type == JsonTokenType.string_);
+	assert(tokens[0].value == expected && tokens[0].rawValue == input);
+	assert(jsonModifyPreservingFormat!modify(input) == input);
+	auto object = "{" ~ input ~ ":1}";
+	assert(tokenizeByteByByte(object)[1].value == expected);
+	assert(jsonModifyPreservingFormat!modify(object) == object);
 }
