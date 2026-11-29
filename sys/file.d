@@ -464,10 +464,9 @@ private: // (This is an eponymous template, so this is to aid documentation gene
 
 			private ErrnoException statError(StatTarget target)()
 			{
-				errno = data.statResult[target];
 				return new ErrnoException("Failed to stat " ~
 					(target == StatTarget.linkTarget ? "link target" : "directory entry") ~
-					": " ~ fullName);
+					": " ~ fullName, data.statResult[target]);
 			}
 
 			/// Return the result of `stat` / `lstat` (depending on `target`)
@@ -791,8 +790,11 @@ private: // (This is an eponymous template, so this is to aid documentation gene
 				FIND_FIRST_EX_LARGE_FETCH, // https://devblogs.microsoft.com/oldnewthing/20131024-00/?p=2843
 			);
 			if (hFind == INVALID_HANDLE_VALUE)
-				throw new WindowsException(GetLastError(),
+			{
+				immutable error = GetLastError();
+				throw new WindowsException(error,
 					text("FindFirstFileW: ", name.fromStringz));
+			}
 			scope(exit) FindClose(hFind);
 			do
 			{
@@ -827,8 +829,9 @@ private: // (This is an eponymous template, so this is to aid documentation gene
 					break;
 			}
 			while (FindNextFileW(hFind, &entry.findData));
-			if (GetLastError() != ERROR_NO_MORE_FILES)
-				throw new WindowsException(GetLastError(),
+			immutable error = GetLastError();
+			if (error != ERROR_NO_MORE_FILES)
+				throw new WindowsException(error,
 					text("FindNextFileW: ", parentEntry.fullNameFS));
 		}
 	}
@@ -973,6 +976,29 @@ public:
 }
 
 private alias InlineStr = InlineArr!(char, 255); // ditto
+
+version (Posix) debug(ae_unittest) unittest
+{
+	auto tmpDir = deleteme ~ "-dangling-link";
+	mkdir(tmpDir);
+	scope(exit) rmdirRecurse(tmpDir);
+	symlink("missing", tmpDir ~ "/link");
+
+	bool caught;
+	tmpDir.listDir!((e) {
+		assert(e.isSymlink);
+		assert(!e.isFile); // Cache the failed stat of the link target.
+		errno = EBADF;
+		try
+			cast(void)e.attributes;
+		catch (ErrnoException ex)
+		{
+			assert(ex.errno == ENOENT);
+			caught = true;
+		}
+	});
+	assert(caught);
+}
 
 debug(ae_unittest) unittest
 {
