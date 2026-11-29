@@ -421,6 +421,20 @@ debug(ae_unittest) unittest
 	assert(result.libs == ["foo", "bar", "baz"], to!string(result.libs));
 }
 
+// A string-backed enum field is a scalar, not an array to append to
+debug(ae_unittest) unittest
+{
+	enum Kind : string { file = "f" }
+
+	static struct Config
+	{
+		@SerializedAlias("type") Kind kind;
+	}
+
+	assert(parseSdlang!Config("kind \"file\"\n").kind == Kind.file);
+	assert(parseSdlang!Config("type \"file\"\n").kind == Kind.file);
+}
+
 // Nested children
 debug(ae_unittest) unittest
 {

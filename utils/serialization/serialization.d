@@ -1109,7 +1109,7 @@ template CustomDeserializer(alias Transform, alias anchor)
 			else
 			static if (isProtocolArray!V)
 			{
-				static if (is(T U : U[]) && !isStaticArray!T && !isSomeString!T)
+				static if (is(T U : U[]) && !isStaticArray!T && !isSomeString!T && !is(T == enum))
 				{
 					ArraySink!U sink;
 					v.reader(&sink);
@@ -1210,7 +1210,7 @@ template CustomDeserializer(alias Transform, alias anchor)
 												alias FVT = typeof(field);
 												// allowRepeatedKeys: append to array fields instead of overwriting
 												static if (mapAllowRepeatedKeys!V
-													&& is(FVT : E[], E) && !isSomeString!FVT)
+													&& is(FVT : E[], E) && !isSomeString!FVT && !is(FVT == enum))
 												{
 													E elem;
 													fv.valueReader(makeSink!E(&elem));
@@ -1228,7 +1228,7 @@ template CustomDeserializer(alias Transform, alias anchor)
 												{
 													alias FVT2 = typeof(field);
 													static if (mapAllowRepeatedKeys!V
-														&& is(FVT2 : E2[], E2) && !isSomeString!FVT2)
+														&& is(FVT2 : E2[], E2) && !isSomeString!FVT2 && !is(FVT2 == enum))
 													{
 														E2 elem;
 														fv.valueReader(makeSink!E2(&elem));
@@ -1743,6 +1743,24 @@ debug(ae_unittest) unittest
 	Serializer.Impl!Object.read(sink, original);
 	assert(result.dir == Dir.east);
 	assert(result.speed == 5);
+}
+
+// Test string-backed enum
+debug(ae_unittest) unittest
+{
+	enum Kind : string { file = "f", directory = "d" }
+
+	static struct S
+	{
+		Kind kind;
+		const(Kind)[] kinds;
+	}
+
+	S original = S(Kind.directory, [Kind.file]);
+	S result;
+	auto sink = deserializer(&result);
+	Serializer.Impl!Object.read(sink, original);
+	assert(result == original);
 }
 
 // Test Nullable inside struct

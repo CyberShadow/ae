@@ -2366,6 +2366,31 @@ debug(ae_unittest) unittest
 	assert(nativeError && nativeError.msg == stringError.msg);
 }
 
+// String-backed enums are (de)serialized by member name, like other enums
+debug(ae_unittest) unittest
+{
+	enum GitChangeStatus : string { added = "A", modified = "M", deleted = "D", renamed = "R" }
+
+	static struct Change
+	{
+		GitChangeStatus status;
+		GitChangeStatus[] history;
+	}
+
+	assert(toJson(GitChangeStatus.added) == `"added"`);
+	assert(jsonParse!GitChangeStatus(`"added"`) == GitChangeStatus.added);
+
+	auto change = Change(GitChangeStatus.renamed, [GitChangeStatus.added, GitChangeStatus.modified]);
+	auto json = toJson(change);
+	assert(json == `{"status":"renamed","history":["added","modified"]}`, json);
+	assert(jsonParse!Change(json) == change);
+
+	auto valueError = collectException(jsonParse!GitChangeStatus(`"A"`));
+	assert(valueError && valueError.msg == "GitChangeStatus does not have a member named 'A'", valueError.msg);
+	auto arrayError = collectException(jsonParse!GitChangeStatus(`["added"]`));
+	assert(arrayError && arrayError.msg == "Can't parse GitChangeStatus from array");
+}
+
 debug(ae_unittest) unittest
 {
 	assert(jsonParse!(string[int])(`{"3":"three"}`) == [3: "three"]);
