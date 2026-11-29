@@ -46,6 +46,9 @@ struct SerializedName { string name; }
 /// Skip serializing this field if it equals its .init value.
 enum Optional;
 
+/// Fail deserialization if this field is absent from the input.
+enum Required;
+
 /// On a struct type: silently skip unknown fields during deserialization.
 enum IgnoreUnknown;
 
@@ -1167,9 +1170,32 @@ template CustomDeserializer(alias Transform, alias anchor)
 				else
 				static if (is(T == struct) && !isTuple!T && !is(T X == Nullable!X))
 				{
+					// Indices of @Required fields in T.tupleof
+					enum size_t[] requiredFields = {
+						size_t[] result;
+						static foreach (i; 0 .. T.tupleof.length)
+							static if (hasUDA!(Required, T.tupleof[i]))
+								result ~= i;
+						return result;
+					}();
+					static foreach (i; requiredFields)
+						static assert(!hasUDA!(Optional, T.tupleof[i]) && !hasUDA!(Exclude, T.tupleof[i])
+							&& !hasUDA!(Extras, T.tupleof[i])
+							&& !isNonSerialized!(T, __traits(identifier, T.tupleof[i]))
+							&& !isExtrasType!(typeof(T.tupleof[i])),
+							"@Required conflicts with other attributes of " ~ T.stringof ~ "." ~ __traits(identifier, T.tupleof[i]));
+
 					static struct StructFieldSink
 					{
 						T s;
+						bool[requiredFields.length] seen; // indexed like requiredFields
+
+						void markSeen(size_t i)()
+						{
+							static foreach (slot, field; requiredFields)
+								static if (field == i)
+									seen[slot] = true;
+						}
 
 						void handle(FV)(FV fv)
 						{
@@ -1188,6 +1214,7 @@ template CustomDeserializer(alias Transform, alias anchor)
 										{
 											alias FVT = typeof(field);
 											fv.valueReader(makeSink!FVT(&s.tupleof[i]));
+											markSeen!i();
 											return;
 										}
 									}
@@ -1218,6 +1245,7 @@ template CustomDeserializer(alias Transform, alias anchor)
 												}
 												else
 													fv.valueReader(makeSink!FVT(&s.tupleof[i]));
+												markSeen!i();
 												return;
 											}
 											// Check @SerializedAlias
@@ -1236,6 +1264,7 @@ template CustomDeserializer(alias Transform, alias anchor)
 													}
 													else
 														fv.valueReader(makeSink!FVT2(&s.tupleof[i]));
+													markSeen!i();
 													return;
 												}
 											}
@@ -1262,6 +1291,10 @@ template CustomDeserializer(alias Transform, alias anchor)
 					static if (is(typeof(p) == T*))
 						sink.s = *p;
 					v.reader(&sink);
+					static foreach (slot, i; requiredFields)
+						if (!sink.seen[slot])
+							throw new Exception("Missing required field %s".format(
+								getSerializedName!(T, __traits(identifier, T.tupleof[i]))));
 					handleValue(sink.s);
 				}
 				else
@@ -1940,6 +1973,31 @@ debug(ae_unittest) unittest
 	assert(result.a == 42);
 	assert(result.b == 0);
 	assert(result.c == 7);
+}
+
+// Test @Required
+debug(ae_unittest) unittest
+{
+	import std.exception : assertThrown, collectException;
+	import ae.utils.serialization.json : jsonParse;
+
+	static struct S
+	{
+		@Required int a;
+		@Required @SerializedName("bee") int b;
+		@Required @SerializedAlias("cee") int c;
+		int d;
+	}
+
+	assert(`{"a":1,"bee":2,"c":3}`.jsonParse!S == S(1, 2, 3, 0));
+	assert(`{"a":1,"bee":2,"cee":3}`.jsonParse!S == S(1, 2, 3, 0));
+	auto e = collectException(`{"a":1,"c":3,"d":4}`.jsonParse!S);
+	assert(e && e.msg == "Missing required field bee", e ? e.msg : null);
+	assertThrown(`{}`.jsonParse!S);
+
+	// Required fields of nested structs are checked too
+	static struct Outer { S inner; }
+	assertThrown(`{"inner":{"a":1,"bee":2}}`.jsonParse!Outer);
 }
 
 // Test @IgnoreUnknown

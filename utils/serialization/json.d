@@ -42,6 +42,9 @@ alias JSONName = SerializedName;
 /// Alias for `Optional` (backwards compat with ae.utils.json.JSONOptional).
 alias JSONOptional = Optional;
 
+/// Alias for `Required`.
+alias JSONRequired = Required;
+
 /// Alias for `IgnoreUnknown` (backwards compat with ae.utils.json.JSONPartial).
 alias JSONPartial = IgnoreUnknown;
 

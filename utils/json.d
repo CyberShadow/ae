@@ -1030,6 +1030,19 @@ debug(ae_unittest) unittest
 
 // ************************************************************************
 
+/// User-defined attribute - fail deserialization if this field is absent.
+public import ae.utils.serialization.serialization : JSONRequired = Required;
+
+debug(ae_unittest) unittest
+{
+	import std.exception : assertThrown;
+	static struct S { @JSONRequired int a; int b; }
+	assert(`{"a":0}`.jsonParse!S == S(0, 0));
+	assertThrown(`{"b":1}`.jsonParse!S);
+}
+
+// ************************************************************************
+
 /// User-defined attribute - skip unknown fields when deserializing.
 public import ae.utils.serialization.serialization : JSONPartial = IgnoreUnknown;
 
