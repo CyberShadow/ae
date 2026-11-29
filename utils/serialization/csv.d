@@ -712,3 +712,13 @@ debug(ae_unittest) unittest
 	parser.read(&probe);
 	assert(probe.events == [tuple("42", true), tuple("true", true)]);
 }
+
+debug(ae_unittest) unittest
+{
+	static struct Row { int count; bool enabled; }
+	assert(parseCsv!(Row[])("count,enabled\n42,true\n7,false\n") == [Row(42, true), Row(7, false)]);
+
+	import std.typecons : tuple, Tuple;
+	enum opts = CsvOptions(',', false);
+	assert(parseCsv!(Tuple!(int, bool)[], opts)("42,true\n") == [tuple(42, true)]);
+}

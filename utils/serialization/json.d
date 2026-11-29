@@ -2229,12 +2229,12 @@ debug(ae_unittest) unittest
 {
 	import std.exception : assertThrown;
 
-	// A string target retains number text, so it also exercises grammar
+	// The text constructor retains number text, so it also exercises grammar
 	// validation for spellings that numeric conversion would reject.
 	foreach (number; ["-", "01", "-01", "00", "1.", ".5", "1e", "1e+", "1E-",
 		"1-2", "1+2", "1.2.3", "1e5e5", "+1", "--1", "1.e5", "-.5"])
 	{
-		assertThrown(jsonParse!string(number), number);
+		assertThrown(jsonParse!NumberSpelling(number), number);
 		assertThrown(jsonParse!double(number), number);
 	}
 }
@@ -2248,16 +2248,17 @@ debug(ae_unittest) unittest
 	auto values = [0.0, -0.0, 1.0, -12.0, 0.5, -0.5, 1e5, 1e5, 1e-5, 12.34e56];
 	foreach (i, number; spellings)
 	{
-		assert(jsonParse!string(number) == number, number);
+		assert(jsonParse!NumberSpelling(number).text == number, number);
 		assert(isClose(jsonParse!double(number), values[i]), number);
 	}
 }
 
 debug(ae_unittest) unittest
 {
-	auto result = jsonParse!(string[][string])(`{"a":[-0,1E+5],"b":[1e-05 ,-0.5]}`);
-	assert(result == ["a": ["-0", "1E+5"], "b": ["1e-05", "-0.5"]]);
-	assert(jsonParse!(string[string])(`{"a":0,"b":1e-05}`) == ["a": "0", "b": "1e-05"]);
+	alias N = NumberSpelling;
+	auto result = jsonParse!(N[][string])(`{"a":[-0,1E+5],"b":[1e-05 ,-0.5]}`);
+	assert(result == ["a": [N("-0"), N("1E+5")], "b": [N("1e-05"), N("-0.5")]]);
+	assert(jsonParse!(N[string])(`{"a":0,"b":1e-05}`) == ["a": N("0"), "b": N("1e-05")]);
 }
 
 debug(ae_unittest) unittest
@@ -2328,4 +2329,62 @@ debug(ae_unittest) unittest
 	auto parser = JsonParser!()(`"42"`);
 	parser.read(&probe);
 	assert(probe.events == [tuple("42", false)]);
+}
+
+debug(ae_unittest) unittest
+{
+	import std.math : isNaN;
+
+	enum Choice { first, second }
+
+	auto stringError = collectException(jsonParse!string("1"));
+	assert(stringError && stringError.msg == "Can't parse string from numeric");
+	auto charError = collectException(jsonParse!char("1"));
+	assert(charError && charError.msg == "Can't parse char from numeric");
+	auto enumError = collectException(jsonParse!Choice("1"));
+	assert(enumError && enumError.msg == "Can't parse Choice from numeric");
+	auto intError = collectException(jsonParse!int(`"42"`));
+	assert(intError && intError.msg == "Can't parse int from string");
+	auto finiteError = collectException(jsonParse!double(`"42.5"`));
+	assert(finiteError && finiteError.msg == "Can't parse double from string");
+	assertThrown!ConvException(jsonParse!double(`"text"`));
+	auto boolError = collectException(jsonParse!bool(`"true"`));
+	assert(boolError && boolError.msg == "Can't parse bool from string");
+
+	assert(isNaN(jsonParse!double(`"nan"`)));
+	assert(jsonParse!double(`"inf"`) == double.infinity);
+	assert(jsonParse!double(`"-inf"`) == -double.infinity);
+	assert(jsonParse!Choice(`"second"`) == Choice.second);
+	assert(jsonParse!char(`"x"`) == 'x');
+
+	enum digits = "123456789012345678901234567890";
+	assert(jsonParse!NumberSpelling(digits).text == digits);
+	assert(jsonParse!NumberSpelling('"' ~ digits ~ '"').text == digits);
+
+	string result;
+	auto nativeError = collectException(Serializer.Impl!Object.read(deserializer(&result), 1));
+	assert(nativeError && nativeError.msg == stringError.msg);
+}
+
+debug(ae_unittest) unittest
+{
+	assert(jsonParse!(string[int])(`{"3":"three"}`) == [3: "three"]);
+	assert(jsonParse!(int[bool])(`{"true":1,"false":0}`) == [true: 1, false: 0]);
+
+	enum asIs = JsonOptions(JsonOptions.NonStringKeys.asIs);
+	enum stringify = JsonOptions(JsonOptions.NonStringKeys.stringify);
+	auto ints = [3: "three"];
+	auto bools = [true: 1, false: 0];
+	static foreach (opts; [asIs, stringify])
+	{
+		assert(jsonParse!(typeof(ints), opts)(toJson!opts(ints)) == ints);
+		assert(jsonParse!(typeof(bools), opts)(toJson!opts(bools)) == bools);
+	}
+	auto keyError = collectException(jsonParse!(string[string], asIs)(`{3:"three"}`));
+	assert(keyError && keyError.msg == "Can't parse string from numeric");
+
+	immutable input = `{"\u0061":1}`;
+	auto rawKeys = jsonParse!(int[JSONFragment], asIs)(input);
+	assert(rawKeys[JSONFragment(`"\u0061"`)] == 1);
+	assert(rawKeys.keys[0].json.ptr == input.ptr + 1);
 }

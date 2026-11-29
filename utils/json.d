@@ -708,6 +708,7 @@ debug(ae_unittest) unittest
 // ************************************************************************
 
 /// Parse the JSON in string `s` and deserialize it into an instance of `T`.
+/// Scalars must match the destination kind (see `ae.utils.serialization.serialization.CustomDeserializer`).
 template jsonParse(T, JsonOptions options = JsonOptions.init)
 {
 	T jsonParse(C)(C[] s)
@@ -786,6 +787,7 @@ debug(ae_unittest) unittest
 }
 
 /// Parse the complete JSON document in `s` and deserialize it into `T`.
+/// Scalars must match the destination kind (see `ae.utils.serialization.serialization.CustomDeserializer`).
 void jsonParse(T, C)(C[] s, ref T result)
 {
 	import ae.utils.serialization.json : parseJsonDocument;
@@ -1033,7 +1035,7 @@ public import ae.utils.serialization.serialization : JSONPartial = IgnoreUnknown
 
 debug(ae_unittest) unittest
 {
-	import std.exception : assertThrown;
+	import std.exception : assertThrown, collectException;
 	import std.meta : AliasSeq;
 
 	static struct S { string type; }
@@ -1061,7 +1063,9 @@ debug(ae_unittest) unittest
 	assert(`"x"`.jsonParse!ConstructedClass.value == "constructed x");
 	assert(`["a","b"]`.jsonParse!(string[]) == ["a", "b"]);
 	assert(`[1,2]`.jsonParse!(ubyte[]) == [1, 2]);
-	assert(`"123"`.jsonParse!int == 123);
+	assert(`123`.jsonParse!int == 123);
+	auto quotedIntError = collectException(`"123"`.jsonParse!int);
+	assert(quotedIntError && quotedIntError.msg == "Can't parse int from string");
 	assert(`true`.jsonParse!bool);
 	enum Choice { first, second }
 	assert(`"second"`.jsonParse!Choice == Choice.second);

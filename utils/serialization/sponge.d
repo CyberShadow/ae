@@ -523,7 +523,10 @@ debug(ae_unittest) unittest
 		}
 	}
 
-	auto sponge = toSponge(["child": ["leaf"]]);
+	import ae.utils.serialization.store : SerializedObject;
+	SerializedObject!() leaf;
+	leaf.handle(UntypedString!string("leaf"));
+	auto sponge = toSponge(["child": [leaf]]);
 	auto rootLength = sponge.buffer.length;
 	sponge.handle(Boolean(true));
 
@@ -569,4 +572,15 @@ debug(ae_unittest) unittest
 	size_t pos;
 	sponge.readAt(&drain, pos);
 	assert(pos == sponge.buffer.length);
+}
+
+debug(ae_unittest) unittest
+{
+	SerializationSponge sponge;
+	sponge.handle(UntypedString!string("42"));
+	assert(fromSponge!int(sponge) == 42);
+
+	SerializationSponge flag;
+	flag.handle(UntypedString!string("true"));
+	assert(fromSponge!bool(flag));
 }

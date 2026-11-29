@@ -311,11 +311,61 @@ struct SerializedObject(C = immutable(char))
 	enum isSerializationSink = true;
 	enum isSerializationSource = true;
 
+	// Keep capture sinks independent of the event type so recursive reader
+	// wrappers can reuse the same filter instantiations at each depth.
+	private static struct ArraySink
+	{
+		SerializedObject[]* arr;
+
+		void handle(U)(U u)
+		{
+			SerializedObject obj;
+			obj.handle(u);
+			*arr ~= obj;
+		}
+	}
+
+	private static struct ObjectSink
+	{
+		OrderedAA* obj;
+
+		void handle(U)(U u)
+		{
+			import ae.utils.serialization.serialization : isProtocolField;
+
+			static if (isProtocolField!U)
+			{
+				StringSink nameSink;
+				u.nameReader(&nameSink);
+				SerializedObject value;
+				u.valueReader(&value);
+				(*obj)[nameSink.s] = value;
+			}
+			else
+				static assert(false, "ObjectSink expects Field, got " ~ U.stringof);
+		}
+	}
+
+	private static struct StringSink
+	{
+		S s;
+
+		void handle(W)(W w)
+		{
+			import ae.utils.serialization.serialization : isProtocolString, retainText;
+
+			static if (isProtocolString!W)
+				s = retainText!S(w.text);
+			else
+				throw new Exception("String expected");
+		}
+	}
+
 	void handle(V)(V v)
 	{
 		import ae.utils.serialization.serialization : isProtocolNull, isProtocolBoolean,
 			isProtocolNumeric, isProtocolString, isProtocolArray, isProtocolMap,
-			isProtocolField, ProtocolTextType, retainText, stringIsUntyped;
+			retainText, stringIsUntyped;
 
 		static if (isProtocolNull!V)
 		{
@@ -343,60 +393,12 @@ struct SerializedObject(C = immutable(char))
 		}
 		else static if (isProtocolArray!V)
 		{
-			static struct ArraySink
-			{
-				SerializedObject[]* arr;
-
-				void handle(U)(U u)
-				{
-					SerializedObject obj;
-					obj.handle(u);
-					*arr ~= obj;
-				}
-			}
-
 			assert(type == Type.none);
 			type = Type.array;
 			v.reader(ArraySink(&_array));
 		}
 		else static if (isProtocolMap!V)
 		{
-			static struct ObjectSink
-			{
-				OrderedAA* obj;
-
-				void handle(U)(U u)
-				{
-					import ae.utils.serialization.serialization : isProtocolField;
-
-					static if (isProtocolField!U)
-					{
-						static struct StringSink
-						{
-							S s;
-
-							void handle(W)(W w)
-							{
-								import ae.utils.serialization.serialization : isProtocolString;
-
-								static if (isProtocolString!W)
-									this.s = retainText!S(w.text);
-								else
-									throw new Exception("String expected");
-							}
-						}
-
-						StringSink nameSink;
-						u.nameReader(&nameSink);
-						SerializedObject value;
-						u.valueReader(&value);
-						(*obj)[nameSink.s] = value;
-					}
-					else
-						static assert(false, "ObjectSink expects Field, got " ~ U.stringof);
-				}
-			}
-
 			assert(type == Type.none);
 			type = Type.object;
 			v.reader(ObjectSink(&_object));
@@ -574,7 +576,7 @@ debug(ae_unittest) unittest
 	import ae.utils.serialization.serialization;
 
 	static struct Source { int n; char c; }
-	static struct Destination { const(char)[] n, c; }
+	static struct Destination { int n; const(char)[] c; }
 
 	SerializedObject!(const(char)) s;
 	Serializer.Impl!Object.read(&s, Source(42, 'x'));
@@ -588,11 +590,9 @@ debug(ae_unittest) unittest
 
 	Destination d;
 	Serializer.Impl!Object.read(deserializer(&d), s);
-	assert(GC.addrOf(d.n.ptr) !is null);
 	assert(GC.addrOf(d.c.ptr) !is null);
-	assert(d.n == "42");
+	assert(d.n == 42);
 	assert(d.c == "x");
-	assert(d.n.ptr != storedNumber.ptr);
 	assert(d.c.ptr != storedCharacter.ptr);
 }
 
@@ -700,4 +700,23 @@ debug(ae_unittest) unittest
 	probe = StringMarkerProbe.init;
 	object.read(&probe);
 	assert(probe.events == [tuple("42", false)]);
+}
+
+debug(ae_unittest) unittest
+{
+	import ae.utils.serialization.serialization : String, UntypedString;
+
+	SerializedObject!() number, flag, typed;
+	number.handle(UntypedString!string("42"));
+	flag.handle(UntypedString!string("true"));
+	typed.handle(String!string("42"));
+	assert(number.type == number.Type.string_);
+	assert(number.deserializeTo!int == 42);
+	assert(flag.deserializeTo!bool);
+	auto typedError = collectException(typed.deserializeTo!int);
+	assert(typedError && typedError.msg == "Can't parse int from string");
+
+	number = "42";
+	auto assignedError = collectException(number.deserializeTo!int);
+	assert(assignedError && assignedError.msg == "Can't parse int from string");
 }

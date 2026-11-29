@@ -713,3 +713,16 @@ debug(ae_unittest) unittest
 		tuple("#text", false), tuple("hello", true),
 	]);
 }
+
+debug(ae_unittest) unittest
+{
+	static struct Row { int count; bool enabled; }
+	assert(parseXml!Row(`<row count="42"><enabled>true</enabled></row>`) == Row(42, true));
+
+	static struct WithText
+	{
+		bool enabled;
+		@SerializedName("#text") int count;
+	}
+	assert(parseXml!WithText(`<row enabled="true">42</row>`) == WithText(true, 42));
+}

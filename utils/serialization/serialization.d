@@ -239,14 +239,12 @@ private template isCustomProtocolBoolean(V)
 
 // std.conv can initialize the fields of a struct directly from one argument.
 // Require an explicit constructor for aggregate targets in the default sink.
-private template acceptsProtocolText(T, S)
-{
-	static if (is(T == struct) || is(T == class) || is(T == union))
-		enum acceptsProtocolText = is(typeof(to!T(S.init)))
-			&& is(typeof((S text) { T value = void; value.__ctor(text); }));
-	else
-		enum acceptsProtocolText = is(typeof(to!T(S.init)));
-}
+private enum acceptsAggregateText(T, S) =
+	(is(T == struct) || is(T == class) || is(T == union))
+	&& is(typeof(to!T(S.init)))
+	&& is(typeof((S text) { T value = void; value.__ctor(text); }));
+
+private enum isNumericDestination(T) = isNumeric!T && !is(T == enum);
 
 // Copy borrowed text when conversion would otherwise retain its slice.
 package T retainText(T, S)(S text)
@@ -904,6 +902,13 @@ debug(ae_unittest) package void testFieldSkipping(alias readInto)(
 	assert(probe.fields == 5);
 }
 
+// Lets parser tests observe numeric spelling before numeric conversion.
+debug(ae_unittest) package struct NumberSpelling
+{
+	string text;
+	this(const(char)[] text) { this.text = text.idup; }
+}
+
 /// Asserts that `parseFloat(value)`, which deserializes a native `double`
 /// event into a `float`, converts through the event's text. Narrowing
 /// conversions take the text path, so they throw or overflow exactly as
@@ -960,6 +965,21 @@ debug(ae_unittest) package void testElementSkipping(alias readInto)()
 // Deserializer (sink)
 // ---------------------------------------------------------------------------
 
+// Map keys can be spelled as strings even when their D key type is numeric or bool.
+private struct MapKeySink(Sink)
+{
+	Sink sink;
+	alias sink this; // Keep source-specific hooks such as putRawJson available.
+
+	void handle(V)(V v)
+	{
+		static if (isProtocolString!V)
+			sink.handle(UntypedString!(ProtocolTextType!V)(v.text));
+		else
+			sink.handle(v);
+	}
+}
+
 /// Sink factory which creates sinks that deserialize events into D types.
 ///
 /// Parameterized on a `Transform` template for format-specific type hooks
@@ -967,6 +987,15 @@ debug(ae_unittest) package void testElementSkipping(alias readInto)()
 /// `Transform!(T)` must provide:
 ///   - `enum hasTransform` — true if this type is handled
 ///   - `static auto makeSink(T* p)` — return a sink that deserializes into `*p`
+///
+/// Scalar conversion: Null requires a destination that accepts `null`.
+/// Boolean events fill bool destinations, numeric events fill numeric
+/// destinations, and string events fill strings, characters and enums.
+/// Aggregates with a text constructor accept numeric and string events.
+/// Floating-point destinations also accept string spellings of non-finite
+/// values. Untyped string events also fill numeric and bool destinations.
+/// String keys for associative arrays and map-like types are treated as
+/// untyped. Struct field names must be strings.
 template CustomDeserializer(alias Transform, alias anchor)
 {
 	alias C = immutable(char); // TODO
@@ -1037,13 +1066,13 @@ template CustomDeserializer(alias Transform, alias anchor)
 			else
 			static if (isProtocolNumeric!V)
 			{
-				static if (isNumeric!T && !is(T == enum) && is(typeof(v.value) N)
+				static if (isNumericDestination!T && is(typeof(v.value) N)
 					&& (isIntegral!N || (isFloatingPoint!N && isFloatingPoint!T && N.sizeof <= T.sizeof)))
 				{
 					T t = to!T(v.value);
 					handleValue(t);
 				}
-				else static if (acceptsProtocolText!(T, typeof(v.text)))
+				else static if (isNumericDestination!T || acceptsAggregateText!(T, typeof(v.text)))
 				{
 					T t = retainText!T(v.text);
 					handleValue(t);
@@ -1055,9 +1084,23 @@ template CustomDeserializer(alias Transform, alias anchor)
 			static if (isProtocolString!V)
 			{
 				alias S = ProtocolTextType!V;
-				static if (acceptsProtocolText!(T, typeof(v.text)))
+				static if (isSomeString!T || isSomeChar!T || is(T == enum) || acceptsAggregateText!(T, S))
 				{
 					T t = retainText!T(v.text);
+					handleValue(t);
+				}
+				else static if (stringIsUntyped!V && (isNumericDestination!T || is(T : bool)))
+				{
+					T t = to!T(v.text);
+					handleValue(t);
+				}
+				else static if (isFloatingPoint!T && isNumericDestination!T)
+				{
+					import std.exception : enforce;
+					import std.math : isFinite;
+					// Serializer emits non-finite floating-point values as strings.
+					T t = to!T(v.text);
+					enforce(!t.isFinite, "Can't parse %s from %s".format(T.stringof, S.stringof));
 					handleValue(t);
 				}
 				else
@@ -1109,7 +1152,8 @@ template CustomDeserializer(alias Transform, alias anchor)
 							{
 								K k;
 								VV fvv;
-								fv.nameReader (makeSink!K(&k));
+								auto keySink = makeSink!K(&k);
+								fv.nameReader (MapKeySink!(typeof(keySink))(keySink));
 								fv.valueReader(makeSink!VV(&fvv));
 								aa[k] = fvv;
 							}
@@ -1840,7 +1884,7 @@ debug(ae_unittest) unittest
 
 	S original = S(1, 2);
 
-	string[string] asAA;
+	int[string] asAA;
 	auto aaSink = deserializer(&asAA);
 	Serializer.Impl!Object.read(aaSink, original);
 	assert("a" in asAA);
@@ -1865,7 +1909,7 @@ debug(ae_unittest) unittest
 
 	S original = S(42, 0, 7);
 
-	string[string] asAA;
+	int[string] asAA;
 	auto aaSink = deserializer(&asAA);
 	Serializer.Impl!Object.read(aaSink, original);
 	assert("a" in asAA);
@@ -1966,7 +2010,7 @@ debug(ae_unittest) unittest
 
 	S original = S(1, 42, 3);
 
-	string[string] asAA;
+	int[string] asAA;
 	auto aaSink = deserializer(&asAA);
 	Serializer.Impl!Object.read(aaSink, original);
 	assert("a" in asAA);
@@ -2027,8 +2071,8 @@ debug(ae_unittest) unittest
 	original.extras["b"] = SO(42);
 	original.extras["c"] = SO("hello");
 
-	// Round-trip through another struct
-	string[string] asAA;
+	// Capture the emitted fields and their scalar kinds.
+	SO[string] asAA;
 	auto sink = deserializer(&asAA);
 	Serializer.Impl!Object.read(sink, original);
 	assert("a" in asAA);

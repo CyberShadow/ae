@@ -530,3 +530,9 @@ debug(ae_unittest) unittest
 	SiniParser.read(["[server]", "port=42"], &probe);
 	assert(probe.events == [tuple("server", false), tuple("port", false), tuple("42", true)]);
 }
+
+debug(ae_unittest) unittest
+{
+	static struct Row { int count; bool enabled; }
+	assert(parseSiniString!Row("count = 42\nenabled = true\n") == Row(42, true));
+}

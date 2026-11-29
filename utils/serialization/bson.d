@@ -872,9 +872,9 @@ debug(ae_unittest) unittest
 	bson ~= body_;
 	bson ~= 0x00;
 
-	static struct S { string v; }
+	static struct S { NumberSpelling v; }
 	auto result = parseBson!S(bson);
-	assert(result.v == "0.1", "got: " ~ result.v);
+	assert(result.v.text == "0.1", "got: " ~ result.v.text);
 }
 
 // Decimal128: 1234567890.12345
@@ -897,9 +897,9 @@ debug(ae_unittest) unittest
 	bson ~= body_;
 	bson ~= 0x00;
 
-	static struct S { string v; }
+	static struct S { NumberSpelling v; }
 	auto result = parseBson!S(bson);
-	assert(result.v == "1234567890.12345", "got: " ~ result.v);
+	assert(result.v.text == "1234567890.12345", "got: " ~ result.v.text);
 }
 
 // Decimal128: zero
@@ -921,9 +921,9 @@ debug(ae_unittest) unittest
 	bson ~= body_;
 	bson ~= 0x00;
 
-	static struct S { string v; }
+	static struct S { NumberSpelling v; }
 	auto result = parseBson!S(bson);
-	assert(result.v == "0", "got: " ~ result.v);
+	assert(result.v.text == "0", "got: " ~ result.v.text);
 }
 
 // Decimal128: negative value
@@ -945,9 +945,9 @@ debug(ae_unittest) unittest
 	bson ~= body_;
 	bson ~= 0x00;
 
-	static struct S { string v; }
+	static struct S { NumberSpelling v; }
 	auto result = parseBson!S(bson);
-	assert(result.v == "-0.1", "got: " ~ result.v);
+	assert(result.v.text == "-0.1", "got: " ~ result.v.text);
 }
 
 // ---------------------------------------------------------------------------
@@ -1123,7 +1123,8 @@ debug(ae_unittest) unittest
 	}
 
 	static struct Wider { long minInt, maxInt, minLong, maxLong; }
-	static struct Text { string minInt, maxInt, minLong, maxLong; }
+	alias N = NumberSpelling;
+	static struct Text { N minInt, maxInt, minLong, maxLong; }
 	@IgnoreUnknown static struct NarrowInt32 { short maxInt; }
 	@IgnoreUnknown static struct NarrowInt64 { int minLong; }
 
@@ -1132,7 +1133,7 @@ debug(ae_unittest) unittest
 	assert(parseBson!Limits(data) == limits);
 	assert(parseBson!Wider(data) == Wider(int.min, int.max, long.min, long.max));
 	assert(parseBson!Text(data) == Text(
-		"-2147483648", "2147483647", "-9223372036854775808", "9223372036854775807"));
+		N("-2147483648"), N("2147483647"), N("-9223372036854775808"), N("9223372036854775807")));
 	assertThrown!ConvException(parseBson!NarrowInt32(data));
 	assertThrown!ConvException(parseBson!NarrowInt64(data));
 }

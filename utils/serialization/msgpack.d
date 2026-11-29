@@ -885,7 +885,7 @@ debug(ae_unittest) unittest
 {
 	const(ubyte)[] maxUnsigned = [0xCF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF];
 	assert(parseMsgpack!ulong(maxUnsigned) == ulong.max);
-	assert(parseMsgpack!string(maxUnsigned) == "18446744073709551615");
+	assert(parseMsgpack!NumberSpelling(maxUnsigned).text == "18446744073709551615");
 	assertThrown!ConvException(parseMsgpack!long(maxUnsigned));
 
 	const(ubyte)[] minSigned = [0xD3, 0x80, 0, 0, 0, 0, 0, 0, 0];

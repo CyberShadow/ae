@@ -804,12 +804,12 @@ debug(ae_unittest) unittest
 {
 	const(ubyte)[] maxUnsigned = [0x1B, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF];
 	assert(parseCbor!ulong(maxUnsigned) == ulong.max);
-	assert(parseCbor!string(maxUnsigned) == "18446744073709551615");
+	assert(parseCbor!NumberSpelling(maxUnsigned).text == "18446744073709551615");
 	assertThrown!ConvException(parseCbor!long(maxUnsigned));
 
 	const(ubyte)[] minSigned = [0x3B, 0x7F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF];
 	assert(parseCbor!long(minSigned) == long.min);
-	assert(parseCbor!string(minSigned) == "-9223372036854775808");
+	assert(parseCbor!NumberSpelling(minSigned).text == "-9223372036854775808");
 	assertThrown!ConvException(parseCbor!int(minSigned));
 }
 
@@ -827,7 +827,7 @@ debug(ae_unittest) unittest
 {
 	const(ubyte)[] data = [0xF9, 0x65, 0x55]; // float16 1365.0
 	assert(parseCbor!double(data) == 1365.0);
-	assert(parseCbor!string(data) == "1365.0");
+	assert(parseCbor!NumberSpelling(data).text == "1365.0");
 }
 
 debug(ae_unittest) unittest

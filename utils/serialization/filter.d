@@ -582,6 +582,65 @@ auto typeCoercer(Sink)(Sink sink, bool strToNum = false, bool strToBool = false,
 }
 
 // =========================================================================
+// Filter: UntypedScalars
+// =========================================================================
+
+/// Restores the lenient scalar conversion used before scalar kinds were
+/// enforced, for callers that rely on it.
+///
+/// Re-emits every string and numeric event, including object keys, as
+/// untyped text. The deserializer then converts numbers to strings, and
+/// strings to numbers and bools, as before. String spellings of arrays or
+/// associative arrays are not converted.
+struct UntypedScalars(Sink)
+{
+	Sink downstream;
+
+	auto makeFilter(S)(S sink)
+	{
+		return untypedScalars(sink);
+	}
+
+	void handle(V)(V v)
+	{
+		import ae.utils.serialization.serialization : isProtocolString, isProtocolNumeric,
+			isProtocolArray, isProtocolMap, ProtocolTextType, UntypedString,
+			rewrapArray, rewrapMap;
+
+		static if (isProtocolString!V || isProtocolNumeric!V)
+			downstream.handle(UntypedString!(ProtocolTextType!V)(v.text));
+		else static if (isProtocolArray!V)
+		{
+			auto self = &this;
+			alias R = typeof(v.reader);
+			FilteredArrayReader!(R, typeof(self)) reader = {originalReader: v.reader, config: self};
+			downstream.handle(rewrapArray(v, reader));
+		}
+		else static if (isProtocolMap!V)
+		{
+			auto self = &this;
+			alias R = typeof(v.reader);
+			FullFilteredObjectReader!(R, typeof(self)) reader = {originalReader: v.reader, config: self};
+			downstream.handle(rewrapMap(v, reader));
+		}
+		else
+			downstream.handle(v);
+	}
+}
+
+/// Wrap a deserializer with an untyped scalar filter.
+/// ---
+/// int result;
+/// auto parser = JsonParser!()(`"42"`);
+/// auto sink = untypedScalars(jsonCustomDeserializer(&result));
+/// parser.read(&sink);
+/// ---
+auto untypedScalars(Sink)(Sink sink)
+{
+	return UntypedScalars!Sink(sink);
+}
+
+// =========================================================================
 // Filter: FieldFilter
 // =========================================================================
 
@@ -1149,16 +1208,16 @@ debug(ae_unittest) unittest
 	static struct Input { string first_name; string last_name; int age; }
 	Input original = Input("John", "Doe", 30);
 
-	string[string] result;
+	SerializedObject!()[string] result;
 	auto sink = deserializer(&result);
 	auto filter = fieldRenamer(sink,
 		["first_name", "last_name"],
 		["firstName", "lastName"]);
 	Serializer.Impl!Object.read(&filter, original);
 
-	assert(result["firstName"] == "John");
-	assert(result["lastName"] == "Doe");
-	assert(result["age"] == "30");
+	assert(result["firstName"].deserializeTo!string == "John");
+	assert(result["lastName"].deserializeTo!string == "Doe");
+	assert(result["age"].deserializeTo!int == 30);
 	assert("first_name" !in result);
 	assert("last_name" !in result);
 }
@@ -1275,6 +1334,50 @@ debug(ae_unittest) unittest
 	assert(result == ["1", "2", "3"]);
 }
 
+// --- UntypedScalars tests ---
+
+debug(ae_unittest) private T parseWithUntypedScalars(T)(string input)
+{
+	import ae.utils.serialization.json : JsonOptions, JsonParser, jsonCustomDeserializer;
+
+	enum options = JsonOptions(JsonOptions.NonStringKeys.asIs);
+	T result;
+	auto parser = JsonParser!(immutable(char), options)(input);
+	auto sink = untypedScalars(jsonCustomDeserializer(&result));
+	parser.read(&sink);
+	assert(parser.eof);
+	return result;
+}
+
+debug(ae_unittest) unittest
+{
+	assert(parseWithUntypedScalars!string("1") == "1");
+}
+
+debug(ae_unittest) unittest
+{
+	assert(parseWithUntypedScalars!int(`"42"`) == 42);
+}
+
+debug(ae_unittest) unittest
+{
+	assert(parseWithUntypedScalars!bool(`"true"`));
+}
+
+debug(ae_unittest) unittest
+{
+	assert(parseWithUntypedScalars!(int[][string][string])(`{"outer":{3:["42"]}}`)
+		== ["outer": ["3": [42]]]);
+}
+
+debug(ae_unittest) unittest
+{
+	import std.typecons : Tuple, tuple;
+
+	assert(parseWithUntypedScalars!(Tuple!(bool, bool, string))(`[true,false,null]`)
+		== tuple(true, false, cast(string) null));
+}
+
 // --- FieldFilter tests ---
 
 debug(ae_unittest) unittest
@@ -1297,7 +1400,7 @@ debug(ae_unittest) unittest
 	static struct Input { string name; int age; string secret; }
 
 	Input original = Input("John", 30, "hidden");
-	string[string] result;
+	SerializedObject!()[string] result;
 	auto sink = deserializer(&result);
 	auto filter = fieldFilter(sink, ["name", "age"]);
 	Serializer.Impl!Object.read(&filter, original);
@@ -1383,7 +1486,7 @@ debug(ae_unittest) unittest
 
 	Input original = Input("John", 30, "hidden");
 
-	string[string] result;
+	SerializedObject!()[string] result;
 	auto sink = deserializer(&result);
 	auto renamer = fieldRenamer(sink,
 		["first_name"],
@@ -1588,10 +1691,10 @@ debug(ae_unittest) unittest
 	Serializer.Impl!Object.read(&filter, original);
 	auto json = writer.get();
 
-	auto parsed = jsonParse!(string[string])(json);
-	assert(parsed["type"] == "image", parsed.get("type", "(missing)"));
-	assert(parsed["url"] == "pic.jpg");
-	assert(parsed["width"] == "800");
+	auto parsed = jsonParse!(SerializedObject!()[string])(json);
+	assert(parsed["type"].deserializeTo!string == "image");
+	assert(parsed["url"].deserializeTo!string == "pic.jpg");
+	assert(parsed["width"].deserializeTo!int == 800);
 	assert("image" !in parsed);
 }
 
@@ -1747,14 +1850,15 @@ debug(ae_unittest) unittest
 		auto tagSO = "type" in obj._object;
 		if (tagSO is null)
 			return obj;
-		string tagStr;
-		auto tvSink = deserializer(&tagStr);
-		tagSO.read(tvSink);
+		auto tag = tagSO.deserializeTo!int;
 
 		string fieldName;
-		if (tagStr == "1") fieldName = "image";
-		else if (tagStr == "2") fieldName = "text";
-		else return obj;
+		if (tag == 1)
+			fieldName = "image";
+		else if (tag == 2)
+			fieldName = "text";
+		else
+			return obj;
 
 		SO inner;
 		inner.type = SO.Type.object;
@@ -1770,4 +1874,97 @@ debug(ae_unittest) unittest
 
 	assert(result.image.url == "pic.jpg");
 	assert(result.image.width == 800);
+}
+
+// --- SerializedObject capture through reader-wrapping filters ---
+
+debug(ae_unittest) unittest
+{
+	import ae.utils.serialization.json : JsonParser, jsonCustomDeserializer, jsonParse, toJson;
+
+	alias SO = SerializedObject!();
+
+	static void check(alias wrap)(string input, string expected)
+	{
+		SO direct;
+		SO[string] fields;
+
+		auto directFilter = wrap(&direct);
+		auto directParser = JsonParser!()(input);
+		directParser.read(&directFilter);
+		assert(directParser.eof);
+
+		auto fieldsFilter = wrap(jsonCustomDeserializer(&fields));
+		auto fieldsParser = JsonParser!()(input);
+		fieldsParser.read(&fieldsFilter);
+		assert(fieldsParser.eof);
+
+		auto expectedFields = jsonParse!(SO[string])(expected);
+		assert(direct.length == expectedFields.length);
+		assert(fields.length == expectedFields.length);
+		foreach (key, ref value; expectedFields)
+		{
+			assert(key in direct);
+			assert(key in fields);
+			assert(toJson(direct[key]) == toJson(value));
+			assert(toJson(fields[key]) == toJson(value));
+		}
+	}
+
+	check!(sink => recursionLimiter(sink, 8))(
+		`{"x":[{"n":42}]}`, `{"x":[{"n":42}]}`);
+	check!(sink => fieldRenamer(sink, ["n"], ["number"]))(
+		`{"x":[{"n":42}]}`, `{"x":[{"number":42}]}`);
+	check!(sink => typeCoercer(sink, true))(
+		`{"x":[{"n":"42"}]}`, `{"x":[{"n":42}]}`);
+	check!(sink => untypedScalars(sink))(
+		`{"x":[{"n":42}]}`, `{"x":[{"n":"42"}]}`);
+	check!(sink => fieldFilter(sink, ["x", "n"]))(
+		`{"x":[{"n":42,"secret":1}]}`, `{"x":[{"n":42}]}`);
+	check!(sink => taggedUnionFilter(sink, "type"))(
+		`{"x":[{"type":"variant","n":42}]}`, `{"x":[{"variant":{"n":42}}]}`);
+	check!(sink => envelopeUnwrapFilter(sink, "type", ["variant"]))(
+		`{"variant":{"x":[{"n":42}]}}`, `{"type":"variant","x":[{"n":42}]}`);
+	check!(sink => objectTransformFilter(sink, (SO obj)
+	{
+		obj.remove("secret");
+		return obj;
+	}))(`{"x":[{"n":42,"secret":1}]}`, `{"x":[{"n":42}]}`);
+}
+
+debug(ae_unittest) unittest
+{
+	alias SO = SerializedObject!();
+
+	auto result = parseWithUntypedScalars!(SO[string])(`{"x":["42"]}`);
+	assert(result["x"].deserializeTo!(int[]) == [42]);
+}
+
+debug(ae_unittest) unittest
+{
+	import ae.utils.serialization.json : JsonParser;
+
+	alias SO = SerializedObject!();
+	SO result;
+	auto filter = untypedScalars(&result);
+	auto parser = JsonParser!()("[1]");
+	parser.read(&filter);
+
+	assert(result.length == 1);
+	assert(result[0].type == SO.Type.string_);
+	assert(result.deserializeTo!(int[]) == [1]);
+}
+
+debug(ae_unittest) unittest
+{
+	import ae.utils.serialization.json : JsonParser, jsonCustomDeserializer;
+
+	alias SO = SerializedObject!();
+	SO[string] result;
+	auto transform = objectTransformFilter(jsonCustomDeserializer(&result), (SO obj) => obj);
+	auto filter = untypedScalars(&transform);
+	auto parser = JsonParser!()(`{"x":["42"]}`);
+	parser.read(&filter);
+
+	assert(result["x"].deserializeTo!(int[]) == [42]);
 }
