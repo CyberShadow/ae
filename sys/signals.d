@@ -275,19 +275,17 @@ debug(ae_unittest) unittest
 	import core.time : MonoTime, msecs;
 
 	auto target = pthread_self();
-	shared bool done;
+	auto end = MonoTime.currTime + 200.msecs;
+	// The sender stops on its own deadline: it may signal faster
+	// than the target can handle, in which case the target only
+	// runs signal handlers and never gets to check any flag.
 	auto sender = new Thread({
-		while (!atomicLoad(done))
+		while (MonoTime.currTime < end)
 			pthread_kill(target, testSignal);
 	}).start();
-	scope(exit)
-	{
-		atomicStore(done, true);
-		sender.join();
-	}
+	scope(exit) sender.join();
 
 	SignalHandler fn1 = {}, fn2 = {};
-	auto end = MonoTime.currTime + 200.msecs;
 	while (MonoTime.currTime < end)
 	{
 		addSignalHandler(testSignal, fn1);
