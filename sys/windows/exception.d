@@ -59,5 +59,6 @@ T wenforce(T)(T cond, string str=null)
 	if (cond)
 		return cond;
 
-	throw new WindowsException(GetLastError(), str);
+	immutable error = GetLastError();
+	throw new WindowsException(error, str);
 }
