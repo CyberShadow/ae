@@ -1018,6 +1018,17 @@ static if (eventLoopMechanism == EventLoopMechanism.select)
 				if (!haveActive && !mainTimer.hasNonDaemonTasks() && !nextTickHandlers.length)
 				{
 					debug (ASOCKETS) stderr.writeln("No more sockets or timer events, exiting loop.");
+					import ae.utils.cidebug : dlog, cidebugEnabled = enabled;
+					dlog("loop-exit(nsockets)", sockets.length);
+					if (cidebugEnabled)
+					{
+						import core.stdc.stdio : fprintf, stderr;
+						foreach (conn; sockets)
+							fprintf(stderr, "CIDEBUG exit socket %.*s handle=%lld notifyRead=%d daemonRead=%d notifyWrite=%d daemonWrite=%d\n",
+								cast(int)conn.classinfo.name.length, conn.classinfo.name.ptr,
+								conn.socket ? cast(long)conn.socket.handle : -1L,
+								conn.notifyRead, conn.daemonRead, conn.notifyWrite, conn.daemonWrite);
+					}
 					break;
 				}
 
@@ -1063,6 +1074,7 @@ static if (eventLoopMechanism == EventLoopMechanism.select)
 					events = Socket.select(readset, writeset, exceptset);
 
 				debug (ASOCKETS) stderr.writefln("%d events fired.", events);
+				{ import ae.utils.cidebug : dlog; import core.stdc.errno : errno; dlog("select(events,errno)", events, events < 0 ? errno : 0); }
 
 				// Update time after sleeping
 				now = MonoTime.currTime();

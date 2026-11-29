@@ -209,6 +209,7 @@ shared static ~this() { foreach (h; handlers) h.close(); }
 extern(C) void sighandle(int signum) nothrow @system
 {
 	auto list = cast(const(HandlerList)*)atomicLoad!(MemoryOrder.acq)(handlers[signum].list);
+	{ import ae.utils.cidebug : dlog; dlog("sighandle(signum,nfns)", signum, list.fns.length); }
 	foreach (fn; list.fns)
 		fn();
 }

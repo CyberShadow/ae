@@ -87,12 +87,22 @@ private:
 			super(pair[0]);
 			pinger = pair[1];
 			this.handleReadData = &onReadData;
+			this.handleDisconnect = (string reason, DisconnectType type) {
+				import ae.utils.cidebug : dlog, enabled;
+				dlog("anchor-disconnect(type)", type);
+				if (enabled)
+				{
+					import core.stdc.stdio : fprintf, stderr;
+					fprintf(stderr, "CIDEBUG anchor disconnect reason: %.*s\n", cast(int)reason.length, reason.ptr);
+				}
+			};
 			this.daemon = daemon;
 			this.daemonRead = daemon;
 		}
 
 		void onReadData(Data data)
 		{
+			{ import ae.utils.cidebug : dlog; dlog("anchor-read(bytes,pending)", data.length, numPending); }
 			data.asDataOf!size_t.enter((scope indices) {
 				foreach (index; indices)
 				{
@@ -120,7 +130,8 @@ private:
 	{
 		size_t[1] data;
 		data[0] = index;
-		socket.pinger.send(data[]);
+		auto sent = socket.pinger.send(data[]);
+		{ import ae.utils.cidebug : dlog; import core.stdc.errno : errno; dlog("anchor-send(sent,errno)", sent, sent < 0 ? errno : 0); }
 	}
 
 	void runCommand(Command command) nothrow @nogc

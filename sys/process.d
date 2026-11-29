@@ -61,6 +61,7 @@ version (Posix)
 
 		void handler() nothrow @nogc
 		{
+			{ import ae.utils.cidebug : dlog; import core.sys.posix.pthread : pthread_self; dlog("handler(pthread)", cast(long)pthread_self()); }
 			anchor.runAsync(
 				{
 					if (removed)
@@ -73,6 +74,7 @@ version (Posix)
 					// Linux may coalesce multiple SIGCHLD into one, so
 					// we need to explicitly check if our process exited.
 					auto result = tryWait(pid);
+					{ import ae.utils.cidebug : dlog; dlog("tryWait(terminated,status)", result.terminated, result.status); }
 					if (result.terminated)
 					{
 						removed = true;
@@ -94,15 +96,44 @@ version (Posix)
 
 	debug(ae_unittest) unittest
 	{
-		string order;
+		import ae.utils.cidebug;
+		import core.stdc.stdio : fprintf, stderr;
+		import core.sys.posix.pthread : pthread_self;
+		import core.sys.posix.sys.wait : waitpid, WNOHANG;
 
-		auto pid = spawnProcess(["sleep", "1"]);
-		asyncWait(pid, (int status) { assert(status == 0); order ~= "b"; });
-		setTimeout({ order ~= "a"; },  500.msecs);
-		setTimeout({ order ~= "c"; }, 1500.msecs);
-		socketManager.loop();
+		enabled = true;
+		scope(exit) enabled = false;
+		int failures;
+		foreach (iteration; 0 .. 20)
+		{
+			string order;
+			dlogReset();
+			dlog("main-thread", cast(long)pthread_self());
 
-		assert(order == "abc");
+			auto pid = spawnProcess(["sleep", "1"]);
+			dlog("spawned(pid)", pid.processID);
+			asyncWait(pid, (int status) { assert(status == 0); order ~= "b"; dlog("b"); });
+			setTimeout({ order ~= "a"; dlog("a"); },  500.msecs);
+			setTimeout({ order ~= "c"; dlog("c"); }, 1500.msecs);
+			dlog("loop-start");
+			socketManager.loop();
+			dlog("loop-returned");
+
+			if (order != "abc")
+			{
+				failures++;
+				int status;
+				auto pidNum = pid.processID;
+				auto r = waitpid(pidNum, &status, WNOHANG);
+				fprintf(stderr, "CIDEBUG iteration %d: order=%.*s waitpid(WNOHANG)=%d status=%d\n",
+					iteration, cast(int)order.length, order.ptr, r, status);
+				dlogDump();
+				if (r == 0)
+					waitpid(pidNum, &status, 0);
+			}
+		}
+		fprintf(stderr, "CIDEBUG asyncWait test: %d/20 failures\n", failures);
+		assert(failures == 0);
 	}
 
 	// The process exits before asyncWait is called.
