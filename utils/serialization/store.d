@@ -75,6 +75,22 @@ private struct SOValueReader(SO)
 	}
 }
 
+// Provenance affects replay, but is not part of the captured value.
+private struct StringProvenance
+{
+	bool untyped;
+
+	bool opEquals(ref const StringProvenance) const pure nothrow @safe @nogc
+	{
+		return true;
+	}
+
+	size_t toHash() const pure nothrow @safe @nogc
+	{
+		return 0;
+	}
+}
+
 /// A discriminated union type which can be used as both a serialization
 /// sink and source. Similar to `std.json.JSONValue`.
 ///
@@ -100,6 +116,7 @@ struct SerializedObject(C = immutable(char))
 	// Separate fields (not a union) -- the GC must be able to see
 	// all pointer-bearing fields so it can trace them properly.
 	private bool _boolean;
+	private StringProvenance _stringProvenance;
 	private S _numeric;
 	private S _string;
 	package SerializedObject[] _array;
@@ -195,6 +212,7 @@ struct SerializedObject(C = immutable(char))
 	{
 		type = Type.string_;
 		_string = v.to!S;
+		_stringProvenance.untyped = false;
 	}
 
 	void opAssign(typeof(null) _)
@@ -297,7 +315,7 @@ struct SerializedObject(C = immutable(char))
 	{
 		import ae.utils.serialization.serialization : isProtocolNull, isProtocolBoolean,
 			isProtocolNumeric, isProtocolString, isProtocolArray, isProtocolMap,
-			isProtocolField, ProtocolTextType, retainText;
+			isProtocolField, ProtocolTextType, retainText, stringIsUntyped;
 
 		static if (isProtocolNull!V)
 		{
@@ -321,6 +339,7 @@ struct SerializedObject(C = immutable(char))
 			assert(type == Type.none);
 			type = Type.string_;
 			_string = retainText!S(v.text);
+			_stringProvenance.untyped = stringIsUntyped!V;
 		}
 		else static if (isProtocolArray!V)
 		{
@@ -396,7 +415,7 @@ struct SerializedObject(C = immutable(char))
 	static void readImpl(Sink)(SerializedObject* self, Sink sink)
 	{
 		import ae.utils.serialization.serialization : Null, Boolean, Numeric,
-			String, Array, Map;
+			String, UntypedString, Array, Map;
 
 		final switch (self.type)
 		{
@@ -406,7 +425,10 @@ struct SerializedObject(C = immutable(char))
 				sink.handle(Numeric!(typeof(self._numeric))(self._numeric));
 				break;
 			case Type.string_:
-				sink.handle(String!(typeof(self._string))(self._string));
+				if (self._stringProvenance.untyped)
+					sink.handle(UntypedString!(typeof(self._string))(self._string));
+				else
+					sink.handle(String!(typeof(self._string))(self._string));
 				break;
 			case Type.null_:
 				sink.handle(Null());
@@ -638,4 +660,44 @@ debug(ae_unittest) unittest
 	assert(result.b.a.x == 99);
 	assert(result.b.name == "deep");
 	assert(result.nums == [10, 20]);
+}
+
+debug(ae_unittest) unittest
+{
+	import std.typecons : tuple;
+	import ae.utils.serialization.csv : parseCsv;
+	import ae.utils.serialization.serialization : StringMarkerProbe, UntypedString;
+	import ae.utils.serialization.sini : parseSiniString;
+	import ae.utils.serialization.xml : parseXml;
+
+	alias SO = SerializedObject!(immutable(char));
+	SO object;
+	object.handle(UntypedString!string("42"));
+	assert(object.type == SO.Type.string_);
+
+	StringMarkerProbe probe;
+	object.read(&probe);
+	assert(probe.events == [tuple("42", true)]);
+
+	auto typed = SO("42");
+	assert(object == typed);
+	assert(object != SO("43"));
+	assert(object != SO(42));
+	assert([object] == [typed]);
+	assert(["count": object] == ["count": typed]);
+	assert(SO([object]) == SO([typed]));
+	assert(SO(["count": object]) == SO(["count": typed]));
+	assert(hashOf(object) == hashOf(typed));
+	assert(hashOf(SO([object])) == hashOf(SO([typed])));
+	assert(hashOf(SO(["count": object])) == hashOf(SO(["count": typed])));
+	auto keyed = [object: "found"];
+	assert(keyed[typed] == "found");
+	assert(parseCsv!(SO[])("count\n42\n")[0]["count"] == typed);
+	assert(parseXml!SO("<count>42</count>") == typed);
+	assert(parseSiniString!SO("count=42")["count"] == typed);
+
+	object = "42";
+	probe = StringMarkerProbe.init;
+	object.read(&probe);
+	assert(probe.events == [tuple("42", false)]);
 }

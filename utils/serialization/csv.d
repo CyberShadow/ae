@@ -9,8 +9,9 @@
  * With a header row, data rows are emitted as objects (field names from
  * the header). Without, rows are emitted as arrays of strings.
  *
- * All values are emitted as strings — use `TypeCoercer` filter for
- * automatic type coercion (string → numeric/boolean).
+ * Cells are emitted as untyped text and fill string, numeric, bool and enum
+ * fields directly. Use `TypeCoercer` to produce typed events for typed sinks
+ * such as JSON output.
  *
  * License:
  *   This Source Code Form is subject to the terms of
@@ -204,8 +205,8 @@ private struct RowObjectReader
 		{
 			if (i >= row.length) break;
 			auto value = row[i];
-			CsvStringReader nr = {s: header};
-			CsvStringReader vr = {s: value};
+			CsvStringReader!String nr = {s: header};
+			CsvStringReader!UntypedString vr = {s: value};
 			sink.handle(Field!(typeof(nr), typeof(vr))(nr, vr));
 		}
 	}
@@ -217,20 +218,17 @@ private struct RowArrayReader
 
 	void opCall(Sink)(Sink sink)
 	{
-		import ae.utils.serialization.serialization : String;
-
 		foreach (field; row)
-			sink.handle(String!(typeof(field))(field));
+			sink.handle(UntypedString!(typeof(field))(field));
 	}
 }
 
-private struct CsvStringReader
+private struct CsvStringReader(alias Text)
 {
 	immutable(char)[] s;
 	void opCall(Sink)(Sink sink)
 	{
-		import ae.utils.serialization.serialization : String;
-		sink.handle(String!(typeof(s))(s));
+		sink.handle(Text!(typeof(s))(s));
 	}
 }
 
@@ -692,4 +690,25 @@ debug(ae_unittest) unittest
 	auto csv = toCsv!opts(rows);
 	assert(csv == "John,30,NYC\n\"a,b\",,\"say \"\"hi\"\"\"\n");
 	assert(parseCsv!(string[][], opts)(csv) == rows);
+}
+
+debug(ae_unittest) unittest
+{
+	import std.typecons : tuple;
+
+	StringMarkerProbe probe;
+	auto parser = CsvParser!()("count\n42\n");
+	parser.read(&probe);
+	assert(probe.events == [tuple("count", false), tuple("42", true)]);
+}
+
+debug(ae_unittest) unittest
+{
+	import std.typecons : tuple;
+
+	enum options = CsvOptions(',', false);
+	StringMarkerProbe probe;
+	auto parser = CsvParser!(immutable(char), options)("42,true\n");
+	parser.read(&probe);
+	assert(probe.events == [tuple("42", true), tuple("true", true)]);
 }

@@ -45,6 +45,7 @@ private enum Op : ubyte
 	arrayEnd,
 	mapBegin,
 	mapEnd,
+	untypedString,
 	// Fields are implicit: inside a map, events alternate name/value.
 	// No explicit field opcode needed — the map reader emits pairs.
 }
@@ -76,7 +77,7 @@ struct SerializationSponge
 		}
 		else static if (isProtocolString!V)
 		{
-			buffer ~= Op.string_;
+			buffer ~= stringIsUntyped!V ? Op.untypedString : Op.string_;
 			putString(to!string(v.text));
 		}
 		else static if (isProtocolArray!V)
@@ -149,6 +150,9 @@ struct SerializationSponge
 			sink.handle(String!string(s));
 			break;
 		}
+		case Op.untypedString:
+			sink.handle(UntypedString!string(getString(pos)));
+			break;
 		case Op.arrayBegin:
 		{
 			bool consumed;
@@ -531,5 +535,38 @@ debug(ae_unittest) unittest
 	JsonWriter!(StringBuilder, options) writer;
 	sponge.readAt(&writer, pos);
 	assert(writer.get() == "true");
+	assert(pos == sponge.buffer.length);
+}
+
+debug(ae_unittest) unittest
+{
+	import std.typecons : tuple;
+
+	static struct Inner
+	{
+		void opCall(Sink)(Sink sink)
+		{
+			sink.handle(UntypedString!string("42"));
+		}
+	}
+
+	static struct Outer
+	{
+		void opCall(Sink)(Sink sink)
+		{
+			sink.handle(Array!Inner(Inner.init));
+		}
+	}
+
+	SerializationSponge sponge;
+	sponge.handle(Array!Outer(Outer.init));
+
+	StringMarkerProbe probe;
+	sponge.read(&probe);
+	assert(probe.events == [tuple("42", true)]);
+
+	DrainSink drain;
+	size_t pos;
+	sponge.readAt(&drain, pos);
 	assert(pos == sponge.buffer.length);
 }

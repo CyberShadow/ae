@@ -5,7 +5,7 @@
  * serialization protocol from `ae.utils.serialization.serialization`.
  *
  * Strategy: buffer the INI into a `SerializedObject` tree, then replay.
- * INI sections map to nested objects; key=value pairs become string fields.
+ * INI sections map to nested objects, and assignment values are untyped text.
  * Dot-separated section names (e.g. `[server.tls]`) create nested objects.
  *
  * License:
@@ -129,8 +129,7 @@ struct SiniParser
 		if (current.type == SO.Type.none)
 			current.type = SO.Type.object;
 		current._object[leafKey] = SO.init;
-		import ae.utils.serialization.serialization : String;
-		current._object[leafKey].handle(String!(typeof(value))(value));
+		current._object[leafKey].handle(UntypedString!(typeof(value))(value));
 	}
 }
 
@@ -521,4 +520,13 @@ debug(ae_unittest) unittest
 
 	// SINI writes root keys before sections.
 	testFieldSkipping!readInto(["valueOnly", "kept", "after", "skipped", "nameOnly"]);
+}
+
+debug(ae_unittest) unittest
+{
+	import std.typecons : tuple;
+
+	StringMarkerProbe probe;
+	SiniParser.read(["[server]", "port=42"], &probe);
+	assert(probe.events == [tuple("server", false), tuple("port", false), tuple("42", true)]);
 }

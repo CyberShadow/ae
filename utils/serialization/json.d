@@ -2319,3 +2319,13 @@ debug(ae_unittest) unittest
 		assert(jsonParse!(int[S])(("{" ~ input.to!string ~ ":1}").to!S)[expected] == 1);
 	}}
 }
+
+debug(ae_unittest) unittest
+{
+	import std.typecons : tuple;
+
+	StringMarkerProbe probe;
+	auto parser = JsonParser!()(`"42"`);
+	parser.read(&probe);
+	assert(probe.events == [tuple("42", false)]);
+}

@@ -206,6 +206,14 @@ struct NativeNumeric(N) if (isIntegral!N || isFloatingPoint!N)
 }
 
 struct String(S) { S text; }
+
+/// Scalar text from a format that does not identify scalar kinds.
+struct UntypedString(S)
+{
+	S text;
+	enum isProtocolString = true;
+	enum untyped = true;
+}
 struct Array(Reader) { Reader reader; }
 struct Map(Reader) { Reader reader; }
 struct Field(NR, VR) { NR nameReader; VR valueReader; }
@@ -270,6 +278,8 @@ private template isCustomProtocolNumeric(V)
 /// it once per event and reuse the result. The text is valid only during
 /// `handle` unless its element type is immutable. Copy borrowed text to
 /// retain it beyond the call.
+/// Optional: `untyped = true` marks text from a format that carries every
+/// scalar kind as text. Such text may also fill numeric and bool destinations.
 enum bool isProtocolString(V) = is(V : String!S, S) || isCustomProtocolString!V;
 
 private template isCustomProtocolString(V)
@@ -323,6 +333,15 @@ private template isCustomProtocolField(V)
 // ---------------------------------------------------------------------------
 // Property accessor templates
 // ---------------------------------------------------------------------------
+
+/// Whether a string protocol value represents an untyped scalar.
+template stringIsUntyped(V)
+{
+	static if (isProtocolString!V && __traits(hasMember, V, "untyped"))
+		enum bool stringIsUntyped = V.untyped;
+	else
+		enum bool stringIsUntyped = false;
+}
 
 /// Whether a map protocol value allows repeated keys (e.g., SDL repeated tags).
 template mapAllowRepeatedKeys(V)
@@ -2151,5 +2170,27 @@ debug(ae_unittest) unittest
 		auto sink = deserializer(&result);
 		sink.handle(event);
 		assert(result == 42.5);
+	}
+}
+
+debug(ae_unittest) package struct StringMarkerProbe
+{
+	import std.typecons : Tuple;
+
+	Tuple!(string, bool)[] events;
+
+	void handle(V)(V value)
+	{
+		static if (isProtocolString!V)
+			events ~= typeof(events[0])(value.text.idup, stringIsUntyped!V);
+		else static if (isProtocolArray!V || isProtocolMap!V)
+			value.reader(&this);
+		else static if (isProtocolField!V)
+		{
+			value.nameReader(&this);
+			value.valueReader(&this);
+		}
+		else
+			assert(false, "Unexpected event in string marker test");
 	}
 }

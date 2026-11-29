@@ -8,6 +8,7 @@
  * Provides bidirectional adapters between the two protocols:
  * - `FlatToCallbackAdapter` — receives flat events, emits callback protocol
  * - `CallbackToFlatAdapter` — receives callback protocol, emits flat events
+ * Untyped strings become ordinary strings when passing through the flat API.
  *
  * License:
  *   This Source Code Form is subject to the terms of
@@ -610,4 +611,20 @@ debug(ae_unittest) unittest
 	}
 
 	testElementSkipping!readInto();
+}
+
+debug(ae_unittest) unittest
+{
+	string result;
+	auto flat = flatToCallback(deserializer(&result));
+	auto callbacks = callbackToFlat(&flat);
+	callbacks.handle(UntypedString!string("42"));
+	assert(result == "42");
+
+	import std.typecons : tuple;
+	StringMarkerProbe probe;
+	auto probeFlat = flatToCallback(&probe);
+	auto probeCallbacks = callbackToFlat(&probeFlat);
+	probeCallbacks.handle(UntypedString!string("42"));
+	assert(probe.events == [tuple("42", false)]);
 }

@@ -7,7 +7,7 @@
  *
  * For reading, both XML attributes and child elements map to
  * `handleField` calls — the Deserializer doesn't need to know the
- * difference.
+ * difference. Attribute values and element text are emitted as untyped text.
  *
  * For writing, the distinction matters: XML attributes must appear in
  * the opening tag, before child elements. The writer uses a two-pass
@@ -150,14 +150,14 @@ struct XmlParser(C = immutable(char))
 	/// Parse an element and emit events into the sink.
 	void readElement(Sink)(Sink sink)
 	{
-		import ae.utils.serialization.serialization : Null, String, Map;
+		import ae.utils.serialization.serialization : Null, UntypedString, Map;
 
 		skipWhitespace();
 		if (peek() != '<')
 		{
 			// Text content
 			auto text = decodeEntities(readUntil('<'));
-			sink.handle(String!(typeof(text))(text));
+			sink.handle(UntypedString!(typeof(text))(text));
 			return;
 		}
 
@@ -214,7 +214,7 @@ struct XmlParser(C = immutable(char))
 			enforce(next() == '>');
 
 			if (attrs.length == 0)
-				sink.handle(String!(typeof(textContent))(textContent));
+				sink.handle(UntypedString!(typeof(textContent))(textContent));
 			else
 			{
 				XmlTextWithAttrsReader!(typeof(this)) er = {attrs: attrs, text: textContent};
@@ -250,8 +250,8 @@ private struct XmlElementReader(Parser)
 
 		foreach (attr; attrs)
 		{
-			XmlStringReader nr = {s: attr[0]};
-			XmlStringReader vr = {s: attr[1]};
+			XmlStringReader!String nr = {s: attr[0]};
+			XmlStringReader!UntypedString vr = {s: attr[1]};
 			sink.handle(Field!(typeof(nr), typeof(vr))(nr, vr));
 		}
 
@@ -269,7 +269,7 @@ private struct XmlElementReader(Parser)
 			parser.p -= childName.length;
 			parser.p--;
 
-			XmlStringReader nr = {s: childName};
+			XmlStringReader!String nr = {s: childName};
 			bool valueRead;
 			XmlChildValueReader!Parser vr = {parser: parser, consumed: &valueRead};
 			sink.handle(Field!(typeof(nr), typeof(vr))(nr, vr));
@@ -301,14 +301,14 @@ private struct XmlTextWithAttrsReader(Parser)
 
 		foreach (attr; attrs)
 		{
-			XmlStringReader nr = {s: attr[0]};
-			XmlStringReader vr = {s: attr[1]};
+			XmlStringReader!String nr = {s: attr[0]};
+			XmlStringReader!UntypedString vr = {s: attr[1]};
 			sink.handle(Field!(typeof(nr), typeof(vr))(nr, vr));
 		}
 		if (text.length > 0)
 		{
-			XmlStringReader nr = {s: "#text"};
-			XmlStringReader vr = {s: text};
+			XmlStringReader!String nr = {s: "#text"};
+			XmlStringReader!UntypedString vr = {s: text};
 			sink.handle(Field!(typeof(nr), typeof(vr))(nr, vr));
 		}
 	}
@@ -327,13 +327,12 @@ private struct XmlChildValueReader(Parser)
 	}
 }
 
-private struct XmlStringReader
+private struct XmlStringReader(alias Text)
 {
 	immutable(char)[] s;
 	void opCall(Sink)(Sink sink)
 	{
-		import ae.utils.serialization.serialization : String;
-		sink.handle(String!(typeof(s))(s));
+		sink.handle(Text!(typeof(s))(s));
 	}
 }
 
@@ -697,4 +696,20 @@ debug(ae_unittest) unittest
 	parser.read(&sink);
 	assert(sink.events == 1);
 	assert(parser.p == xml.length);
+}
+
+debug(ae_unittest) unittest
+{
+	import std.typecons : tuple;
+
+	StringMarkerProbe probe;
+	auto parser = XmlParser!()(`<root count="42"><plain>true</plain><label id="7">hello</label></root>`);
+	parser.read(&probe);
+	assert(probe.events == [
+		tuple("count", false), tuple("42", true),
+		tuple("plain", false), tuple("true", true),
+		tuple("label", false),
+		tuple("id", false), tuple("7", true),
+		tuple("#text", false), tuple("hello", true),
+	]);
 }
