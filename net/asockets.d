@@ -70,6 +70,7 @@ private enum eventLoopMechanism = {
 }();
 
 package(ae) enum bool isIocpEventLoop = (eventLoopMechanism == EventLoopMechanism.iocp);
+package(ae) enum bool isLibevEventLoop = (eventLoopMechanism == EventLoopMechanism.libev);
 
 static if (eventLoopMechanism == EventLoopMechanism.epoll)
 {

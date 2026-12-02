@@ -47,60 +47,204 @@ string getCurrentUser()
 
 version (Posix)
 {
-	import ae.net.sync;
+	import ae.net.asockets : onNextTick, socketManager;
+	import ae.net.sync : ThreadAnchor, thisThread;
 	import ae.sys.signals;
 
 	import std.process;
 
-	/// Asynchronously wait for a process to terminate.
-	void asyncWait(Pid pid, void delegate(int status) dg)
+	private struct Reaper
 	{
-		import std.typecons : No;
-		auto anchor = new ThreadAnchor(No.daemon);
-		bool removed;
+		ThreadAnchor.Wake wake;
+		size_t reservations;
+		void delegate(int status)[][Pid] adopted;
 
-		void handler() nothrow @nogc
+		size_t outstanding() nothrow @nogc
 		{
-			anchor.runAsync(
-				{
-					if (removed)
-					{
-						// Race: another SIGCHLD fired before we could
-						// call removeSignalHandler in the main thread
-						return;
-					}
-
-					// Linux may coalesce multiple SIGCHLD into one, so
-					// we need to explicitly check if our process exited.
-					auto result = tryWait(pid);
-					if (result.terminated)
-					{
-						removed = true;
-						removeSignalHandler(SIGCHLD, &handler);
-						dg(result.status);
-						anchor.close();
-					}
-				});
+			return reservations + adopted.length;
 		}
 
-		addSignalHandler(SIGCHLD, &handler);
+		void prepare()
+		{
+			if (!wake)
+				wake = thisThread.addWake(() nothrow { onNextTick(socketManager, { reaper.reap(); }); });
+			if (!outstanding)
+			{
+				addSignalHandler(SIGCHLD, &wake.fire);
+				wake.keepAlive = true;
+			}
+			reservations++;
+		}
 
-		// The process may have exited before the handler was registered,
-		// in which case we would never get a SIGCHLD for it.
-		handler();
+		void release() nothrow
+		{
+			reservations--;
+			if (!outstanding)
+				retire();
+		}
+
+		void retire() nothrow
+		{
+			wake.keepAlive = false;
+			removeSignalHandler(SIGCHLD, &wake.fire);
+		}
+
+		void adopt(ref AsyncWaitReservation reservation, Pid pid, void delegate(int status) dg) nothrow
+		{
+			assert(reservation.owner is &this);
+			reservation.owner = null;
+			reservations--;
+			adopted[pid] ~= dg;
+		}
+
+		void reap()
+		{
+			foreach (pid; adopted.keys)
+			{
+				auto result = tryWait(pid);
+				if (!result.terminated)
+					continue;
+				auto callbacks = adopted[pid];
+				adopted.remove(pid);
+				if (!outstanding)
+					retire();
+				foreach (callback; callbacks)
+					callback(result.status);
+			}
+		}
 	}
 
-	debug(ae_unittest) import ae.sys.timing, ae.net.asockets;
+	private Reaper reaper;
+
+	/// A reserved asynchronous wait, returned by `prepareAsyncWait`.
+	/// Must be consumed (by `asyncWaitPrepared`) or destroyed
+	/// on the thread which created it.
+	struct AsyncWaitReservation
+	{
+		@disable this(this);
+		private Reaper* owner;
+
+		~this() nothrow
+		{
+			if (owner)
+			{
+				assert(owner is &reaper);
+				owner = null;
+				reaper.release();
+			}
+		}
+	}
+
+	static assert(__traits(compiles, () nothrow { AsyncWaitReservation reservation; }));
+
+	/**
+	 * Perform fallible setup for an asynchronous wait before spawning a child.
+	 *
+	 * Must be called on the thread whose `ae.net.asockets` event loop
+	 * (`socketManager`) is to run the callback.
+	 *
+	 * A `SIGCHLD` handler is registered (via `ae.sys.signals`) only while
+	 * the thread has outstanding reservations or adopted children.
+	 * `SIGCHLD` must not be owned by a handler installed outside of
+	 * `ae.sys.signals` (such as by libev child watchers or a direct call to
+	 * `sigaction`), otherwise installation asserts.
+	 *
+	 * Example:
+	 * ---
+	 * auto reservation = prepareAsyncWait();
+	 * auto pid = spawnProcess(["true"]);
+	 * asyncWaitPrepared(reservation, pid, &onExit);
+	 * ---
+	 */
+	AsyncWaitReservation prepareAsyncWait()
+	{
+		reaper.prepare();
+		return AsyncWaitReservation(&reaper);
+	}
+
+	/**
+	 * Consume a reservation and call `dg` from this thread's event loop when
+	 * `pid` exits. Must be called on the thread which created the reservation.
+	 */
+	void asyncWaitPrepared(ref AsyncWaitReservation reservation, Pid pid, void delegate(int status) dg) nothrow
+	{
+		reaper.adopt(reservation, pid, dg);
+	}
+
+	/// Asynchronously wait for a process to terminate.
+	/// Like `prepareAsyncWait` followed by `asyncWaitPrepared`, and subject
+	/// to the same requirements, but also checks for a child which has
+	/// already exited.
+	/// Prefer calling those separately, before and after spawning, so that
+	/// fallible setup is complete before the child is spawned.
+	void asyncWait(Pid pid, void delegate(int status) dg)
+	{
+		auto reservation = prepareAsyncWait();
+		asyncWaitPrepared(reservation, pid, dg);
+		reaper.wake.fire();
+	}
+
+	/// Number of reservations and adopted children not yet reaped on this thread.
+	size_t pendingAsyncWaits() nothrow @nogc
+	{
+		return reaper.outstanding;
+	}
+
+	debug(ae_unittest) import ae.sys.timing;
+	debug(ae_unittest) import ae.net.asockets : loopWithWatchdog;
+
+	debug(ae_unittest)
+	{
+		private auto sigchldDisposition()
+		{
+			sigaction_t action;
+			assert(sigaction(SIGCHLD, null, &action) == 0);
+			return action.sa_handler;
+		}
+
+		private enum checkAsyncWaitCleanup = q{
+			auto originalSigchld = sigchldDisposition();
+			scope(success)
+			{
+				assert(pendingAsyncWaits() == 0, "Asynchronous waits are still pending");
+				assert(sigchldDisposition() == originalSigchld, "SIGCHLD disposition was not restored");
+			}
+		};
+
+		// druntime declares Darwin's siginfo_t as 72 bytes, but XNU's is 104 on
+		// LP64 and waitid writes all of it.
+		// TODO: Remove once the minimum supported compiler includes the druntime fix.
+		private void waitidChild(Pid pid, int options)
+		{
+			import core.sys.posix.sys.wait : waitid, idtype_t;
+
+			static union Info { siginfo_t info; ubyte[104] xnu; }
+			Info info;
+			assert(waitid(idtype_t.P_PID, pid.processID, &info.info, options) == 0);
+		}
+
+		private void waitForExit(Pid pid)
+		{
+			import core.sys.posix.sys.wait : WEXITED, WNOWAIT;
+
+			waitidChild(pid, WEXITED | WNOWAIT);
+		}
+
+		static assert(is(typeof(&asyncWaitPrepared) ==
+			void function(ref AsyncWaitReservation, Pid, void delegate(int)) nothrow));
+	}
 
 	debug(ae_unittest) unittest
 	{
+		mixin(checkAsyncWaitCleanup);
+
 		string order;
 
 		auto pid = spawnProcess(["sleep", "1"]);
 		asyncWait(pid, (int status) { assert(status == 0); order ~= "b"; });
 		setTimeout({ order ~= "a"; },  500.msecs);
 		setTimeout({ order ~= "c"; }, 1500.msecs);
-		socketManager.loop();
+		loopWithWatchdog("Timed out waiting for the process exit callback");
 
 		assert(order == "abc");
 	}
@@ -108,21 +252,133 @@ version (Posix)
 	// The process exits before asyncWait is called.
 	debug(ae_unittest) unittest
 	{
-		import core.sys.posix.signal : siginfo_t;
-		import core.sys.posix.sys.wait : waitid, idtype_t, WEXITED, WNOWAIT;
+		mixin(checkAsyncWaitCleanup);
 
 		auto pid = spawnProcess(["true"]);
 
 		// Wait for the process to exit, without reaping it.
-		siginfo_t info;
-		auto ret = waitid(idtype_t.P_PID, pid.processID, &info, WEXITED | WNOWAIT);
-		assert(ret == 0);
+		waitForExit(pid);
 
 		bool called;
 		asyncWait(pid, (int status) { assert(status == 0); called = true; });
-		socketManager.loop();
+		loopWithWatchdog("Timed out waiting for the process exit callback");
 
 		assert(called);
+	}
+
+	// Each registration receives the same child's exit status.
+	debug(ae_unittest) unittest
+	{
+		mixin(checkAsyncWaitCleanup);
+
+		auto pid = spawnProcess(["sh", "-c", "exit 17"]);
+		int firstCalls, secondCalls;
+		asyncWait(pid, (int status) {
+			assert(status == 17);
+			firstCalls++;
+		});
+		asyncWait(pid, (int status) {
+			assert(status == 17);
+			secondCalls++;
+		});
+		assert(pendingAsyncWaits() == 1);
+		loopWithWatchdog("Timed out waiting for duplicate registrations");
+		assert(firstCalls == 1 && secondCalls == 1);
+	}
+
+	// The handler is installed during prepare and retired before dispatch.
+	debug(ae_unittest) unittest
+	{
+		mixin(checkAsyncWaitCleanup);
+
+		auto installed = (() {
+			SignalHandler probe = () nothrow {};
+			addSignalHandler(SIGCHLD, probe);
+			scope(exit) removeSignalHandler(SIGCHLD, probe);
+			return sigchldDisposition();
+		})();
+		assert(sigchldDisposition() == originalSigchld);
+		auto reservation = prepareAsyncWait();
+		assert(pendingAsyncWaits() == 1);
+		assert(sigchldDisposition() == installed);
+
+		auto pid = spawnProcess(["true"]);
+		bool called;
+		asyncWaitPrepared(reservation, pid, (int status) {
+			assert(status == 0);
+			assert(pendingAsyncWaits() == 0);
+			assert(sigchldDisposition() == originalSigchld);
+			called = true;
+		});
+		loopWithWatchdog("Timed out waiting for the prepared child");
+		assert(called);
+	}
+
+	// A failed spawn releases the reservation as the exception unwinds.
+	debug(ae_unittest) unittest
+	{
+		import std.exception : assertThrown;
+
+		mixin(checkAsyncWaitCleanup);
+
+		void spawnMissing()
+		{
+			auto reservation = prepareAsyncWait();
+			spawnProcess(["/nonexistent/x"]);
+		}
+
+		assertThrown!ProcessException(spawnMissing());
+		loopWithWatchdog("Spawn failure left the reaper keeping the loop alive");
+	}
+
+	// Preparing before spawning preserves the status when SIGCHLD was ignored.
+	debug(ae_unittest) unittest
+	{
+		mixin(checkAsyncWaitCleanup);
+
+		sigaction_t ignored, original;
+		ignored.sa_handler = SIG_IGN;
+		assert(sigemptyset(&ignored.sa_mask) == 0);
+		assert(sigaction(SIGCHLD, &ignored, &original) == 0);
+		scope(exit) assert(sigaction(SIGCHLD, &original, null) == 0);
+
+		auto reservation = prepareAsyncWait();
+		auto pid = spawnProcess(["sh", "-c", "exit 7"]);
+		waitForExit(pid);
+		int status = -1;
+		asyncWaitPrepared(reservation, pid, (int result) { status = result; });
+		loopWithWatchdog("Timed out waiting for a child with SIGCHLD initially ignored");
+		assert(status == 7);
+		assert(sigchldDisposition() == SIG_IGN);
+	}
+
+	// Children not adopted through asyncWait are never reaped by it.
+	debug(ae_unittest) unittest
+	{
+		mixin(checkAsyncWaitCleanup);
+
+		auto foreign = spawnProcess(["true"]);
+		waitForExit(foreign);
+		auto adoptedPid = spawnProcess(["true"]);
+		bool done;
+		asyncWait(adoptedPid, (int) { done = true; });
+		loopWithWatchdog("Timed out waiting for the adopted child");
+		assert(done);
+		assert(wait(foreign) == 0); // still ours to reap: no ECHILD
+	}
+
+	// A wake queued before retirement remains harmless after retirement.
+	debug(ae_unittest) unittest
+	{
+		mixin(checkAsyncWaitCleanup);
+
+		{
+			auto reservation = prepareAsyncWait();
+			assert(raise(SIGCHLD) == 0);
+		}
+		// The retired wake is a daemon. Keep the loop alive to process it.
+		setTimeout({}, 10.msecs);
+		loopWithWatchdog("Timed out draining the stale process wake");
 	}
 }
 
@@ -137,7 +393,7 @@ version (Windows)
 		new WindowsProcessExitWaiter(pid.osHandle, dg);
 	}
 
-	debug(ae_unittest) import ae.sys.timing, ae.net.asockets;
+	debug(ae_unittest) import ae.net.asockets : loopWithWatchdog;
 
 	debug(ae_unittest) unittest
 	{
@@ -154,7 +410,7 @@ version (Windows)
 			gotCode  = code;
 			cbThread = GetCurrentThreadId();
 		});
-		socketManager.loop();
+		loopWithWatchdog("Timed out waiting for the process exit callback");
 
 		assert(gotCode == 42, "expected exit code 42");
 		assert(cbThread == loopThread, "callback ran on wrong thread");
