@@ -171,9 +171,8 @@ private:
 			auto remaining = atomicOp!"-="(numPending, 1);
 			daemonRead = daemon && remaining == 0;
 			scheduleDrain();
+			scope(exit) if (command.semaphore) command.semaphore.notify();
 			command.dg();
-			if (command.semaphore)
-				command.semaphore.notify();
 		}
 	}
 
@@ -598,4 +597,33 @@ debug(ae_unittest) unittest
 
 	loopWithWatchdog("commands for the nested loop were not delivered");
 	assert(order == "ABa", "nested command delivery order was " ~ order);
+}
+
+debug(ae_unittest) unittest
+{
+	import core.time : seconds;
+	import std.typecons : No;
+
+	auto anchor = new ThreadAnchor(No.daemon);
+	scope(exit)
+	{
+		anchor.close();
+		anchor.socket.disconnect();
+	}
+
+	auto failure = new Exception("runWait callback failed");
+	auto returned = new Semaphore;
+	auto sender = new Thread({
+		anchor.runWait({ throw failure; });
+		returned.notify();
+	});
+	// A regression can leave the sender blocked inside runWait.
+	sender.isDaemon = true;
+	sender.start();
+
+	auto caught = collectException(loopWithWatchdog("runWait callback was not dispatched"));
+	assert(caught is failure, "the owner loop did not propagate the callback exception");
+	auto completed = returned.wait(5.seconds);
+	assert(completed, "runWait did not return after its callback threw");
+	sender.join();
 }
