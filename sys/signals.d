@@ -14,7 +14,8 @@
 module ae.sys.signals;
 version(Posix):
 
-import core.atomic : MemoryOrder, atomicLoad, atomicStore;
+import core.atomic : MemoryOrder, atomicLoad, atomicOp, atomicStore;
+import core.thread : Thread;
 
 import std.exception;
 
@@ -48,9 +49,15 @@ void addSignalHandler(int signum, SignalHandler fn)
 /// Unregister a previously registered signal handler.
 /// When the last handler for `signum` is removed, the disposition
 /// that was in effect before the first `addSignalHandler` is restored.
+/// Returns only after every invocation of the signal's handlers that could
+/// still call `fn` has returned.
+/// Must not be called from inside a handler or while threads that may be
+/// running a handler for `signum` are suspended.
 void removeSignalHandler(int signum, SignalHandler fn)
 {
-	handlers[signum].remove(fn);
+	auto h = handlers[signum];
+	h.remove(fn);
+	waitForInFlight(h);
 }
 
 // ***************************************************************************
@@ -126,8 +133,10 @@ synchronized class HandlerSet
 	/// begins after the update, reaches a registered handler or the
 	/// original disposition. A signal already in flight on another
 	/// thread during last-handler removal or close may load the empty
-	/// list and be dropped.
+	/// list and be dropped. Removal and shutdown wait for dispatches using
+	/// superseded lists after releasing the monitor.
 	private const(HandlerList)* list = &noHandlers;
+	private shared size_t inFlight;
 	/// The disposition which was in effect before `sighandle` was installed.
 	/// Valid while `sighandle` is installed.
 	private sigaction_t original;
@@ -175,7 +184,7 @@ synchronized class HandlerSet
 
 	/// Writers are serialized by the monitor, so they may read `list` directly.
 	private const(HandlerList)* current() { return cast(const(HandlerList)*)list; }
-	private void publish(const(HandlerList)* newList) { atomicStore!(MemoryOrder.rel)(list, cast(shared)newList); }
+	private void publish(const(HandlerList)* newList) { atomicStore!(MemoryOrder.seq)(list, cast(shared)newList); }
 
 	private void install()
 	{
@@ -200,7 +209,20 @@ shared static this() { foreach (signum, ref h; handlers) h = new shared HandlerS
 
 // druntime runs module destructors before `gc_term`, so this uninstalls
 // `sighandle` while the delegates it dereferences are still alive.
-shared static ~this() { foreach (h; handlers) h.close(); }
+shared static ~this()
+{
+	foreach (h; handlers)
+	{
+		h.close();
+		waitForInFlight(h);
+	}
+}
+
+private void waitForInFlight(shared HandlerSet h)
+{
+	while (atomicLoad!(MemoryOrder.seq)(h.inFlight))
+		Thread.yield();
+}
 
 // Must be async-signal-safe: no locks, no GC allocation.
 // The loaded list stays alive while it is in use: the GC scans
@@ -208,7 +230,12 @@ shared static ~this() { foreach (h; handlers) h.close(); }
 // kernel's signal frames) conservatively.
 extern(C) void sighandle(int signum) nothrow @system
 {
-	auto list = cast(const(HandlerList)*)atomicLoad!(MemoryOrder.acq)(handlers[signum].list);
+	auto h = handlers[signum];
+	// Sequential consistency orders entry before publication of any list
+	// that supersedes the one this dispatch reads.
+	atomicOp!"+="(h.inFlight, 1);
+	scope(exit) atomicOp!"-="(h.inFlight, 1);
+	auto list = cast(const(HandlerList)*)atomicLoad!(MemoryOrder.seq)(h.list);
 	foreach (fn; list.fns)
 		fn();
 }
@@ -218,10 +245,35 @@ extern(C) void sighandle(int signum) nothrow @system
 debug(ae_unittest)
 {
 	import core.stdc.stdlib : atexit;
+	import core.time : MonoTime, msecs, seconds;
 
 	// The default action of SIGURG is to ignore it, and nothing else in ae uses it.
 	enum testSignal = SIGURG;
 	__gshared sigaction_t testOriginal;
+
+	auto testSignalDisposition()
+	{
+		sigaction_t current;
+		errnoEnforce(sigaction(testSignal, null, &current) == 0);
+		return current.sa_handler;
+	}
+
+	void waitForSignalTest(scope bool delegate() ready, const(char)* failure)
+	{
+		import core.stdc.stdio : fprintf, stderr;
+		import core.stdc.stdlib : abort;
+
+		auto deadline = MonoTime.currTime + 5.seconds;
+		while (!ready())
+		{
+			if (MonoTime.currTime >= deadline)
+			{
+				fprintf(stderr, "ae.sys.signals: %s\n", failure);
+				abort();
+			}
+			Thread.yield();
+		}
+	}
 
 	bool isOriginalDisposition() nothrow @nogc
 	{
@@ -293,6 +345,39 @@ debug(ae_unittest) unittest
 		removeSignalHandler(testSignal, fn1);
 		removeSignalHandler(testSignal, fn2);
 	}
+}
+
+// External removal waits for a dispatch that already entered the handler.
+debug(ae_unittest) unittest
+{
+	shared bool entered, release, exited, removed;
+	bool exitedAtReturn;
+	auto original = testSignalDisposition();
+	SignalHandler fn = {
+		atomicStore(entered, true);
+		while (!atomicLoad(release))
+			Thread.yield();
+		atomicStore(exited, true);
+	};
+	addSignalHandler(testSignal, fn);
+
+	auto sender = new Thread({ assert(raise(testSignal) == 0); }).start();
+	waitForSignalTest(() => atomicLoad(entered), "handler did not enter");
+	auto remover = new Thread({
+		removeSignalHandler(testSignal, fn);
+		exitedAtReturn = atomicLoad(exited);
+		atomicStore(removed, true);
+	}).start();
+
+	// Observe removal of the last handler before giving an early return time
+	// to record its result while the callback is still held.
+	waitForSignalTest(() => testSignalDisposition() == original, "disposition was not restored during removal");
+	Thread.sleep(100.msecs);
+	atomicStore(release, true);
+	waitForSignalTest(() => atomicLoad(removed), "removal did not return after handler release");
+	sender.join();
+	remover.join();
+	assert(exitedAtReturn, "removeSignalHandler returned before the in-flight callback exited");
 }
 
 debug(ae_unittest) unittest
