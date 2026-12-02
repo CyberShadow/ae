@@ -5616,6 +5616,7 @@ class FileConnection : StreamConnection
 	this(int fileno)
 	{
 		auto conn = new Socket(cast(socket_t)fileno, AddressFamily.UNSPEC);
+		scope(failure) conn.close();
 		conn.blocking = false;
 		super(conn);
 	} ///
