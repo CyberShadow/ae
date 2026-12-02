@@ -50,14 +50,22 @@ version (Posix)
 	import ae.net.asockets : onNextTick, socketManager;
 	import ae.net.sync : ThreadAnchor, thisThread;
 	import ae.sys.signals;
+	import ae.utils.array : queuePop;
 
 	import std.process;
 
 	private struct Reaper
 	{
+		struct Ready
+		{
+			void delegate(int status) callback;
+			int status;
+		}
+
 		ThreadAnchor.Wake wake;
 		size_t reservations;
 		void delegate(int status)[][Pid] adopted;
+		Ready[] ready;
 		debug(ae_unittest) size_t reapCount;
 
 		size_t outstanding() nothrow @nogc
@@ -107,13 +115,24 @@ version (Posix)
 				auto result = tryWait(pid);
 				if (!result.terminated)
 					continue;
-				auto callbacks = adopted[pid];
+				if (!ready.length)
+					onNextTick(socketManager, { reaper.dispatchOne(); });
+				foreach (callback; adopted[pid])
+					ready ~= Ready(callback, result.status);
 				adopted.remove(pid);
 				if (!outstanding)
 					retire();
-				foreach (callback; callbacks)
-					callback(result.status);
 			}
+		}
+
+		void dispatchOne()
+		{
+			auto item = ready[0];
+			ready[0] = Ready.init;
+			ready.queuePop();
+			if (ready.length)
+				onNextTick(socketManager, { reaper.dispatchOne(); });
+			item.callback(item.status);
 		}
 	}
 
@@ -192,7 +211,7 @@ version (Posix)
 	}
 
 	debug(ae_unittest) import ae.sys.timing;
-	debug(ae_unittest) import ae.net.asockets : loopWithWatchdog;
+	debug(ae_unittest) import ae.net.asockets : isLibevEventLoop, loopWithWatchdog;
 
 	debug(ae_unittest)
 	{
@@ -404,6 +423,92 @@ version (Posix)
 		scope(exit) if (poll.isWaiting()) poll.cancel();
 		loopWithWatchdog("Adoption did not wake the reaper");
 		assert(status == 0);
+	}
+
+	// A throwing callback leaves every remaining registration ready to run.
+	debug(ae_unittest) unittest
+	{
+		mixin(checkAsyncWaitCleanup);
+
+		auto first = spawnProcess(["sh", "-c", "exit 17"]);
+		auto second = spawnProcess(["sh", "-c", "exit 23"]);
+		waitForExit(first);
+		waitForExit(second);
+
+		class Marker : Exception
+		{
+			this() { super("First process exit callback"); }
+		}
+
+		int firstCalls, duplicateCalls, secondCalls;
+		void onExited()
+		{
+			if (firstCalls + duplicateCalls + secondCalls == 1)
+				throw new Marker;
+		}
+
+		asyncWait(first, (int status) {
+			assert(status == 17);
+			firstCalls++;
+			onExited();
+		});
+		asyncWait(first, (int status) {
+			assert(status == 17);
+			duplicateCalls++;
+			onExited();
+		});
+		asyncWait(second, (int status) {
+			assert(status == 23);
+			secondCalls++;
+			onExited();
+		});
+
+		try
+		{
+			loopWithWatchdog("Timed out waiting for the throwing callback");
+			assert(false, "The first process exit callback did not throw");
+		}
+		catch (Marker)
+		{
+			assert(firstCalls + duplicateCalls + secondCalls == 1);
+		}
+		loopWithWatchdog("Timed out waiting for callbacks after a callback threw");
+		assert(firstCalls == 1 && duplicateCalls == 1 && secondCalls == 1);
+	}
+
+	// All exited children are reaped before the first waiter can reenter the loop.
+	debug(ae_unittest) static if (!isLibevEventLoop) unittest
+	{
+		mixin(checkAsyncWaitCleanup);
+
+		auto first = spawnProcess(["sh", "-c", "exit 17"]);
+		auto second = spawnProcess(["sh", "-c", "exit 23"]);
+		waitForExit(first);
+		waitForExit(second);
+
+		int firstCalls, secondCalls;
+		void runNestedLoop()
+		{
+			if (firstCalls + secondCalls == 1)
+			{
+				assert(pendingAsyncWaits() == 0);
+				loopWithWatchdog("Timed out in the nested process event loop");
+				assert(firstCalls == 1 && secondCalls == 1);
+			}
+		}
+
+		asyncWait(first, (int status) {
+			assert(status == 17);
+			firstCalls++;
+			runNestedLoop();
+		});
+		asyncWait(second, (int status) {
+			assert(status == 23);
+			secondCalls++;
+			runNestedLoop();
+		});
+		loopWithWatchdog("Timed out in the event loop for two exited children");
+		assert(firstCalls == 1 && secondCalls == 1);
 	}
 }
 
