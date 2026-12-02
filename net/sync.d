@@ -127,6 +127,8 @@ private:
 		shared size_t numPending;
 		bool daemon;
 		bool armed;
+		size_t keepAliveWakes;
+		Wake[] wakes;
 
 		this(bool daemon)
 		{
@@ -141,7 +143,7 @@ private:
 
 		void updateDaemon() nothrow @nogc
 		{
-			daemonRead = daemon && !armed && atomicLoad(numPending) == 0;
+			daemonRead = daemon && !armed && atomicLoad(numPending) == 0 && keepAliveWakes == 0;
 		}
 
 		bool drainScheduled;
@@ -166,20 +168,29 @@ private:
 
 			auto index = atomicLoad!(MemoryOrder.raw)(readIndex);
 			auto slot = &queue[index % queueSize];
-			if (!atomicLoad!(MemoryOrder.acq)(slot.ready))
+			if (atomicLoad!(MemoryOrder.acq)(slot.ready))
+			{
+				auto command = slot.command;
+				slot.command = Command.init;
+				atomicStore!(MemoryOrder.raw)(slot.ready, false);
+				atomicStore!(MemoryOrder.rel)(readIndex, index + 1);
+
+				atomicOp!"-="(numPending, 1);
+				armed = false;
+				updateDaemon();
+				scheduleDrain();
+				scope(exit) if (command.semaphore) command.semaphore.notify();
+				command.dg();
 				return;
+			}
 
-			auto command = slot.command;
-			slot.command = Command.init;
-			atomicStore!(MemoryOrder.raw)(slot.ready, false);
-			atomicStore!(MemoryOrder.rel)(readIndex, index + 1);
-
-			atomicOp!"-="(numPending, 1);
-			armed = false;
-			updateDaemon();
-			scheduleDrain();
-			scope(exit) if (command.semaphore) command.semaphore.notify();
-			command.dg();
+			foreach (wake; wakes)
+				if (atomicExchange(&wake.pending, false))
+				{
+					scheduleDrain();
+					wake.callback();
+					return;
+				}
 		}
 	}
 
@@ -254,6 +265,55 @@ public:
 		semaphore.wait();
 	}
 
+	/// A coalescing wake-up registered with the owning thread's event loop.
+	static final class Wake
+	{
+	private:
+		shared bool pending;
+		immutable socket_t fd;
+		void delegate() nothrow callback;
+		AnchorSocket socket;
+		bool _keepAlive;
+
+		this(AnchorSocket socket, void delegate() nothrow callback)
+		{
+			this.socket = socket;
+			this.callback = callback;
+			fd = socket.pinger.handle;
+		}
+
+	public:
+		/// Request a callback from any thread, including from a signal handler.
+		/// Must not race with or follow `close()` on the anchor.
+		void fire() nothrow @nogc
+		{
+			// Exchange publishes the caller's writes even if already pending.
+			if (!atomicExchange(&pending, true))
+				ping(fd);
+		}
+
+		/// Keep the event loop alive while true. Set only from the owner thread.
+		@property void keepAlive(bool value) nothrow @nogc
+		{
+			if (value == _keepAlive)
+				return;
+			_keepAlive = value;
+			if (value)
+				socket.keepAliveWakes++;
+			else
+				socket.keepAliveWakes--;
+			socket.updateDaemon();
+		}
+	}
+
+	/// Register a wake callback. Must be called from the event loop thread.
+	Wake addWake(void delegate() nothrow callback)
+	{
+		auto wake = new Wake(socket, callback);
+		socket.wakes ~= wake;
+		return wake;
+	}
+
 	/// Close the connection to the main thread.
 	void close()
 	{
@@ -292,7 +352,7 @@ debug(ae_unittest) unittest
 }
 
 /// Return a `ThreadAnchor` for the current thread.
-/// One instance is created and reused per thread.
+/// The current thread owns this instance for its lifetime. Never close it.
 @property ThreadAnchor thisThread()
 {
 	static ThreadAnchor instance;
@@ -666,4 +726,101 @@ debug(ae_unittest) unittest
 	assert(!anchor.socket.daemonRead, "disarmPending made the reader a daemon with a command pending");
 	loopWithWatchdog("pending command did not drain after disarmPending");
 	assert(ran);
+}
+
+debug(ae_unittest) unittest
+{
+	auto anchor = new ThreadAnchor;
+	scope(exit)
+	{
+		anchor.close();
+		anchor.socket.disconnect();
+	}
+
+	int calls;
+	ThreadAnchor.Wake wake;
+	wake = anchor.addWake({
+		calls++;
+		wake.keepAlive = false;
+	});
+
+	wake.keepAlive = true;
+	wake.fire();
+	wake.fire();
+	wake.fire();
+	loopWithWatchdog("coalesced wake was not delivered");
+	assert(calls == 1);
+
+	wake.keepAlive = true;
+	wake.fire();
+	loopWithWatchdog("wake did not fire again after delivery");
+	assert(calls == 2);
+}
+
+debug(ae_unittest) version (Posix) unittest
+{
+	import ae.sys.signals : addSignalHandler, removeSignalHandler, raise, SIGURG;
+
+	auto anchor = new ThreadAnchor;
+	scope(exit)
+	{
+		anchor.close();
+		anchor.socket.disconnect();
+	}
+
+	bool ran;
+	ThreadAnchor.Wake wake;
+	wake = anchor.addWake({
+		ran = true;
+		wake.keepAlive = false;
+	});
+	wake.keepAlive = true;
+	addSignalHandler(SIGURG, &wake.fire);
+	scope(exit) removeSignalHandler(SIGURG, &wake.fire);
+
+	auto result = raise(SIGURG);
+	assert(result == 0);
+	loopWithWatchdog("wake fired from a signal handler was not delivered");
+	assert(ran);
+}
+
+debug(ae_unittest) unittest
+{
+	import ae.sys.timing : TimerTask, msecs, setTimeout;
+
+	auto anchor = new ThreadAnchor;
+	scope(exit)
+	{
+		anchor.close();
+		anchor.socket.disconnect();
+	}
+
+	bool cmdRan, wakeRan;
+	ThreadAnchor.Wake wake;
+	wake = anchor.addWake({
+		wakeRan = true;
+		wake.keepAlive = false;
+	});
+	wake.keepAlive = true;
+
+	TimerTask fireTimer;
+	scope(exit) if (fireTimer && fireTimer.isWaiting()) fireTimer.cancel();
+	anchor.runAsync({
+		cmdRan = true;
+		fireTimer = setTimeout(&wake.fire, 10.msecs);
+		fireTimer.daemon = true;
+	});
+
+	loopWithWatchdog("wake did not arrive after command completion");
+	assert(cmdRan);
+	assert(wakeRan, "command completion clobbered the wake's keepAlive");
+}
+
+debug(ae_unittest) unittest
+{
+	import std.traits : FunctionAttribute, functionAttributes;
+
+	enum attributes = functionAttributes!(ThreadAnchor.Wake.fire);
+	enum required = FunctionAttribute.nothrow_ | FunctionAttribute.nogc;
+	static assert((attributes & required) == required);
 }
