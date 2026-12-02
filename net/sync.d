@@ -67,8 +67,16 @@ private:
 
 		// Ensure the GC can reach delegates
 		// Must be preallocated - can't allocate in signal handlers
-		Command[queueSize] queue;
+		static struct Slot
+		{
+			Command command;
+			shared bool ready;
+		}
+
+		Slot[queueSize] queue;
+		// Absolute indices wrap safely because queueSize is a power of two.
 		shared size_t writeIndex;
+		shared size_t readIndex;
 
 		// Best-effort attempt at keeping `AnchorSocket` alive
 		// (non-daemon) when there are in-flight submissions,
@@ -92,46 +100,63 @@ private:
 
 		void onReadData(Data data)
 		{
-			data.asDataOf!size_t.enter((scope indices) {
-				foreach (index; indices)
-				{
-					auto command = queue[index];
-					queue[index] = Command.init;
-					command.dg();
-					if (command.semaphore)
-						command.semaphore.notify();
-				}
-				auto remaining = numPending.atomicOp!"-="(indices.length);
-				this.daemonRead = daemon && remaining == 0;
-			});
+			while (true)
+			{
+				auto index = atomicLoad!(MemoryOrder.raw)(readIndex);
+				auto slot = &queue[index % queueSize];
+				if (!atomicLoad!(MemoryOrder.acq)(slot.ready))
+					break;
+
+				auto command = slot.command;
+				slot.command = Command.init;
+				atomicStore!(MemoryOrder.raw)(slot.ready, false);
+				atomicStore!(MemoryOrder.rel)(readIndex, index + 1);
+
+				command.dg();
+				if (command.semaphore)
+					command.semaphore.notify();
+				auto remaining = atomicOp!"-="(numPending, 1);
+				daemonRead = daemon && remaining == 0;
+			}
 		}
 	}
 
 	AnchorSocket socket;
 
-	void sendCommand(size_t index) nothrow @nogc
+	void sendCommand() nothrow @nogc
 	{
 		// https://github.com/dlang/phobos/pull/4273
-		(cast(void delegate(size_t index) nothrow @nogc)&sendCommandImpl)(index);
+		(cast(void delegate() nothrow @nogc)&sendCommandImpl)();
 	}
 
-	void sendCommandImpl(size_t index)
+	void sendCommandImpl()
 	{
-		size_t[1] data;
-		data[0] = index;
-		socket.pinger.send(data[]);
+		static immutable ubyte[1] ping;
+		socket.pinger.send(ping[]);
+	}
+
+	size_t reserve() nothrow @nogc
+	{
+		auto index = atomicOp!"+="(socket.writeIndex, 1) - 1;
+		if (index - atomicLoad!(MemoryOrder.acq)(socket.readIndex) >= queueSize)
+			assert(false, "ThreadAnchor queue overrun");
+		return index;
+	}
+
+	void publish(size_t index, Command command) nothrow @nogc
+	{
+		auto slot = &socket.queue[index % queueSize];
+		slot.command = command;
+		atomicOp!"+="(socket.numPending, 1);
+		socket.daemonRead = false;
+		atomicStore!(MemoryOrder.rel)(slot.ready, true);
+		sendCommand();
 	}
 
 	void runCommand(Command command) nothrow @nogc
 	{
 		assert(command.dg);
-		auto index = (socket.writeIndex.atomicOp!"+="(1)-1) % queueSize;
-		if (socket.queue[index].dg !is null)
-			assert(false, "ThreadAnchor queue overrun");
-		socket.queue[index] = command;
-		socket.daemonRead = false;
-		atomicOp!"+="(socket.numPending, 1);
-		sendCommand(index);
+		publish(reserve(), command);
 	}
 
 public:
@@ -361,4 +386,27 @@ version (linux) version (X86_64)
 			assert(atomicLoad(acceptSignalHandled) == 1);
 		}
 	}
+}
+
+debug(ae_unittest) unittest
+{
+	import ae.sys.timing : msecs, setTimeout;
+
+	auto anchor = new ThreadAnchor;
+	scope(exit)
+	{
+		anchor.close();
+		anchor.socket.disconnect();
+	}
+
+	string order;
+	auto a = anchor.reserve();
+	anchor.runAsync({ order ~= "B"; });
+	setTimeout({
+		assert(order == "", "B ran before the preceding slot was published");
+		anchor.publish(a, ThreadAnchor.Command({ order ~= "A"; }));
+	}, 10.msecs);
+
+	loopWithWatchdog("commands behind an unpublished slot did not drain");
+	assert(order == "AB", "command dispatch order was " ~ order);
 }

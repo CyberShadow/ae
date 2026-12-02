@@ -8643,3 +8643,13 @@ debug(ae_unittest) version (Windows) unittest
 // imports `ae.net.asockets` back, so importing it before `GenericSocket` is
 // defined triggers a forward-reference error in `mixin SocketMixin`.
 static import ae.net.sync;
+
+debug(ae_unittest) package(ae) void loopWithWatchdog(string timeoutMessage)
+{
+	import ae.sys.timing : seconds, setTimeout;
+
+	auto watchdog = setTimeout({ assert(false, timeoutMessage); }, 5.seconds);
+	watchdog.daemon = true;
+	scope(exit) if (watchdog.isWaiting()) watchdog.cancel();
+	socketManager.loop();
+}
