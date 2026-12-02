@@ -149,6 +149,13 @@ version (Posix)
 
 	private Reaper reaper;
 
+	static ~this()
+	{
+		if (reaper.wake && reaper.outstanding)
+			removeSignalHandler(SIGCHLD, &reaper.wake.fire);
+		reaper.adopted = null;
+	}
+
 	/// A reserved asynchronous wait, returned by `prepareAsyncWait`.
 	/// Must be consumed (by `asyncWaitPrepared`) or destroyed
 	/// on the thread which created it.
@@ -561,6 +568,31 @@ version (Posix)
 		assert(sigchldDisposition() == originalSigchld);
 		loopWithWatchdog("Timed out dispatching the valid callback after a failed wait");
 		assert(called is scanOrder[1]);
+	}
+
+	// Thread exit removes the handler even with a child still pending.
+	debug(ae_unittest) static if (!isLibevEventLoop) unittest
+	{
+		import core.thread : Thread;
+
+		mixin(checkAsyncWaitCleanup);
+
+		Pid pid;
+		scope(exit) if (pid)
+		{
+			kill(pid);
+			wait(pid);
+		}
+
+		auto worker = new Thread({
+			auto reservation = prepareAsyncWait();
+			pid = spawnProcess(["sleep", "30"]);
+			asyncWaitPrepared(reservation, pid, (int) { assert(false); });
+			assert(pendingAsyncWaits() == 1);
+			assert(sigchldDisposition() != originalSigchld);
+		}).start();
+		worker.join();
+		assert(sigchldDisposition() == originalSigchld);
 	}
 }
 
