@@ -58,6 +58,7 @@ version (Posix)
 		ThreadAnchor.Wake wake;
 		size_t reservations;
 		void delegate(int status)[][Pid] adopted;
+		debug(ae_unittest) size_t reapCount;
 
 		size_t outstanding() nothrow @nogc
 		{
@@ -95,10 +96,12 @@ version (Posix)
 			reservation.owner = null;
 			reservations--;
 			adopted[pid] ~= dg;
+			wake.fire();
 		}
 
 		void reap()
 		{
+			debug(ae_unittest) reapCount++;
 			foreach (pid; adopted.keys)
 			{
 				auto result = tryWait(pid);
@@ -172,16 +175,14 @@ version (Posix)
 	}
 
 	/// Asynchronously wait for a process to terminate.
-	/// Like `prepareAsyncWait` followed by `asyncWaitPrepared`, and subject
-	/// to the same requirements, but also checks for a child which has
-	/// already exited.
+	/// Equivalent to `prepareAsyncWait` followed by `asyncWaitPrepared`,
+	/// and subject to the same requirements.
 	/// Prefer calling those separately, before and after spawning, so that
 	/// fallible setup is complete before the child is spawned.
 	void asyncWait(Pid pid, void delegate(int status) dg)
 	{
 		auto reservation = prepareAsyncWait();
 		asyncWaitPrepared(reservation, pid, dg);
-		reaper.wake.fire();
 	}
 
 	/// Number of reservations and adopted children not yet reaped on this thread.
@@ -379,6 +380,30 @@ version (Posix)
 		// The retired wake is a daemon. Keep the loop alive to process it.
 		setTimeout({}, 10.msecs);
 		loopWithWatchdog("Timed out draining the stale process wake");
+	}
+
+	// Adoption wakes the reaper even when it already handled the exit wake.
+	debug(ae_unittest) unittest
+	{
+		mixin(checkAsyncWaitCleanup);
+
+		auto reservation = prepareAsyncWait();
+		auto pid = spawnProcess(["true"]);
+		waitForExit(pid);
+
+		auto before = reaper.reapCount;
+		assert(raise(SIGCHLD) == 0);
+		int status = -1;
+		TimerTask poll;
+		poll = setInterval({
+			if (reaper.reapCount == before)
+				return;
+			poll.cancel();
+			asyncWaitPrepared(reservation, pid, (int result) { status = result; });
+		}, 1.msecs);
+		scope(exit) if (poll.isWaiting()) poll.cancel();
+		loopWithWatchdog("Adoption did not wake the reaper");
+		assert(status == 0);
 	}
 }
 
