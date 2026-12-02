@@ -138,26 +138,42 @@ private:
 			this.daemonRead = daemon;
 		}
 
+		bool drainScheduled;
+
 		void onReadData(Data data)
 		{
-			while (true)
+			scheduleDrain();
+		}
+
+		void scheduleDrain()
+		{
+			if (!drainScheduled)
 			{
-				auto index = atomicLoad!(MemoryOrder.raw)(readIndex);
-				auto slot = &queue[index % queueSize];
-				if (!atomicLoad!(MemoryOrder.acq)(slot.ready))
-					break;
-
-				auto command = slot.command;
-				slot.command = Command.init;
-				atomicStore!(MemoryOrder.raw)(slot.ready, false);
-				atomicStore!(MemoryOrder.rel)(readIndex, index + 1);
-
-				command.dg();
-				if (command.semaphore)
-					command.semaphore.notify();
-				auto remaining = atomicOp!"-="(numPending, 1);
-				daemonRead = daemon && remaining == 0;
+				drainScheduled = true;
+				socketManager.onNextTick(&drainOne);
 			}
+		}
+
+		void drainOne()
+		{
+			drainScheduled = false;
+
+			auto index = atomicLoad!(MemoryOrder.raw)(readIndex);
+			auto slot = &queue[index % queueSize];
+			if (!atomicLoad!(MemoryOrder.acq)(slot.ready))
+				return;
+
+			auto command = slot.command;
+			slot.command = Command.init;
+			atomicStore!(MemoryOrder.raw)(slot.ready, false);
+			atomicStore!(MemoryOrder.rel)(readIndex, index + 1);
+
+			auto remaining = atomicOp!"-="(numPending, 1);
+			daemonRead = daemon && remaining == 0;
+			scheduleDrain();
+			command.dg();
+			if (command.semaphore)
+				command.semaphore.notify();
 		}
 	}
 
@@ -511,4 +527,75 @@ debug(ae_unittest) version (Posix) unittest
 
 	loopWithWatchdog("command posted to a full pinger did not run");
 	assert(ran);
+}
+
+debug(ae_unittest) version (Posix) unittest
+{
+	import core.time : seconds;
+
+	auto anchor = new ThreadAnchor;
+	scope(exit)
+	{
+		anchor.close();
+		anchor.socket.disconnect();
+	}
+
+	string order;
+	auto first = new Exception("first command failed");
+	auto second = new Exception("second command failed");
+	anchor.runAsync({ order ~= "A"; throw first; });
+	anchor.runAsync({ order ~= "B"; throw second; });
+	anchor.runAsync({ order ~= "C"; });
+
+	// Deliver all three real pings in one callback, regardless of TCP segmentation.
+	socketManager.onNextTick({
+		auto reader = anchor.socket.socket;
+		ubyte[3] batch;
+		auto readable = new SocketSet(1);
+		for (auto remaining = batch[]; remaining.length; )
+		{
+			readable.reset();
+			readable.add(reader);
+			auto ready = Socket.select(readable, null, null, 5.seconds);
+			assert(ready == 1, "command ping did not become readable");
+			auto received = reader.receive(remaining);
+			assert(received > 0, "could not read command ping");
+			remaining = remaining[received .. $];
+		}
+		anchor.socket.onReadData(Data(batch[]));
+	});
+
+	assert(collectException(loopWithWatchdog("first throwing command was not dispatched")) is first,
+		"the first command exception did not propagate");
+	assert(order == "A", "delivery before the first exception was " ~ order);
+	assert(collectException(loopWithWatchdog("second throwing command was not dispatched")) is second,
+		"the second command exception did not propagate");
+	assert(order == "AB", "delivery before the second exception was " ~ order);
+	loopWithWatchdog("command queued behind both throws was not delivered");
+	assert(order == "ABC", "delivery after both exceptions was " ~ order);
+
+	anchor.runAsync({ order ~= "D"; });
+	loopWithWatchdog("fresh command after both throws was not delivered");
+	assert(order == "ABCD", "delivery after fresh input was " ~ order);
+}
+
+debug(ae_unittest) unittest
+{
+	auto anchor = new ThreadAnchor;
+	scope(exit)
+	{
+		anchor.close();
+		anchor.socket.disconnect();
+	}
+
+	string order;
+	anchor.runAsync({
+		order ~= "A";
+		assumeWontThrow(loopWithWatchdog("nested loop did not finish dispatching command B"));
+		order ~= "a";
+	});
+	anchor.runAsync({ order ~= "B"; });
+
+	loopWithWatchdog("commands for the nested loop were not delivered");
+	assert(order == "ABa", "nested command delivery order was " ~ order);
 }
