@@ -50,9 +50,10 @@ void addSignalHandler(int signum, SignalHandler fn)
 /// When the last handler for `signum` is removed, the disposition
 /// that was in effect before the first `addSignalHandler` is restored.
 /// Returns only after every invocation of the signal's handlers that could
-/// still call `fn` has returned.
-/// Must not be called from inside a handler or while threads that may be
-/// running a handler for `signum` are suspended.
+/// still call `fn` has returned. A call from inside any `ae.sys.signals`
+/// handler returns without waiting.
+/// Must not be called while threads that may be running a handler for
+/// `signum` are suspended.
 void removeSignalHandler(int signum, SignalHandler fn)
 {
 	auto h = handlers[signum];
@@ -133,8 +134,8 @@ synchronized class HandlerSet
 	/// begins after the update, reaches a registered handler or the
 	/// original disposition. A signal already in flight on another
 	/// thread during last-handler removal or close may load the empty
-	/// list and be dropped. Removal and shutdown wait for dispatches using
-	/// superseded lists after releasing the monitor.
+	/// list and be dropped. Removal outside a handler and shutdown wait for
+	/// dispatches using superseded lists after releasing the monitor.
 	private const(HandlerList)* list = &noHandlers;
 	private shared size_t inFlight;
 	/// The disposition which was in effect before `sighandle` was installed.
@@ -204,6 +205,7 @@ synchronized class HandlerSet
 }
 
 shared HandlerSet[SIGMAX] handlers;
+private uint handlerDepth;
 
 shared static this() { foreach (signum, ref h; handlers) h = new shared HandlerSet(cast(int)signum); }
 
@@ -220,6 +222,9 @@ shared static ~this()
 
 private void waitForInFlight(shared HandlerSet h)
 {
+	// Waiting from a handler can create wait cycles across threads and signals.
+	if (handlerDepth)
+		return;
 	while (atomicLoad!(MemoryOrder.seq)(h.inFlight))
 		Thread.yield();
 }
@@ -231,10 +236,15 @@ private void waitForInFlight(shared HandlerSet h)
 extern(C) void sighandle(int signum) nothrow @system
 {
 	auto h = handlers[signum];
+	handlerDepth++;
 	// Sequential consistency orders entry before publication of any list
 	// that supersedes the one this dispatch reads.
 	atomicOp!"+="(h.inFlight, 1);
-	scope(exit) atomicOp!"-="(h.inFlight, 1);
+	scope(exit)
+	{
+		atomicOp!"-="(h.inFlight, 1);
+		handlerDepth--;
+	}
 	auto list = cast(const(HandlerList)*)atomicLoad!(MemoryOrder.seq)(h.list);
 	foreach (fn; list.fns)
 		fn();
@@ -378,6 +388,71 @@ debug(ae_unittest) unittest
 	sender.join();
 	remover.join();
 	assert(exitedAtReturn, "removeSignalHandler returned before the in-flight callback exited");
+}
+
+// A handler can remove itself while its dispatch is still in flight.
+debug(ae_unittest) unittest
+{
+	shared bool returned;
+	int calls;
+	auto original = testSignalDisposition();
+	SignalHandler fn;
+	fn = {
+		calls++;
+		try
+			removeSignalHandler(testSignal, fn);
+		catch (Exception e)
+			assert(false, e.msg);
+	};
+	addSignalHandler(testSignal, fn);
+
+	auto sender = new Thread({
+		assert(raise(testSignal) == 0);
+		atomicStore(returned, true);
+	}).start();
+	waitForSignalTest(() => atomicLoad(returned), "handler deadlocked during self-removal");
+	sender.join();
+	assert(calls == 1);
+	assert(testSignalDisposition() == original);
+}
+
+// A handler can remove another handler while external removal waits for it.
+debug(ae_unittest) unittest
+{
+	shared bool entered, go, done, removed;
+	auto original = testSignalDisposition();
+	SignalHandler other = {};
+	SignalHandler fn = {
+		atomicStore(entered, true);
+		while (!atomicLoad(go))
+			Thread.yield();
+		try
+			removeSignalHandler(testSignal, other);
+		catch (Exception e)
+			assert(false, e.msg);
+		atomicStore(done, true);
+	};
+	addSignalHandler(testSignal, other);
+	addSignalHandler(testSignal, fn);
+
+	auto sender = new Thread({ assert(raise(testSignal) == 0); }).start();
+	waitForSignalTest(() => atomicLoad(entered), "handler did not enter");
+	auto remover = new Thread({
+		removeSignalHandler(testSignal, fn);
+		atomicStore(removed, true);
+	}).start();
+
+	// Observe publication of the external removal before allowing the
+	// callback to remove the remaining handler from the same set.
+	waitForSignalTest(
+		() => (cast(const(HandlerList)*)atomicLoad!(MemoryOrder.seq)(handlers[testSignal].list)).fns.length == 1,
+		"external removal did not publish its handler list");
+	atomicStore(go, true);
+	waitForSignalTest(() => atomicLoad(done) && atomicLoad(removed),
+		"in-handler removal deadlocked during external removal");
+	sender.join();
+	remover.join();
+	assert(testSignalDisposition() == original);
 }
 
 debug(ae_unittest) unittest
