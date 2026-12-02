@@ -83,7 +83,6 @@ private:
 		this(bool daemon)
 		{
 			auto pair = tcpSocketPair();
-			pair[0].blocking = false;
 			super(pair[0]);
 			pinger = pair[1];
 			this.handleReadData = &onReadData;
@@ -234,14 +233,132 @@ private Socket[2] tcpSocketPair() @trusted
 	Socket[2] result;
 
 	auto listener = new TcpSocket();
+	scope(exit) listener.close();
 	listener.setOption(SocketOptionLevel.SOCKET, SocketOption.REUSEADDR, true);
 	listener.bind(new InternetAddress(INADDR_LOOPBACK, InternetAddress.PORT_ANY));
 	auto addr = listener.localAddress;
 	listener.listen(1);
 
-	result[0] = new TcpSocket(addr);
-	result[1] = listener.accept();
+	result[0] = new TcpSocket();
+	scope(failure) result[0].close();
+	result[0].blocking = false;
+	result[0].connect(addr);
 
-	listener.close();
+	// Check connect completion before accepting: on failure nothing will
+	// arrive at the listener. Winsock reports failed connects in exceptSet.
+	auto writeSet = new SocketSet(1);
+	auto exceptSet = new SocketSet(1);
+	do
+	{
+		writeSet.reset();
+		exceptSet.reset();
+		writeSet.add(result[0]);
+		exceptSet.add(result[0]);
+	}
+	while (Socket.select(null, writeSet, exceptSet) == -1);
+
+	int error;
+	result[0].getOption(SocketOptionLevel.SOCKET, SocketOption.ERROR, error);
+	if (error)
+		throw new SocketOSException("Unable to connect socket", __FILE__, __LINE__, null, error);
+
+	result[1] = acceptRetryInterrupted(listener);
 	return result;
+}
+
+private Socket acceptRetryInterrupted(Socket listener) @safe
+{
+	version (Windows)
+		import core.sys.windows.winsock2 : interrupted = WSAEINTR;
+	else version (Posix)
+		import core.stdc.errno : interrupted = EINTR;
+	else
+		static assert(0);
+
+	while (true)
+		try
+			return listener.accept();
+		catch (SocketAcceptException e)
+		{
+			if (e.errorCode != interrupted)
+				throw e;
+		}
+}
+
+debug(ae_unittest) unittest
+{
+	auto pair = tcpSocketPair();
+	scope(exit) foreach (socket; pair) socket.close();
+	assert(!pair[0].blocking);
+	assert(pair[1].blocking);
+}
+
+version (linux) version (X86_64)
+{
+	debug(ae_unittest) shared int acceptSignalHandled;
+
+	debug(ae_unittest) extern(C) void onAcceptTestSignal(int) nothrow @nogc
+	{
+		atomicStore(acceptSignalHandled, 1);
+	}
+
+	debug(ae_unittest) unittest
+	{
+		import core.sys.posix.pthread : pthread_self;
+		import core.sys.posix.signal;
+		import core.time : MonoTime, msecs, seconds;
+		import std.file : readLink, readText;
+		import std.string : startsWith;
+
+		auto listener = new TcpSocket();
+		scope(exit) listener.close();
+		listener.bind(new InternetAddress(INADDR_LOOPBACK, InternetAddress.PORT_ANY));
+		listener.listen(1);
+		auto address = listener.localAddress;
+
+		enum signum = SIGUSR2;
+		sigaction_t action, original;
+		action.sa_handler = &onAcceptTestSignal;
+		action.sa_flags = 0;
+		errnoEnforce(sigemptyset(&action.sa_mask) == 0, "sigemptyset");
+		errnoEnforce(sigaction(signum, &action, &original) == 0, "sigaction");
+		scope(exit) errnoEnforce(sigaction(signum, &original, null) == 0, "restore sigaction");
+		atomicStore(acceptSignalHandled, 0);
+
+		auto target = pthread_self();
+		auto syscallPath = "/proc/" ~ readLink("/proc/thread-self") ~ "/syscall";
+		auto sender = new Thread({
+			// Always release the listener, even if procfs inspection fails.
+			scope(exit)
+			{
+				auto client = new TcpSocket(address);
+				client.close();
+			}
+
+			auto deadline = MonoTime.currTime + 30.seconds;
+			while (true)
+			{
+				auto state = readText(syscallPath);
+				if (state.startsWith("43 ", "288 ")) // accept / accept4 on Linux x86-64
+					break;
+				enforce(MonoTime.currTime < deadline, "test thread never blocked in accept");
+				Thread.sleep(1.msecs);
+			}
+			enforce(pthread_kill(target, signum) == 0, "pthread_kill");
+			// A connection can only arrive after the signal ran, by which
+			// time the kernel has already interrupted the original accept.
+			while (!atomicLoad(acceptSignalHandled))
+			{
+				enforce(MonoTime.currTime < deadline, "accept signal was not delivered");
+				Thread.sleep(1.msecs);
+			}
+		}).start();
+		{
+			scope(exit) sender.join();
+			auto accepted = acceptRetryInterrupted(listener);
+			scope(exit) accepted.close();
+			assert(accepted.remoteAddress !is null);
+			assert(atomicLoad(acceptSignalHandled) == 1);
+		}
+	}
 }
