@@ -110,19 +110,30 @@ version (Posix)
 		void reap()
 		{
 			debug(ae_unittest) reapCount++;
+			ProcessException firstFailure;
 			foreach (pid; adopted.keys)
 			{
-				auto result = tryWait(pid);
-				if (!result.terminated)
-					continue;
-				if (!ready.length)
-					onNextTick(socketManager, { reaper.dispatchOne(); });
-				foreach (callback; adopted[pid])
-					ready ~= Ready(callback, result.status);
+				try
+				{
+					auto result = tryWait(pid);
+					if (!result.terminated)
+						continue;
+					if (!ready.length)
+						onNextTick(socketManager, { reaper.dispatchOne(); });
+					foreach (callback; adopted[pid])
+						ready ~= Ready(callback, result.status);
+				}
+				catch (ProcessException e)
+				{
+					if (!firstFailure)
+						firstFailure = e;
+				}
 				adopted.remove(pid);
 				if (!outstanding)
 					retire();
 			}
+			if (firstFailure)
+				throw firstFailure;
 		}
 
 		void dispatchOne()
@@ -187,6 +198,11 @@ version (Posix)
 	/**
 	 * Consume a reservation and call `dg` from this thread's event loop when
 	 * `pid` exits. Must be called on the thread which created the reservation.
+	 *
+	 * A child reaped behind the reaper's back (such that `tryWait` on `pid`
+	 * fails) cannot be reported: the registrations for it are dropped, and
+	 * the resulting `ProcessException` propagates out of the event loop
+	 * after the other children have been scanned.
 	 */
 	void asyncWaitPrepared(ref AsyncWaitReservation reservation, Pid pid, void delegate(int status) dg) nothrow
 	{
@@ -509,6 +525,42 @@ version (Posix)
 		});
 		loopWithWatchdog("Timed out in the event loop for two exited children");
 		assert(firstCalls == 1 && secondCalls == 1);
+	}
+
+	// A failed wait leaves other callbacks queued and retires the handler.
+	debug(ae_unittest) unittest
+	{
+		import core.sys.posix.sys.wait : WEXITED;
+		import std.exception : assertThrown;
+
+		mixin(checkAsyncWaitCleanup);
+
+		Pid reapedExternally;
+		Pid called;
+		void adoptExitedChild()
+		{
+			auto pid = spawnProcess(["sh", "-c", "exit 23"]);
+			waitForExit(pid);
+			asyncWait(pid, (int status) {
+				assert(pid !is reapedExternally, "Failed wait ran its callback");
+				assert(!called && status == 23);
+				called = pid;
+			});
+		}
+		adoptExitedChild();
+		adoptExitedChild();
+		// Choose the first key the scan will visit. Reap it through waitid
+		// so Phobos has no cached status and tryWait fails before the valid wait.
+		auto scanOrder = reaper.adopted.keys;
+		reapedExternally = scanOrder[0];
+		waitidChild(reapedExternally, WEXITED);
+
+		assertThrown!ProcessException(loopWithWatchdog("Timed out waiting for the failed wait"));
+		assert(!called);
+		assert(pendingAsyncWaits() == 0);
+		assert(sigchldDisposition() == originalSigchld);
+		loopWithWatchdog("Timed out dispatching the valid callback after a failed wait");
+		assert(called is scanOrder[1]);
 	}
 }
 
