@@ -126,6 +126,7 @@ private:
 		// returns.
 		shared size_t numPending;
 		bool daemon;
+		bool armed;
 
 		this(bool daemon)
 		{
@@ -135,7 +136,12 @@ private:
 			pinger = pair[1];
 			this.handleReadData = &onReadData;
 			this.daemon = daemon;
-			this.daemonRead = daemon;
+			updateDaemon();
+		}
+
+		void updateDaemon() nothrow @nogc
+		{
+			daemonRead = daemon && !armed && atomicLoad(numPending) == 0;
 		}
 
 		bool drainScheduled;
@@ -168,8 +174,9 @@ private:
 			atomicStore!(MemoryOrder.raw)(slot.ready, false);
 			atomicStore!(MemoryOrder.rel)(readIndex, index + 1);
 
-			auto remaining = atomicOp!"-="(numPending, 1);
-			daemonRead = daemon && remaining == 0;
+			atomicOp!"-="(numPending, 1);
+			armed = false;
+			updateDaemon();
 			scheduleDrain();
 			scope(exit) if (command.semaphore) command.semaphore.notify();
 			command.dg();
@@ -214,19 +221,21 @@ public:
 
 	/// Pre-signal that a pending operation will be submitted later
 	/// via `runAsync`. Keeps the event loop alive (by temporarily
-	/// making this a non-daemon socket) until the callback completes.
+	/// making this a non-daemon socket) until the next command is dispatched
+	/// or `disarmPending` is called.
 	/// Must be called from the event loop thread.
 	void armPending() nothrow @nogc
 	{
-		socket.daemonRead = false;
+		socket.armed = true;
+		socket.updateDaemon();
 	}
 
-	/// Cancel a previous `armPending` call. Restores the daemon state
-	/// so this socket no longer prevents the event loop from exiting.
+	/// Cancel a previous `armPending` call.
 	/// Must be called from the event loop thread.
 	void disarmPending() nothrow @nogc
 	{
-		socket.daemonRead = socket.daemon;
+		socket.armed = false;
+		socket.updateDaemon();
 	}
 
 	/// Run the specified delegate in the origin thread,
@@ -626,4 +635,35 @@ debug(ae_unittest) unittest
 	auto completed = returned.wait(5.seconds);
 	assert(completed, "runWait did not return after its callback threw");
 	sender.join();
+}
+
+debug(ae_unittest) unittest
+{
+	import core.time : seconds;
+
+	auto anchor = new ThreadAnchor;
+	scope(exit)
+	{
+		anchor.close();
+		anchor.socket.disconnect();
+	}
+
+	bool ran;
+	anchor.armPending();
+	auto returned = new Semaphore;
+	auto sender = new Thread({
+		anchor.runAsync({ ran = true; });
+		returned.notify();
+	});
+	sender.isDaemon = true;
+	sender.start();
+
+	auto completed = returned.wait(5.seconds);
+	assert(completed, "runAsync did not return before disarmPending");
+	sender.join();
+	anchor.disarmPending();
+
+	assert(!anchor.socket.daemonRead, "disarmPending made the reader a daemon with a command pending");
+	loopWithWatchdog("pending command did not drain after disarmPending");
+	assert(ran);
 }
