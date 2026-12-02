@@ -23,6 +23,45 @@ import std.typecons : Flag, Yes;
 
 import ae.net.asockets;
 
+private void ping(socket_t fd) nothrow @nogc @trusted
+{
+	version (Posix)
+	{
+		import core.stdc.errno : errno, EINTR, EAGAIN, EWOULDBLOCK;
+		import core.sys.posix.sys.socket;
+	}
+	else version (Windows)
+		import core.sys.windows.winsock2 : send, WSAGetLastError, WSAEWOULDBLOCK;
+	else
+		static assert(0);
+
+	version (Posix) auto savedErrno = errno;
+	version (Posix) scope(exit) errno = savedErrno;
+
+	static if (is(typeof(MSG_NOSIGNAL)))
+		enum sendFlags = MSG_NOSIGNAL;
+	else
+		enum sendFlags = 0;
+
+	static immutable ubyte[1] byteToSend;
+	while (send(fd, byteToSend.ptr, 1, sendFlags) < 0)
+	{
+		// If the buffer is full, an unread ping already covers this submission.
+		version (Posix)
+		{
+			if (errno == EINTR)
+				continue;
+			if (errno == EAGAIN || errno == EWOULDBLOCK)
+				return;
+		}
+		else version (Windows)
+			if (WSAGetLastError() == WSAEWOULDBLOCK)
+				return;
+
+		assert(false, "ThreadAnchor: ping failed");
+	}
+}
+
 /**
 	An object which allows calling a function in a different thread.
 	Create ThreadAnchor in the main thread (the thread in which the
@@ -91,6 +130,7 @@ private:
 		this(bool daemon)
 		{
 			auto pair = tcpSocketPair();
+			pair[1].blocking = false;
 			super(pair[0]);
 			pinger = pair[1];
 			this.handleReadData = &onReadData;
@@ -123,18 +163,6 @@ private:
 
 	AnchorSocket socket;
 
-	void sendCommand() nothrow @nogc
-	{
-		// https://github.com/dlang/phobos/pull/4273
-		(cast(void delegate() nothrow @nogc)&sendCommandImpl)();
-	}
-
-	void sendCommandImpl()
-	{
-		static immutable ubyte[1] ping;
-		socket.pinger.send(ping[]);
-	}
-
 	size_t reserve() nothrow @nogc
 	{
 		auto index = atomicOp!"+="(socket.writeIndex, 1) - 1;
@@ -150,7 +178,7 @@ private:
 		atomicOp!"+="(socket.numPending, 1);
 		socket.daemonRead = false;
 		atomicStore!(MemoryOrder.rel)(slot.ready, true);
-		sendCommand();
+		ping(socket.pinger.handle);
 	}
 
 	void runCommand(Command command) nothrow @nogc
@@ -409,4 +437,78 @@ debug(ae_unittest) unittest
 
 	loopWithWatchdog("commands behind an unpublished slot did not drain");
 	assert(order == "AB", "command dispatch order was " ~ order);
+}
+
+debug(ae_unittest) version (Posix) unittest
+{
+	import core.stdc.errno : EDOM, errno;
+	import core.time : MonoTime, msecs, seconds;
+
+	auto anchor = new ThreadAnchor;
+	scope(exit)
+	{
+		anchor.close();
+		anchor.socket.disconnect();
+	}
+
+	auto pinger = anchor.socket.pinger;
+	{
+		auto wasBlocking = pinger.blocking;
+		pinger.blocking = false;
+		scope(exit) pinger.blocking = wasBlocking;
+
+		// Fill in bulk, then byte by byte until a ping would still block
+		// after a pause. Don't shrink the socket buffers to make this
+		// quicker: Darwin honors a one-byte send buffer literally and does
+		// not retract an already advertised receive window, so each byte
+		// costs an ACK round trip.
+		static immutable ubyte[0x10000] filler;
+		const(ubyte)[] chunk = filler[];
+		bool paused;
+		auto deadline = MonoTime.currTime + 10.seconds;
+		while (true)
+		{
+			assert(MonoTime.currTime < deadline, "filling the pinger took too long");
+			auto sent = pinger.send(chunk);
+			if (sent == Socket.ERROR)
+			{
+				assert(wouldHaveBlocked(), "filling the pinger failed before it was full");
+				if (chunk.length > 1)
+					chunk = filler[0 .. 1];
+				else if (paused)
+					break;
+				else
+				{
+					// ACKs can free send-buffer space after a transient EAGAIN.
+					// poll is no help here: POLLOUT needs more space than a ping.
+					Thread.sleep(200.msecs);
+					paused = true;
+				}
+				continue;
+			}
+			assert(sent > 0, "filling the pinger made no progress");
+			chunk = filler[];
+			paused = false;
+		}
+	}
+
+	bool ran;
+	int actualErrno;
+	auto returned = new Semaphore;
+	auto sender = new Thread({
+		errno = EDOM;
+		anchor.runAsync({ ran = true; });
+		actualErrno = errno;
+		returned.notify();
+	});
+	sender.isDaemon = true;
+	sender.start();
+
+	auto completed = returned.wait(5.seconds);
+	assert(completed, "runAsync blocked on a full pinger");
+	sender.join();
+	assert(actualErrno == EDOM, "runAsync changed errno with a full pinger");
+
+	loopWithWatchdog("command posted to a full pinger did not run");
+	assert(ran);
 }
