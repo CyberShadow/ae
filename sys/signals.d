@@ -54,7 +54,7 @@ void addSignalHandler(int signum, SignalHandler fn)
 /// handler returns without waiting.
 /// Must not be called while threads that may be running a handler for
 /// `signum` are suspended.
-void removeSignalHandler(int signum, SignalHandler fn)
+void removeSignalHandler(int signum, SignalHandler fn) nothrow
 {
 	auto h = handlers[signum];
 	h.remove(fn);
@@ -157,7 +157,7 @@ synchronized class HandlerSet
 			install();
 		}
 	}
-	void remove(T fn)
+	void remove(T fn) nothrow
 	{
 		assert(!closed, "Signal handler unregistered after runtime shutdown");
 		auto fns = current.fns;
@@ -184,8 +184,8 @@ synchronized class HandlerSet
 	}
 
 	/// Writers are serialized by the monitor, so they may read `list` directly.
-	private const(HandlerList)* current() { return cast(const(HandlerList)*)list; }
-	private void publish(const(HandlerList)* newList) { atomicStore!(MemoryOrder.seq)(list, cast(shared)newList); }
+	private const(HandlerList)* current() nothrow { return cast(const(HandlerList)*)list; }
+	private void publish(const(HandlerList)* newList) nothrow { atomicStore!(MemoryOrder.seq)(list, cast(shared)newList); }
 
 	private void install()
 	{
@@ -198,9 +198,12 @@ synchronized class HandlerSet
 		assert(old.sa_handler == SIG_DFL || old.sa_handler == SIG_IGN, "A signal handler was already set");
 		original = cast(shared)old;
 	}
-	private void uninstall()
+	private void uninstall() nothrow
 	{
-		errnoEnforce(sigaction(signum, cast(sigaction_t*)&original, null) == 0, "sigaction");
+		// `original` was returned by the kernel for this signal,
+		// so restoring it can only fail due to a programming error.
+		if (sigaction(signum, cast(sigaction_t*)&original, null) != 0)
+			assert(false, "Failed to restore the original signal disposition");
 	}
 }
 
@@ -220,7 +223,7 @@ shared static ~this()
 	}
 }
 
-private void waitForInFlight(shared HandlerSet h)
+private void waitForInFlight(shared HandlerSet h) nothrow
 {
 	// Waiting from a handler can create wait cycles across threads and signals.
 	if (handlerDepth)
@@ -399,10 +402,7 @@ debug(ae_unittest) unittest
 	SignalHandler fn;
 	fn = {
 		calls++;
-		try
-			removeSignalHandler(testSignal, fn);
-		catch (Exception e)
-			assert(false, e.msg);
+		removeSignalHandler(testSignal, fn);
 	};
 	addSignalHandler(testSignal, fn);
 
@@ -426,10 +426,7 @@ debug(ae_unittest) unittest
 		atomicStore(entered, true);
 		while (!atomicLoad(go))
 			Thread.yield();
-		try
-			removeSignalHandler(testSignal, other);
-		catch (Exception e)
-			assert(false, e.msg);
+		removeSignalHandler(testSignal, other);
 		atomicStore(done, true);
 	};
 	addSignalHandler(testSignal, other);
