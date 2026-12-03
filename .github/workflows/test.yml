@@ -99,4 +99,4 @@ jobs:
         uses: DeterminateSystems/magic-nix-cache-action@v11
 
       - name: Run flake checks
-        run: nix flake check --print-build-logs
+        run: nix flake check --print-build-logs --max-jobs 2
