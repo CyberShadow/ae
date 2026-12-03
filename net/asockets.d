@@ -1443,7 +1443,7 @@ static if (eventLoopMechanism == EventLoopMechanism.iocp)
 		{
 			participants ~= p;
 		}
-		package(ae) void removeParticipant(IocpParticipant p)
+		package(ae) void removeParticipant(IocpParticipant p) nothrow @nogc
 		{
 			foreach (i, q; participants)
 				if (q is p)
@@ -2649,27 +2649,46 @@ static if (eventLoopMechanism == EventLoopMechanism.iocp)
 
 	/// Watches a Windows process handle for exit and delivers the exit code
 	/// to a user callback on the IOCP event-loop thread.
+	/// Reserve a waiter, then either start watching a process or cancel the
+	/// reservation. All three operations must use the event-loop thread.
 	public class WindowsProcessExitWaiter : IocpParticipant
 	{
+		private static size_t _pending;
+		private SocketManager* _owner;
 		private HANDLE _processHandle;  // owned copy; closed after callback fires
 		private HANDLE _waitHandle;
 		private HANDLE _iocpPort;
 		private void delegate(int) _callback;
 
+		this()
+		{
+			_owner = &socketManager;
+			_iocpPort = socketManager.getIocpPort();
+
+			// Add to participants before registering the wait so the GC
+			// root exists before the thread-pool thread can use the pointer.
+			socketManager.addParticipant(this);
+			_pending++;
+		}
+
 		this(HANDLE processHandle, void delegate(int) callback)
 		{
+			this();
+			start(processHandle, callback);
+		}
+
+		void start(HANDLE processHandle, void delegate(int) callback) nothrow @nogc
+		{
+			assert(_owner is &socketManager);
+			assert(_processHandle is null);
+			assert(callback !is null);
+
 			BOOL ok = DuplicateHandle(
 				GetCurrentProcess(), processHandle,
 				GetCurrentProcess(), &_processHandle,
 				SYNCHRONIZE | PROCESS_QUERY_INFORMATION, FALSE, 0);
 			assert(ok, "DuplicateHandle failed");
-
-			_iocpPort = socketManager.getIocpPort();
-			_callback  = callback;
-
-			// Add to participants before registering the wait so the GC
-			// root exists before the thread-pool thread can use the pointer.
-			socketManager.addParticipant(this);
+			_callback = callback;
 
 			ok = RegisterWaitForSingleObject(
 				&_waitHandle, _processHandle,
@@ -2678,6 +2697,20 @@ static if (eventLoopMechanism == EventLoopMechanism.iocp)
 				INFINITE,
 				WT_EXECUTEONLYONCE);
 			assert(ok, "RegisterWaitForSingleObject failed");
+		}
+
+		void cancel() nothrow @nogc
+		{
+			assert(_owner is &socketManager);
+			assert(_processHandle is null);
+			socketManager.removeParticipant(this);
+			_owner = null;
+			_pending--;
+		}
+
+		package(ae) static size_t pending() nothrow @nogc
+		{
+			return _pending;
 		}
 
 		// Runs on a Win32 thread-pool thread; must not touch GC-managed heap.
@@ -2689,7 +2722,8 @@ static if (eventLoopMechanism == EventLoopMechanism.iocp)
 				cast(ULONG_PTR)cast(void*)cast(Object)self, null);
 		}
 
-		override bool iocpHasNonDaemonWork() { return _callback !is null; }
+		// This waiter is a participant only while reserved or watching.
+		override bool iocpHasNonDaemonWork() { return true; }
 		override void iocpOnComplete(IocpOp*, DWORD, uint) { assert(false); }
 
 		override void iocpUserPost(DWORD)
@@ -2701,13 +2735,14 @@ static if (eventLoopMechanism == EventLoopMechanism.iocp)
 			_callback = null;
 
 			socketManager.removeParticipant(this);
+			_owner = null;
+			_pending--;
 			UnregisterWaitEx(_waitHandle, null);  // null = don't wait for in-flight callbacks
 			_waitHandle = null;
 			CloseHandle(_processHandle);
 			_processHandle = null;
 
-			if (cb)
-				cb(cast(int)code);
+			cb(cast(int)code);
 		}
 	}
 
