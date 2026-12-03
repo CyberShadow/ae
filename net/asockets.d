@@ -2742,7 +2742,8 @@ static if (eventLoopMechanism == EventLoopMechanism.iocp)
 			CloseHandle(_processHandle);
 			_processHandle = null;
 
-			cb(cast(int)code);
+			// Dispatch after the IOCP batch so a throwing callback cannot drop completions.
+			onNextTick(socketManager, { cb(cast(int)code); });
 		}
 	}
 
