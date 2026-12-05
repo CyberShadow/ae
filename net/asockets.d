@@ -2651,6 +2651,8 @@ static if (eventLoopMechanism == EventLoopMechanism.iocp)
 	/// to a user callback on the IOCP event-loop thread.
 	/// Reserve a waiter, then either start watching a process or cancel the
 	/// reservation. All three operations must use the event-loop thread.
+	/// Waiters still reserved or watching when that thread exits are
+	/// released, and their callbacks are never invoked.
 	public class WindowsProcessExitWaiter : IocpParticipant
 	{
 		private static size_t _pending;
@@ -2711,6 +2713,32 @@ static if (eventLoopMechanism == EventLoopMechanism.iocp)
 		package(ae) static size_t pending() nothrow @nogc
 		{
 			return _pending;
+		}
+
+		// The participants list is thread-local and the only GC root of a
+		// waiter, so no thread-pool callback may outlive this thread.
+		// A completion which was already posted is never dequeued, as only
+		// this thread's loop reads its port.
+		static ~this()
+		{
+			// Iterate over a copy, as cancel() modifies the list.
+			foreach (p; socketManager.participants.dup)
+				if (auto waiter = cast(WindowsProcessExitWaiter)p)
+				{
+					if (waiter._waitHandle)
+						waiter.stop();
+					waiter.cancel();
+				}
+		}
+
+		// Stop watching the process. Blocks until a running callback returns.
+		private void stop() nothrow @nogc
+		{
+			BOOL ok = UnregisterWaitEx(_waitHandle, INVALID_HANDLE_VALUE);
+			assert(ok, "UnregisterWaitEx failed");
+			_waitHandle = null;
+			CloseHandle(_processHandle);
+			_processHandle = null;
 		}
 
 		// Runs on a Win32 thread-pool thread; must not touch GC-managed heap.

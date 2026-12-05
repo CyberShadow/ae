@@ -123,7 +123,8 @@ AsyncWaitReservation prepareAsyncWait()
  * after the other children have been scanned.
  *
  * On Windows, `pid` must not have been waited on yet, so its handle is
- * still open.
+ * still open. If this thread exits before the child's exit has been
+ * dispatched, the wait is stopped and `dg` is never called.
  */
 void asyncWaitPrepared(ref AsyncWaitReservation reservation, Pid pid, void delegate(int status) dg) nothrow
 {
@@ -783,6 +784,50 @@ version (Windows)
 		assert(firstCalls + secondCalls == 1);
 		loopWithWatchdog("Timed out waiting for the remaining callback");
 		assert(firstCalls == 1 && secondCalls == 1);
+	}
+
+	// Thread exit stops a wait whose child is still running.
+	debug(ae_unittest) unittest
+	{
+		import core.memory : GC;
+		import core.sys.windows.basetsd : ULONG_PTR;
+		import core.sys.windows.winbase : CloseHandle, GetLastError,
+			GetQueuedCompletionStatus, LPOVERLAPPED;
+		import core.sys.windows.windef : DWORD, HANDLE;
+		import core.sys.windows.winerror : WAIT_TIMEOUT;
+		import core.thread : Thread;
+		import std.process : pipe;
+		import ae.net.asockets : socketManager, WindowsProcessExitWaiter;
+
+		mixin(checkAsyncWaitCleanup);
+
+		auto input = pipe();
+		Pid pid;
+		HANDLE port;
+		auto worker = new Thread({
+			port = socketManager.getIocpPort();
+			auto reservation = prepareAsyncWait();
+			// Runs until its input is closed.
+			pid = spawnProcess(["findstr", "^"], input.readEnd);
+			asyncWaitPrepared(reservation, pid, (int) { assert(false); });
+			// A reservation which is never started nor released.
+			new WindowsProcessExitWaiter();
+			assert(pendingAsyncWaits() == 2);
+		}).start();
+		worker.join();
+		scope(exit) CloseHandle(port);
+
+		GC.collect();
+		input.writeEnd.close();
+		waitForExit(pid);
+
+		// A wait which is still registered posts to the worker's port.
+		DWORD bytes;
+		ULONG_PTR key;
+		LPOVERLAPPED overlapped;
+		assert(!GetQueuedCompletionStatus(port, &bytes, &key, &overlapped, 1000),
+			"An exited thread's wait posted a completion");
+		assert(GetLastError() == WAIT_TIMEOUT);
 	}
 }
 
