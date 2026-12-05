@@ -509,7 +509,9 @@ public:
 		upgrade.initialData = move(inBuffer);
 
 		this.conn = null;
-		assert(!timeoutActive);
+		assert(!timeoutActive); // `processRequest` has cancelled the idle timer
+		timer = null; // `Upgrade.conn` now belongs to the caller
+		onUpgrade();
 
 		logRequest(currentRequest, response);
 		return upgrade;
@@ -576,6 +578,10 @@ public:
 	{
 		conn.send(data);
 	}
+
+	/// Called when `upgrade` releases the connection to the caller.
+	/// `onDisconnect` will not be called after this.
+	protected void onUpgrade() {}
 
 	/// Accept more requests on the same connection?
 	protected bool acceptMore() { return true; }
@@ -875,6 +881,12 @@ protected:
 		server.connections.remove(this);
 	}
 
+	override void onUpgrade()
+	{
+		super.onUpgrade();
+		server.connections.remove(this);
+	}
+
 	override bool acceptMore() { return server.acceptor.isListening; }
 
 	override string formatLocalAddress(HttpRequest r)
@@ -1125,6 +1137,58 @@ debug(ae_unittest) unittest
 	socketManager.loop();
 
 	assert(ok);
+}
+
+// Closing the server after a keep-alive connection was upgraded.
+debug(ae_unittest) unittest
+{
+	bool gotResponse, upgraded;
+	int requests;
+
+	auto s = new HttpServer;
+	s.handleRequest = (HttpRequest request, HttpServerConnection conn) {
+		if (++requests == 1)
+		{
+			auto response = new HttpResponseEx;
+			conn.sendResponse(response.serveText("OK"));
+		}
+		else
+		{
+			auto response = new HttpResponse;
+			response.status = HttpStatusCode.SwitchingProtocols;
+			response.statusMessage = HttpResponse.getStatusMessage(HttpStatusCode.SwitchingProtocols);
+			response.headers["Connection"] = "Upgrade";
+			response.headers["Upgrade"] = "websocket";
+			auto upgrade = conn.upgrade(response);
+			s.close();
+			upgrade.conn.disconnect();
+			upgraded = true;
+		}
+	};
+	auto port = s.listen(0, "127.0.0.1");
+
+	TcpConnection c = new TcpConnection;
+	c.handleConnect = {
+		c.send(Data(("GET / HTTP/1.1\r\n" ~
+			"Host: localhost\r\n" ~
+			"Connection: keep-alive\r\n" ~
+			"\r\n").asBytes));
+	};
+	c.handleReadData = (Data data) {
+		if (gotResponse)
+			return;
+		gotResponse = true;
+		c.send(Data(("GET / HTTP/1.1\r\n" ~
+			"Host: localhost\r\n" ~
+			"Connection: Upgrade\r\n" ~
+			"Upgrade: websocket\r\n" ~
+			"\r\n").asBytes));
+	};
+	c.connect("127.0.0.1", port);
+
+	socketManager.loop();
+
+	assert(gotResponse && upgraded);
 }
 
 // Endpoint plan Step 8a: TcpAcceptor.localEndpoints() exposes a SocketEndpoint.
