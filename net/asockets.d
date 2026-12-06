@@ -7007,6 +7007,245 @@ private:
 
 // ***************************************************************************
 
+/// Keeps a connection alive by sending a probe (e.g. a protocol-level
+/// ping) after a period without incoming data, and disconnects it if
+/// nothing is received within a further period.
+///
+/// The two periods are independent: for example, a probe may be sent
+/// every minute to keep intermediaries from dropping the connection,
+/// while the peer is allowed much longer to answer.
+/// Any incoming data counts as proof of life, not only a specific reply.
+class KeepaliveAdapter : ConnectionAdapter
+{
+	/// Params:
+	///   next = Underlying connection.
+	///   idleTimeout = Period without incoming data after which `handleProbe` is called.
+	///   responseTimeout = Period without incoming data after a probe
+	///                     after which the connection is considered dead.
+	this(IConnection next, Duration idleTimeout, Duration responseTimeout)
+	{
+		assert(idleTimeout > Duration.zero);
+		assert(responseTimeout > Duration.zero);
+		debug (ASOCKETS) stderr.writefln("New KeepaliveAdapter @ %s", cast(void*)this);
+		this.idleTimeout = idleTimeout;
+		this.responseTimeout = responseTimeout;
+
+		super(new TimeoutAdapter(next));
+		timer = cast(TimeoutAdapter) this.next;
+		timer.setIdleTimeout(idleTimeout);
+		timer.handleIdleTimeout = &onIdle;
+		timer.handleNonIdle = &onNonIdle;
+	} ///
+
+	/// Called after `idleTimeout` without incoming data.
+	/// Should send a probe (ping) that the peer is expected to answer.
+	/// If null, the connection is treated as timed out right away.
+	void delegate() handleProbe;
+
+	/// Called if nothing is received within `responseTimeout` of a probe.
+	/// If null, the connection is disconnected with reason "Time-out"
+	/// (`DisconnectType.error`).
+	void delegate() handleTimeout;
+
+private:
+	TimeoutAdapter timer;
+	Duration idleTimeout, responseTimeout;
+	bool probing; // A probe was sent and nothing has been received since.
+
+	// The following two handlers rely on the ordering guaranteed by TimeoutAdapter:
+	// - `onTask_Idle` reschedules the timer with the current timeout
+	//   and only then calls `handleIdleTimeout`, so calling `setIdleTimeout`
+	//   from `onIdle` replaces that reschedule.
+	// - `markNonIdle` calls `handleNonIdle` and only then restarts the timer
+	//   with the current timeout, so calling `setIdleTimeout` from
+	//   `onNonIdle` makes the restart use the new value.
+
+	void onIdle()
+	{
+		if (!probing && handleProbe && state == ConnectionState.connected)
+		{
+			probing = true;
+			timer.setIdleTimeout(responseTimeout);
+			handleProbe();
+		}
+		else
+		{
+			if (handleTimeout)
+				handleTimeout();
+			else
+				disconnect("Time-out", DisconnectType.error);
+		}
+	}
+
+	void onNonIdle()
+	{
+		if (probing)
+		{
+			probing = false;
+			timer.setIdleTimeout(idleTimeout);
+		}
+	}
+}
+
+// ***************************************************************************
+
+debug(ae_unittest) unittest
+{
+	// Runs a KeepaliveAdapter against a raw TCP peer which sees each
+	// probe as a single "P" byte, and answers it with "A" if `answer`.
+	static void run(
+		Duration idleTimeout, Duration responseTimeout, bool answer, size_t stopAfterProbes,
+		out MonoTime[] probeTimes, out MonoTime disconnectTime, out string disconnectReason, out MonoTime start,
+	)
+	{
+		auto server = new TcpServer;
+		auto port = server.listen(0, "127.0.0.1");
+
+		TcpConnection peer;
+		KeepaliveAdapter keepalive;
+		MonoTime[] times;
+		MonoTime disconnected, constructed;
+		string reason;
+
+		server.handleAccept = (TcpConnection c) {
+			peer = c;
+			c.handleReadData = (Data data) {
+				foreach (b; data.toGC())
+				{
+					assert(b == 'P', "Unexpected data from adapter");
+					times ~= MonoTime.currTime();
+					if (answer)
+						c.send(Data("A".asBytes));
+					if (times.length == stopAfterProbes)
+						keepalive.disconnect("Test complete");
+				}
+			};
+		};
+
+		auto client = new TcpConnection;
+		client.handleConnect = () {
+			constructed = MonoTime.currTime();
+			keepalive = new KeepaliveAdapter(client, idleTimeout, responseTimeout);
+			keepalive.handleProbe = { keepalive.send(Data("P".asBytes)); };
+			keepalive.handleReadData = (Data) {}; // Enables reading
+			keepalive.handleDisconnect = (string r, DisconnectType) {
+				disconnected = MonoTime.currTime();
+				reason = r;
+				server.close();
+				peer.disconnect("Test complete");
+			};
+		};
+		client.connect("127.0.0.1", port);
+
+		socketManager.loop();
+
+		probeTimes = times;
+		disconnectTime = disconnected;
+		disconnectReason = reason;
+		start = constructed;
+	}
+
+	MonoTime[] probes;
+	MonoTime end, start;
+	string reason;
+
+	// Silent peer: one probe after idleTimeout, time-out only after a further responseTimeout.
+	{
+		enum idleTimeout = 50.msecs;
+		enum responseTimeout = 500.msecs;
+		run(idleTimeout, responseTimeout, false, size_t.max, probes, end, reason, start);
+		assert(reason == "Time-out", "Unexpected disconnect reason: " ~ reason);
+		assert(probes.length == 1, "Expected exactly one probe");
+		assert(probes[0] - start >= idleTimeout, "Probe sent too early");
+		assert(end - start >= idleTimeout + responseTimeout, "Disconnected before the response timeout elapsed");
+		assert(end - probes[0] >= responseTimeout / 2, "Disconnected too soon after the probe");
+	}
+
+	// Answering peer: probes keep coming at idleTimeout cadence, no time-out.
+	{
+		enum idleTimeout = 100.msecs;
+		enum responseTimeout = 30.seconds;
+		run(idleTimeout, responseTimeout, true, 4, probes, end, reason, start);
+		assert(reason == "Test complete", "Unexpected disconnect reason: " ~ reason);
+		assert(probes.length == 4);
+		assert(probes[0] - start >= idleTimeout);
+		foreach (i; 1 .. probes.length)
+			assert(probes[i] - probes[i - 1] >= idleTimeout - 20.msecs, "Probes too close together");
+		assert(end - start < responseTimeout);
+	}
+}
+
+debug(ae_unittest) unittest
+{
+	// Incoming data postpones the probe: a probe is only ever sent
+	// after a full idleTimeout without incoming data.
+	// The peer chatters faster than idleTimeout, but since the chatter
+	// is driven by the same event loop, a scheduler stall can
+	// legitimately cause a probe; so rather than expecting no probes,
+	// check that each probe follows the preceding incoming data
+	// (or the adapter's creation) by at least idleTimeout.
+	enum idleTimeout = 200.msecs;
+	enum responseTimeout = 30.seconds; // Long enough that a stall can't time out the connection
+	enum chatter = 50.msecs;
+
+	auto server = new TcpServer;
+	auto port = server.listen(0, "127.0.0.1");
+
+	TcpConnection peer;
+	KeepaliveAdapter keepalive;
+	TimerTask chatterTask;
+	string reason;
+
+	// The idle timer is (re)armed relative to `now`, so record that for
+	// liveness events. Events are recorded in order of occurrence,
+	// because a stall may cause a probe and incoming data to be
+	// handled within the same event loop iteration (with the same `now`).
+	MonoTime lastAlive; // Time the idle timer was last armed
+	size_t numReceived;
+	Duration minProbeDelay = Duration.max;
+
+	server.handleAccept = (TcpConnection c) {
+		peer = c;
+		c.handleReadData = (Data data) {
+			foreach (b; data.toGC())
+				assert(b == 'P', "Unexpected data from adapter");
+		};
+		chatterTask = setInterval({ peer.send(Data("C".asBytes)); }, chatter);
+		setTimeout({ keepalive.disconnect("Test complete"); }, 1.seconds);
+	};
+
+	auto client = new TcpConnection;
+	client.handleConnect = () {
+		lastAlive = now;
+		keepalive = new KeepaliveAdapter(client, idleTimeout, responseTimeout);
+		keepalive.handleProbe = {
+			auto delay = MonoTime.currTime() - lastAlive;
+			if (delay < minProbeDelay)
+				minProbeDelay = delay;
+			keepalive.send(Data("P".asBytes));
+		};
+		keepalive.handleReadData = (Data) {
+			lastAlive = now;
+			numReceived++;
+		};
+		keepalive.handleDisconnect = (string r, DisconnectType) {
+			reason = r;
+			server.close();
+			peer.disconnect("Test complete");
+			chatterTask.cancel();
+		};
+	};
+	client.connect("127.0.0.1", port);
+
+	socketManager.loop();
+
+	assert(reason == "Test complete", "Unexpected disconnect reason: " ~ reason);
+	assert(numReceived > 0, "Peer data was not received");
+	assert(minProbeDelay >= idleTimeout, "Probe sent despite recent incoming data");
+}
+
+// ***************************************************************************
+
 debug(ae_unittest) unittest
 {
 	void testTimer()
