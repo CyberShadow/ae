@@ -36,11 +36,10 @@ import std.exception : enforce;
 import std.random : Mt19937_64, uniform;
 import std.uni : icmp;
 
-import ae.net.asockets : ConnectionAdapter, IConnection, DisconnectType, ConnectionState, now;
+import ae.net.asockets : ConnectionAdapter, IConnection, DisconnectType, ConnectionState, KeepaliveAdapter;
 import ae.sys.data : Data;
 import ae.sys.dataset : joinData, DataVec, bytes;
 import ae.sys.osrng : genRandom;
-import ae.sys.timing : TimerTask, mainTimer, Timer;
 import ae.utils.array : as, asBytes, asStaticBytes, asSlice;
 import ae.utils.bitmanip : NetworkByteOrder;
 
@@ -91,8 +90,6 @@ class WebSocketAdapter : ConnectionAdapter
 
 	bool useMask, requireMask, sendBinary;
 
-	Duration idleTimeout;
-
 	/// Whether permessage-deflate compression is active on this connection.
 	@property bool deflateEnabled() const
 	{
@@ -114,11 +111,15 @@ class WebSocketAdapter : ConnectionAdapter
 		bool noInflateContextTakeover = false,
 	)
 	{
-		super(next);
+		// A ping is sent after `idleTimeout` without incoming data;
+		// if nothing at all is received within `idleTimeout` of that,
+		// the connection is disconnected with reason "Time-out".
+		keepalive = new KeepaliveAdapter(next, idleTimeout, idleTimeout);
+		super(keepalive);
+		keepalive.handleProbe = &sendPing;
 		this.useMask = useMask;
 		this.requireMask = requireMask;
 		this.sendBinary = sendBinary;
-		this.idleTimeout = idleTimeout;
 
 		if (useMask)
 		{
@@ -126,10 +127,6 @@ class WebSocketAdapter : ConnectionAdapter
 			genRandom(bytes);
 			this.maskRNG = Mt19937_64(bytes.as!ulong);
 		}
-
-		idleTask = new TimerTask();
-		idleTask.handleTask = &onIdle;
-		mainTimer.add(idleTask, now + idleTimeout);
 
 		static if (haveZlib)
 		{
@@ -205,9 +202,8 @@ private:
 	/// The accumulated fragments.
 	DataVec outBuffer;
 
-	/// Timeout handling.
-	TimerTask idleTask;
-	bool pingSent; /// ditto
+	/// Sends pings and enforces the pong time-out.
+	KeepaliveAdapter keepalive;
 
 	static if (haveZlib)
 	{
@@ -315,16 +311,9 @@ private:
 		next.send(packet);
 	}
 
-	void onIdle(Timer /*timer*/, TimerTask /*task*/)
+	void sendPing()
 	{
-		mainTimer.add(idleTask, now + idleTimeout);
-		if (pingSent)
-			disconnect("Time-out");
-		else
-		{
-			pingSent = true;
-			sendFrame(cast(Flags)(Flags.opPing | Flags.fin), Data.init);
-		}
+		sendFrame(cast(Flags)(Flags.opPing | Flags.fin), Data.init);
 	}
 
 protected:
@@ -456,10 +445,8 @@ protected:
 
 					case Flags.opPong:
 						enforce(flags & Flags.fin, "Fragmented pong frame");
-						enforce(pingSent, "Unexpected pong frame");
-						pingSent = false;
-						if (idleTask)
-							idleTask.restart(now + idleTimeout);
+						// Pongs may be unsolicited (RFC 6455 section 5.5.3).
+						// Liveness is tracked by `keepalive` on any incoming data.
 						break;
 
 					default:
@@ -474,8 +461,6 @@ protected:
 		super.onDisconnect(reason, type);
 		inBuffer.clear();
 		outBuffer = null;
-		idleTask.cancel();
-		idleTask = null;
 		static if (haveZlib)
 		{
 			useDeflate_ = false;
@@ -1073,4 +1058,42 @@ debug(ae_unittest) unittest
 
 	socketManager.loop();
 	assert(received == 3, "Expected 3 messages, got " ~ received.to!string);
+}
+
+debug(ae_unittest) unittest
+{
+	// Unsolicited pongs are allowed (RFC 6455 section 5.5.3):
+	// they must not disconnect the adapter or disturb later frames.
+	import ae.net.asockets : TcpConnection, TcpServer, socketManager;
+
+	auto server = new TcpServer;
+	auto port = server.listen(0, "127.0.0.1");
+
+	TcpConnection peer;
+	server.handleAccept = (TcpConnection c) {
+		peer = c;
+		// Unmasked pong (FIN|opPong, length 0), then an unmasked binary frame.
+		c.send(Data(cast(ubyte[]) [0x8A, 0x00, 0x82, 0x02, 'h', 'i']));
+	};
+
+	string received;
+	string disconnectReason;
+	auto client = new TcpConnection;
+	client.handleConnect = () {
+		auto ws = new WebSocketAdapter(client);
+		ws.handleReadData = (Data data) {
+			received = cast(string) data.toGC().idup;
+			ws.disconnect("Test complete");
+		};
+		ws.handleDisconnect = (string reason, DisconnectType) {
+			disconnectReason = reason;
+			server.close();
+			peer.disconnect("Test complete");
+		};
+	};
+	client.connect("127.0.0.1", port);
+
+	socketManager.loop();
+	assert(received == "hi", "Data frame after unsolicited pong not received");
+	assert(disconnectReason == "Test complete", "Unexpected disconnect: " ~ disconnectReason);
 }
