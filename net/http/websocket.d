@@ -104,17 +104,18 @@ class WebSocketAdapter : ConnectionAdapter
 		bool useMask = false,
 		bool requireMask = false,
 		bool sendBinary = true,
-		Duration idleTimeout = 1.minutes,
+		Duration pingInterval = 1.minutes,
+		Duration pongTimeout = 1.minutes,
 		bool useDeflate = false,
 		int compressionLevel = -1,
 		bool noDeflateContextTakeover = false,
 		bool noInflateContextTakeover = false,
 	)
 	{
-		// A ping is sent after `idleTimeout` without incoming data;
-		// if nothing at all is received within `idleTimeout` of that,
+		// A ping is sent after `pingInterval` without incoming data;
+		// if nothing at all is received within `pongTimeout` of that,
 		// the connection is disconnected with reason "Time-out".
-		keepalive = new KeepaliveAdapter(next, idleTimeout, idleTimeout);
+		keepalive = new KeepaliveAdapter(next, pingInterval, pongTimeout);
 		super(keepalive);
 		keepalive.handleProbe = &sendPing;
 		this.useMask = useMask;
@@ -484,6 +485,8 @@ WebSocketAdapter accept(
 	HttpServerConnection conn,
 	PerMessageDeflate deflateMode = PerMessageDeflate.negotiate,
 	int compressionLevel = -1,
+	Duration pingInterval = 1.minutes,
+	Duration pongTimeout = 1.minutes,
 )
 {
 	enforce(request.method == "GET", "WebSocket request method is not GET");
@@ -562,7 +565,8 @@ WebSocketAdapter accept(
 		false, // useMask
 		true, // requireMask
 		true, // sendBinary
-		1.minutes, // idleTimeout
+		pingInterval,
+		pongTimeout,
 		useDeflate,
 		compressionLevel,
 		serverNoContextTakeover, // noDeflateContextTakeover (server's deflater)
@@ -588,6 +592,8 @@ void connectWebSocket(
 	void delegate(string) errorHandler,
 	PerMessageDeflate deflateMode = PerMessageDeflate.negotiate,
 	int compressionLevel = -1,
+	Duration pingInterval = 1.minutes,
+	Duration pongTimeout = 1.minutes,
 )
 {
 	auto resource = url;
@@ -618,7 +624,7 @@ void connectWebSocket(
 	};
 
 	auto req = new HttpRequest(resource);
-	client.upgradeRequest(req, deflateMode, compressionLevel);
+	client.upgradeRequest(req, deflateMode, compressionLevel, pingInterval, pongTimeout);
 }
 
 /// WebSocket client that performs the HTTP upgrade handshake.
@@ -674,6 +680,8 @@ class WebSocketClient : HttpClient
 		HttpRequest req,
 		PerMessageDeflate deflateMode = PerMessageDeflate.negotiate,
 		int compressionLevel = -1,
+		Duration pingInterval = 1.minutes,
+		Duration pongTimeout = 1.minutes,
 	)
 	{
 		ubyte[16] keyBytes;
@@ -698,6 +706,8 @@ class WebSocketClient : HttpClient
 
 		deflateMode_ = deflateMode;
 		compressionLevel_ = compressionLevel;
+		pingInterval_ = pingInterval;
+		pongTimeout_ = pongTimeout;
 
 		this.request(req, false);
 	}
@@ -708,6 +718,7 @@ private:
 	SSLAdapter sslAdapter;
 	PerMessageDeflate deflateMode_;
 	int compressionLevel_;
+	Duration pingInterval_, pongTimeout_;
 
 protected:
 	override IConnection adaptConnection(IConnection conn)
@@ -819,7 +830,8 @@ protected:
 			true,  // useMask (client must mask)
 			false, // requireMask
 			true,  // sendBinary
-			1.minutes, // idleTimeout
+			pingInterval_,
+			pongTimeout_,
 			useDeflate,
 			compressionLevel_,
 			clientNoContextTakeover, // noDeflateContextTakeover (client's deflater)
@@ -1060,6 +1072,7 @@ debug(ae_unittest) unittest
 	assert(received == 3, "Expected 3 messages, got " ~ received.to!string);
 }
 
+
 debug(ae_unittest) unittest
 {
 	// Unsolicited pongs are allowed (RFC 6455 section 5.5.3):
@@ -1096,4 +1109,99 @@ debug(ae_unittest) unittest
 	socketManager.loop();
 	assert(received == "hi", "Data frame after unsolicited pong not received");
 	assert(disconnectReason == "Test complete", "Unexpected disconnect: " ~ disconnectReason);
+}
+
+debug(ae_unittest) unittest
+{
+	// Test that pingInterval and pongTimeout are independent.
+	import core.time : msecs, MonoTime;
+	import ae.net.asockets : TcpConnection, TcpServer, socketManager, now;
+
+	// Runs a WebSocketAdapter against a raw TCP peer which reads the
+	// adapter's (unmasked, empty) ping frames, and optionally answers them.
+	// Returns: the ping reception times, the adapter's time-out
+	// (MonoTime.init if it did not time out), and the construction time.
+	static void run(
+		Duration pingInterval, Duration pongTimeout, bool answer, size_t stopAfterPings,
+		out MonoTime[] pingTimes, out MonoTime disconnectTime, out string disconnectReason, out MonoTime start,
+	)
+	{
+		auto server = new TcpServer;
+		auto port = server.listen(0, "127.0.0.1");
+
+		TcpConnection peer;
+		WebSocketAdapter ws;
+		MonoTime[] times;
+		MonoTime disconnected;
+		string reason;
+		MonoTime constructed;
+
+		server.handleAccept = (TcpConnection c) {
+			peer = c;
+			c.handleReadData = (Data data) {
+				// Each ping is exactly two bytes: FIN|opPing, length 0.
+				auto bytes = data.toGC();
+				assert(bytes.length % 2 == 0);
+				for (size_t i = 0; i < bytes.length; i += 2)
+				{
+					assert(bytes[i] == 0x89 && bytes[i + 1] == 0x00, "Unexpected frame from adapter");
+					times ~= MonoTime.currTime();
+					if (answer)
+						c.send(Data(cast(ubyte[]) [0x8A, 0x00]));
+					if (times.length == stopAfterPings)
+						ws.disconnect("Test complete");
+				}
+			};
+		};
+
+		auto client = new TcpConnection;
+		client.handleConnect = () {
+			constructed = now;
+			ws = new WebSocketAdapter(client, false, false, true, pingInterval, pongTimeout);
+			ws.handleReadData = (Data) { assert(false, "Unexpected data frame"); }; // Enables reading
+			ws.handleDisconnect = (string r, DisconnectType) {
+				disconnected = MonoTime.currTime();
+				reason = r;
+				server.close();
+				peer.disconnect("Test complete");
+			};
+		};
+		client.connect("127.0.0.1", port);
+
+		socketManager.loop();
+
+		pingTimes = times;
+		disconnectTime = disconnected;
+		disconnectReason = reason;
+		start = constructed;
+	}
+
+	MonoTime[] pings;
+	MonoTime end, start;
+	string reason;
+
+	// Peer does not answer: ping after pingInterval, time-out only after pongTimeout.
+	{
+		enum pingInterval = 50.msecs;
+		enum pongTimeout = 500.msecs;
+		run(pingInterval, pongTimeout, false, size_t.max, pings, end, reason, start);
+		assert(reason == "Time-out", "Unexpected disconnect reason: " ~ reason);
+		assert(pings.length == 1, "Expected exactly one ping");
+		assert(pings[0] - start >= pingInterval, "Ping sent too early");
+		assert(end - start >= pingInterval + pongTimeout, "Disconnected before the pong time-out elapsed");
+		assert(end - pings[0] >= pongTimeout / 2, "Disconnected too soon after the ping");
+	}
+
+	// Peer answers: pings keep coming at pingInterval cadence, no time-out.
+	{
+		enum pingInterval = 100.msecs;
+		enum pongTimeout = 30.seconds;
+		run(pingInterval, pongTimeout, true, 4, pings, end, reason, start);
+		assert(reason == "Test complete", "Unexpected disconnect reason: " ~ reason);
+		assert(pings.length == 4);
+		assert(pings[0] - start >= pingInterval);
+		foreach (i; 1 .. pings.length)
+			assert(pings[i] - pings[i - 1] >= pingInterval - 20.msecs, "Pings too close together");
+		assert(end - start < pongTimeout);
+	}
 }
