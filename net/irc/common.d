@@ -96,7 +96,7 @@ final class IrcConnection
 {
 private:
 	LineBufferedAdapter line;
-	TimeoutAdapter timer;
+	KeepaliveAdapter keepalive;
 
 public:
 	IConnection conn; /// Underlying transport.
@@ -108,10 +108,7 @@ public:
 		line.sendDelimiter = "\r\n"; // RFC-compliant send: use \r\n
 		line.maxLength = maxLineLength;
 
-		c = timer = new TimeoutAdapter(c);
-		timer.setIdleTimeout(90.seconds);
-		timer.handleIdleTimeout = &onIdleTimeout;
-		timer.handleNonIdle = &onNonIdle;
+		c = keepalive = new KeepaliveAdapter(c, 90.seconds, 90.seconds);
 
 		conn = c;
 		conn.handleReadData = &onReadData;
@@ -125,10 +122,10 @@ public:
 	}
 
 	/// Inactivity handler (for sending a `PING` request).
-	void delegate() handleInactivity;
+	@property void handleInactivity(void delegate() value) { keepalive.handleProbe = value; }
 
 	/// Timeout handler - called if `handleInactivity` was null or did not result in activity.
-	void delegate() handleTimeout;
+	@property void handleTimeout(void delegate() value) { keepalive.handleTimeout = value; }
 
 	/// Data handler.
 	void delegate(string line) handleReadLine;
@@ -140,12 +137,6 @@ public:
 	@property ConnectionState state() { return conn.state; } /// ditto
 
 private:
-	void onNonIdle()
-	{
-		if (pingSent)
-			pingSent = false;
-	}
-
 	void onReadData(Data data)
 	{
 		string line = data.asDataOf!char.toGC().chomp("\r");
@@ -154,24 +145,6 @@ private:
 		if (handleReadLine)
 			handleReadLine(line);
 	}
-
-	void onIdleTimeout()
-	{
-		if (pingSent || handleInactivity is null || conn.state != ConnectionState.connected)
-		{
-			if (handleTimeout)
-				handleTimeout();
-			else
-				conn.disconnect("Time-out", DisconnectType.error);
-		}
-		else
-		{
-			handleInactivity();
-			pingSent = true;
-		}
-	}
-
-	bool pingSent;
 }
 
 // TODO: this is server-specific
