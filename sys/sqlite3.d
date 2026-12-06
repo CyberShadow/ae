@@ -33,7 +33,18 @@ final class SQLite
 		sqenforce(sqlite3_open_v2(toStringz(fn), &db, readOnly ? SQLITE_OPEN_READONLY : SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, null));
 	} ///
 
-	/// Close the connection, deferring closure until outstanding
+	/// Close the connection immediately.
+	/// Throws: `SQLiteException` if SQLite cannot close the connection,
+	/// for example because prepared statements are still active.
+	/// Requires an open connection.
+	void close()
+	{
+		enforce(db !is null, "SQLite connection is already closed");
+		sqenforce(sqlite3_close(db));
+		db = null;
+	}
+
+	/// Close any remaining connection, deferring closure until outstanding
 	/// statements are finalized when necessary.
 	~this() /*@nogc*/
 	{
