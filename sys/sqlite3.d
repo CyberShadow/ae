@@ -126,7 +126,12 @@ final class SQLite
 	/// `sqlite3_stmt*` wrapper.
 	final class PreparedStatement
 	{
-		private sqlite3_stmt* stmt;
+		private sqlite3_stmt* handle;
+
+		private @property sqlite3_stmt* stmt()
+		{
+			return handle.enforce("SQLite statement has been finalized");
+		}
 
 		/// `sqlite3_bind_XXX` wrapper.
 		void bind(int idx, int v)
@@ -262,6 +267,7 @@ final class SQLite
 		/// ditto
 		Iterator iterate(T...)(T args)
 		{
+			stmt();
 			static if (T.length)
 				bindAll!T(args);
 			return Iterator(this);
@@ -371,7 +377,8 @@ final class SQLite
 
 		~this() /*@nogc*/
 		{
-			sqlite3_finalize(stmt);
+			sqlite3_finalize(handle);
+			handle = null;
 		}
 	}
 
@@ -381,7 +388,7 @@ final class SQLite
 		auto s = new PreparedStatement;
 		const(char)* tail;
 		auto sqlz = toStringz(sql);
-		sqenforce(sqlite3_prepare_v2(db, sqlz, -1, &s.stmt, &tail));
+		sqenforce(sqlite3_prepare_v2(db, sqlz, -1, &s.handle, &tail));
 		assert(tail == sqlz + sql.length, "Trailing SQL not compiled: " ~ sql[tail - sqlz .. $]);
 		return s;
 	}
