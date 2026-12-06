@@ -47,29 +47,38 @@ struct Database
 	} ///
 
 	/// Return an `SQLite.PreparedStatement`, caching it.
+	/// The connection owns the statement. It is valid only while a
+	/// `Database` sharing that connection remains alive.
 	SQLite.PreparedStatement stmt(string sql)()
 	{
 		return stmt(sql);
 	}
 
-	private SQLite.PreparedStatement[const(void)*] cache;
-
 	/// ditto
 	SQLite.PreparedStatement stmt(string sql)
 	{
 		debug(DATABASE) stderr.writeln(sql);
-		auto pstatement = sql.ptr in cache;
+		auto connection = db;
+		auto pstatement = sql.ptr in instance.cache;
 		if (pstatement)
 			return *pstatement;
 
-		auto statement = db.prepare(sql);
+		auto statement = connection.prepare(sql);
 		enforce(statement, "Statement compilation failed: " ~ sql);
-		return cache[sql.ptr] = statement;
+		return instance.cache[sql.ptr] = statement;
 	}
 
 	private struct SQLiteContainer
 	{
 		typeof(scoped!SQLite(null)) ptr;
+		SQLite.PreparedStatement[const(void)*] cache;
+
+		~this()
+		{
+			foreach (statement; cache)
+				destroy(statement);
+			cache = null;
+		}
 	}
 	private RefCounted!(SQLiteContainer, RefCountedAutoInitialize.no) instance;
 
@@ -127,6 +136,63 @@ debug(ae_unittest) unittest
 	assert(database.stmt!"SELECT COUNT(*) FROM [Test]".iterate().selectValue!int == 1);
 	assert(database.stmt!"SELECT SUM([Value]) FROM [Test]".iterate().selectValue!int == 1);
 	assert(opened == 1);
+}
+
+debug(ae_unittest) unittest
+{
+	auto escapedIterator()
+	{
+		auto database = Database(":memory:");
+		return database.stmt!"SELECT 1".iterate();
+	}
+
+	auto iterator = escapedIterator();
+	assertThrown(iterator.selectValue!int);
+	assertThrown(iterator.stmt.iterate());
+}
+
+version (linux)
+debug(ae_unittest) unittest
+{
+	import core.sys.posix.stdlib : mkstemp;
+	import core.sys.posix.unistd : close;
+	import std.algorithm.searching : count;
+	import std.file : SpanMode, dirEntries, readLink, remove, tempDir;
+	import std.path : buildPath;
+
+	enum fdPath = "/proc/self/fd";
+	auto templatePath = (buildPath(tempDir(), "ae-database-XXXXXX") ~ '\0').dup;
+	auto fd = mkstemp(templatePath.ptr);
+	enforce(fd >= 0, "Could not create temporary database file");
+	auto path = templatePath[0 .. $ - 1].idup;
+	scope(exit) remove(path);
+	string target;
+	{
+		scope(exit) enforce(close(fd) == 0, "Could not close temporary file descriptor");
+		target = readLink(buildPath(fdPath, to!string(fd)));
+	}
+
+	size_t countDatabaseDescriptors()
+	{
+		return dirEntries(fdPath, SpanMode.shallow).count!(entry => readLink(entry.name) == target);
+	}
+
+	{
+		auto database = Database(path);
+		assert(database.stmt!"SELECT 1".iterate().selectValue!int == 1);
+		assert(countDatabaseDescriptors() > 0, "Expected an open database file descriptor");
+	}
+	assert(countDatabaseDescriptors() == 0, "Database file descriptor still open after scope exit");
+
+	SQLite.PreparedStatement statement;
+	{
+		auto database = Database(path);
+		statement = database.db.prepare("SELECT 1");
+		assert(statement.iterate().selectValue!int == 1);
+	}
+	assert(countDatabaseDescriptors() > 0, "Expected the uncached statement to keep the database open");
+	destroy(statement);
+	assert(countDatabaseDescriptors() == 0, "Database file descriptor still open after statement destruction");
 }
 
 /// Return the first value of the given iterator.
