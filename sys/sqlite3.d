@@ -33,9 +33,11 @@ final class SQLite
 		sqenforce(sqlite3_open_v2(toStringz(fn), &db, readOnly ? SQLITE_OPEN_READONLY : SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, null));
 	} ///
 
+	/// Close the connection, deferring closure until outstanding
+	/// statements are finalized when necessary.
 	~this() /*@nogc*/
 	{
-		sqlite3_close(db);
+		sqlite3_close_v2(db);
 	}
 
 	/// Run a simple query, provided as an SQL string.
