@@ -12,6 +12,9 @@ targetType "library"
 sourcePaths "sys" "utils" "net"
 importPaths ".."
 
+# Injected into dependents by ae subpackages (injectSourceFiles)
+excludedSourceFiles "sys/dub_compat/*"
+
 # In ae:sqlite
 excludedSourceFiles "sys/database.d"
 excludedSourceFiles "sys/sqlite3.d"
@@ -51,6 +54,7 @@ excludedSourceFiles "sys/net/test.d"
 # In ae:zlib
 excludedSourceFiles "utils/gzip.d"
 excludedSourceFiles "utils/zlib.d"
+excludedSourceFiles "utils/compression/zlib.d"
 
 # Triggers on import
 excludedSourceFiles "sys/benchmark.d"
@@ -91,9 +95,14 @@ subPackage {
 	libs "z" platform="posix"
 
 	dependency "ae" version="*" path="."
+
 	sourceFiles \
 		"utils/gzip.d" \
-		"utils/zlib.d"
+		"utils/zlib.d" \
+		"utils/compression/zlib.d"
+
+	# Registers compression formats in programs depending on ae:zlib.
+	injectSourceFiles "sys/dub_compat/inject/zlib.d"
 }
 
 ---------------------------

@@ -359,6 +359,79 @@
             extraDeps = [ pkgs.zlib ];
           };
 
+          dub-activation = pkgs.stdenv.mkDerivation {
+            name = "ae-dub-activation-test";
+            nativeBuildInputs = [ pkgs.dub pkgs.ldc pkgs.git pkgs.zlib ];
+
+            unpackPhase = ''
+              cp -a ${self} ae
+              chmod -R u+w ae
+            '';
+
+            buildPhase = ''
+              export HOME="$TMPDIR"
+
+              mkdir -p zlib-direct/source zlib-via-lib/source zlib-wrapper/source bare/source
+
+              cat > zlib-direct/dub.sdl <<'SDL'
+              name "zlib-direct"
+              dependency "ae:zlib" path="../ae"
+              SDL
+
+              cat > zlib-direct/source/app.d <<'D'
+              import ae.utils.compression : compressionRegistry;
+
+              void main()
+              {
+                  foreach (format; ["raw-deflate", "zlib", "gzip"])
+                      assert(!compressionRegistry(format).empty, format);
+              }
+              D
+
+              cat > zlib-wrapper/dub.sdl <<'SDL'
+              name "zlib-wrapper"
+              targetType "library"
+              dependency "ae:zlib" path="../ae"
+              SDL
+
+              cat > zlib-wrapper/source/wrapper.d <<'D'
+              module wrapper;
+              D
+
+              cat > zlib-via-lib/dub.sdl <<'SDL'
+              name "zlib-via-lib"
+              dependency "zlib-wrapper" path="../zlib-wrapper"
+              SDL
+
+              cp zlib-direct/source/app.d zlib-via-lib/source/app.d
+
+              cat > bare/dub.sdl <<'SDL'
+              name "bare"
+              dependency "ae" path="../ae"
+              SDL
+
+              cat > bare/source/app.d <<'D'
+              import ae.utils.compression;
+
+              void main()
+              {
+                  foreach (format; ["raw-deflate", "zlib", "gzip"])
+                      assert(compressionRegistry(format).empty);
+              }
+              D
+
+              result=0
+              for consumer in zlib-direct zlib-via-lib bare; do
+                (cd "$consumer" && DUB_HOME=$(mktemp -d) dub run --compiler=ldc2 --skip-registry=all) || result=1
+              done
+              test "$result" = 0
+            '';
+
+            installPhase = ''
+              touch $out
+            '';
+          };
+
           # ===========================================
           # rdmd link test (regression guard for D issue 7016)
           # ===========================================
