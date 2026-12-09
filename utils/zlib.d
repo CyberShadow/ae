@@ -138,11 +138,17 @@ struct ZlibProcess(bool COMPRESSING)
 		if (zs.avail_out == 0)
 			allocChunk(adjustSize(zs.avail_in));
 
-		while (!zend(processFunc(&zs, Z_FINISH)))
+		while (true)
 		{
-			// Allocate reasonable chunk size instead of 1 byte when avail_out==0
-			import std.algorithm.comparison : max;
-			allocChunk(max(zs.avail_out*2+1, 4096));
+			auto ret = processFunc(&zs, Z_FINISH);
+			if (ret == Z_STREAM_END)
+				break;
+
+			// Inflate can return Z_BUF_ERROR when Z_FINISH fills the output
+			// buffer. With space left over, the stream is incomplete.
+			if (ret != Z_BUF_ERROR || zs.avail_out != 0)
+				zenforce(ret);
+			allocChunk(4096);
 		}
 
 		saveChunk();
@@ -161,6 +167,8 @@ struct ZlibProcess(bool COMPRESSING)
 		while (true)
 		{
 			auto ret = processFunc(&zs, Z_SYNC_FLUSH);
+			if (ret == Z_STREAM_END)
+				break;
 			if (ret != Z_OK && ret != Z_BUF_ERROR)
 				throw new ZlibException(ret, &zs);
 			if (zs.avail_out > 0)
@@ -178,10 +186,13 @@ struct ZlibProcess(bool COMPRESSING)
 	/// where each message must be compressed/decompressed independently.
 	void reset()
 	{
-		saveChunk();
-		outputChunks = DataVec.init;
-		zs.avail_out = 0;
 		zenforce(resetFunc(&zs));
+		zs.next_in = null;
+		zs.avail_in = 0;
+		zs.next_out = null;
+		zs.avail_out = 0;
+		currentChunk = Data.init;
+		outputChunks = DataVec.init;
 	}
 
 	/// Process all input.
@@ -324,4 +335,49 @@ debug(ae_unittest) unittest
 	inflater.processChunk(compressed2);
 	auto decompressed2 = inflater.syncFlush().joinData;
 	assert(decompressed2.asDataOf!ubyte.toGC == original);
+}
+
+debug(ae_unittest) unittest
+{
+	import ae.sys.dataset : joinToGC;
+
+	ubyte[] original = [1, 2, 3];
+	foreach (mode; [ZlibMode.raw, ZlibMode.normal, ZlibMode.gzipOnly])
+	{
+		auto options = ZlibOptions(-1, 15, mode);
+		auto encoded = ZlibDeflater.process(Data(original), options);
+		ZlibInflater inflater;
+		inflater.init(options);
+		inflater.processChunk(encoded);
+		assert(inflater.syncFlush().joinToGC == original);
+		assert(inflater.flush().empty);
+	}
+}
+
+debug(ae_unittest) unittest
+{
+	import ae.sys.dataset : joinToGC;
+
+	ubyte[] original = [1, 2, 3];
+	auto encoded = ZlibDeflater.process(Data(original));
+	auto trailing = encoded ~ cast(ubyte) 42;
+	ZlibInflater inflater;
+	inflater.init();
+	assertThrown!ZlibException(inflater.processChunk(trailing));
+	inflater.reset();
+	inflater.processChunk(encoded);
+	assert(inflater.flush().joinToGC == original);
+}
+
+debug(ae_unittest) unittest
+{
+	import ae.sys.dataset : joinToGC;
+
+	// Raw DEFLATE of 21 zero bytes. The last chunk consumes all input
+	// before the inflater has room to produce all output.
+	ubyte[] prefix = [0x63, 0x60, 0xC0, 0x02];
+	ubyte[] suffix = [0x00];
+	Data[2] input = [Data(prefix), Data(suffix)];
+	ubyte[21] expected;
+	assert(ZlibInflater.process(input[], ZlibOptions(-1, 15, ZlibMode.raw)).joinToGC == expected[]);
 }
