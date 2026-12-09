@@ -19,7 +19,7 @@
         };
 
         # Deimos OpenSSL bindings (version from dub.selections.json),
-        # for test binaries built without Dub which need ae.net.ssl.openssl
+        # for offline Dub activation and test binaries built without Dub
         deimos-openssl = pkgs.fetchFromGitHub {
           owner = "D-Programming-Deimos";
           repo = "openssl";
@@ -361,7 +361,7 @@
 
           dub-activation = pkgs.stdenv.mkDerivation {
             name = "ae-dub-activation-test";
-            nativeBuildInputs = [ pkgs.dub pkgs.ldc pkgs.git pkgs.zlib ];
+            nativeBuildInputs = [ pkgs.dub pkgs.ldc pkgs.git pkgs.zlib pkgs.openssl ];
 
             unpackPhase = ''
               cp -a ${self} ae
@@ -372,7 +372,7 @@
               export HOME="$TMPDIR"
 
               mkdir -p zlib-direct/source zlib-via-lib/source zlib-wrapper/source bare/source \
-                net-curl/source net-two/source
+                net-curl/source net-two/source net-system/source
 
               cat > zlib-direct/dub.sdl <<'SDL'
               name "zlib-direct"
@@ -490,10 +490,44 @@
               }
               D
 
+              cat > net-system/dub.sdl <<'SDL'
+              name "net-system"
+              dependency "ae:sys-net-system" path="../ae"
+              # Dub requires a direct dependency to select the manual configuration
+              # for the read-only Deimos source in the Nix store.
+              dependency "openssl" version="==3.3.3"
+              subConfiguration "openssl" "library-manual-version"
+              versions "DeimosOpenSSL_3_0"
+              SDL
+
+              cp net-curl/source/activation.d net-system/source/activation.d
+
+              cat > net-system/source/app.d <<'D'
+              import activation : assertInjected;
+              import ae.net.ssl : ssl, sslAvailable;
+              import ae.sys.net : net;
+
+              void main()
+              {
+                  assertInjected("ae.sys.dub_compat.inject.sys_net_ae");
+                  assertInjected("ae.sys.dub_compat.inject.openssl");
+                  assert(typeid(net()).name == "ae.sys.net.ae.AENetwork");
+                  assert(typeid(ssl()).name == "ae.net.ssl.openssl.OpenSSLProvider");
+                  assert(sslAvailable);
+              }
+              D
+
               result=0
               for consumer in zlib-direct zlib-via-lib bare net-curl net-two; do
                 (cd "$consumer" && DUB_HOME=$(mktemp -d) dub run --compiler=ldc2 --skip-registry=all) || result=1
               done
+              (
+                cd net-system &&
+                DUB_HOME=$(mktemp -d) &&
+                export DUB_HOME &&
+                dub add-local ${deimos-openssl} 3.3.3 &&
+                dub run --compiler=ldc2 --skip-registry=all
+              ) || result=1
               test "$result" = 0
             '';
 

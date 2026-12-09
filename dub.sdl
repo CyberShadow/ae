@@ -137,6 +137,8 @@ subPackage {
 
 	sourceFiles \
 		"net/ssl/openssl.d"
+	# Registers OpenSSL as an ae.net.ssl provider in every program depending on ae:openssl.
+	injectSourceFiles "sys/dub_compat/inject/openssl.d"
 
 	# If you intend to specify the libraries to link against manually, or use SSLUseLib.
 	configuration "lib-none" {
