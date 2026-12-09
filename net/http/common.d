@@ -36,25 +36,6 @@ import ae.utils.compression;
 import ae.utils.text;
 import ae.utils.time;
 
-version (ae_with_zlib) // Explicit override
-	enum haveZlib = true;
-else
-version (ae_without_zlib) // Explicit override
-	enum haveZlib = false;
-else
-version (Have_ae) // Building with Dub
-{
-	version (Have_ae_zlib) // Using ae:zlib
-		enum haveZlib = true;
-	else
-		enum haveZlib = false;
-}
-else // Not building with Dub
-	enum haveZlib = true; // Pull in zlib by default
-
-static if (haveZlib)
-	import ae.utils.compression.zlib;
-
 /// Maps a lower-case HTTP content-coding token to a compression format.
 struct HttpContentCoding
 {

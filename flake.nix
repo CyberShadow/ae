@@ -164,7 +164,7 @@
               --main \
               -of=ws_test \
               -L=-lz \
-              ae/net/http/websocket.d
+              ae/net/http/websocket.d ae/net/http/zlibtest.d
           '';
 
           installPhase = ''
