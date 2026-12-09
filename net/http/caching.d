@@ -121,7 +121,7 @@ private:
 	@property final ref DataVec gzipData()
 	{
 		// deflate2gzip doesn't actually make a copy of the compressed data (thanks to DataVec).
-		if (!!gzipDataCache)
+		if (!gzipDataCache)
 			gzipDataCache = deflate2gzip(deflateData[], crc32(uncompressedData[]), uncompressedData.bytes.length);
 		return gzipDataCache;
 	}
@@ -291,4 +291,23 @@ debug(ae_unittest) unittest
 	assert(response.headers["Content-Encoding"] == "deflate");
 	assert(response.data.bytes.length > 0, "Cached deflate response has an empty body");
 	assert(zlib.uncompress(response.data[]).joinToGC == original.asBytes);
+}
+
+static if (haveZlib)
+debug(ae_unittest) unittest
+{
+	import ae.utils.array : asBytes;
+	import ae.sys.dataset : joinToGC;
+
+	enum original = "A cached response requested with gzip encoding.";
+	auto resource = new CachedResource(DataVec(Data(original.asBytes)), "text/plain");
+	auto request = new HttpRequest();
+	request.headers["Accept-Encoding"] = "gzip";
+
+	auto response = resource.getResponse(request);
+	response.optimizeData(request.headers);
+
+	assert(response.headers["Content-Encoding"] == "gzip");
+	assert(response.data.bytes.length > 0, "Cached gzip response has an empty body");
+	assert(ae.utils.gzip.uncompress(response.data[]).joinToGC == original.asBytes);
 }
