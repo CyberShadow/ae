@@ -371,7 +371,8 @@
             buildPhase = ''
               export HOME="$TMPDIR"
 
-              mkdir -p zlib-direct/source zlib-via-lib/source zlib-wrapper/source bare/source
+              mkdir -p zlib-direct/source zlib-via-lib/source zlib-wrapper/source bare/source \
+                net-curl/source net-two/source
 
               cat > zlib-direct/dub.sdl <<'SDL'
               name "zlib-direct"
@@ -430,8 +431,67 @@
               }
               D
 
+              cat > net-curl/dub.sdl <<'SDL'
+              name "net-curl"
+              dependency "ae:sys-net-curl" path="../ae"
+              SDL
+
+              cat > net-curl/source/activation.d <<'D'
+              module activation;
+
+              // A backend object can be linked for unrelated symbols.
+              void assertInjected(string name)
+              {
+                  foreach (info; ModuleInfo)
+                      if (info && info.name == name)
+                          return;
+                  assert(0, "Missing injected module: " ~ name);
+              }
+              D
+
+              cat > net-curl/source/app.d <<'D'
+              import activation : assertInjected;
+              import ae.sys.net : net;
+
+              void main()
+              {
+                  assertInjected("ae.sys.dub_compat.inject.sys_net_curl");
+                  assert(typeid(net()).name == "ae.sys.net.curl.CurlNetwork");
+              }
+              D
+
+              cat > net-two/dub.sdl <<'SDL'
+              name "net-two"
+              dependency "ae:sys-net-ae" path="../ae"
+              dependency "ae:sys-net-curl" path="../ae"
+              SDL
+
+              cp net-curl/source/activation.d net-two/source/activation.d
+
+              cat > net-two/source/app.d <<'D'
+              import std.algorithm.searching : canFind;
+              import std.algorithm.sorting : sort;
+              import std.exception : collectException;
+              import activation : assertInjected;
+              import ae.sys.net : net, networkRegistry;
+
+              void main()
+              {
+                  assertInjected("ae.sys.dub_compat.inject.sys_net_ae");
+                  assertInjected("ae.sys.dub_compat.inject.sys_net_curl");
+                  assert(networkRegistry.names.dup.sort().release == ["ae", "curl"]);
+                  auto networkError = collectException(net);
+                  assert(networkError && networkError.msg.canFind("More than one"));
+                  assert(networkError.msg.canFind("ae.sys.net.ae"));
+                  assert(networkError.msg.canFind("ae.sys.net.curl"));
+
+                  net = networkRegistry.get("curl");
+                  assert(typeid(net()).name == "ae.sys.net.curl.CurlNetwork");
+              }
+              D
+
               result=0
-              for consumer in zlib-direct zlib-via-lib bare; do
+              for consumer in zlib-direct zlib-via-lib bare net-curl net-two; do
                 (cd "$consumer" && DUB_HOME=$(mktemp -d) dub run --compiler=ldc2 --skip-registry=all) || result=1
               done
               test "$result" = 0

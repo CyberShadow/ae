@@ -77,6 +77,11 @@ Using this library
 
   You can achieve strong versioning and avoid configuring compiler import paths by setting it up as a git submodule in your project's root, as seen [here](https://github.com/CyberShadow/ForumAntiSpam).
 
+Optional implementations register automatically when you depend on their subpackage with Dub 1.29 or newer in a separate build.
+With `--combined`, Dub compiles the registration modules into the program directly, so they register without injection.
+For separate builds with older Dub or builds without Dub, explicitly import the implementation you need (for example, `ae.utils.compression.zlib`, `ae.sys.net.<backend>`, or `ae.net.ssl.openssl`).
+If you link several network backends or SSL providers, assign `net` or `ssl` explicitly before using it.
+
 Versioning
 ==========
 

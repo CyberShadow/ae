@@ -221,14 +221,17 @@ subPackage {
 ---------------------------
 
 # These modules provide a unified interface using different network backends.
-# They are self-registering, so, have to be in different Dub packages
-# (as Dub includes all modules whether they are imported or not).
+# Each backend is in its own Dub package (it has its own dependencies), and
+# registers itself in ae.sys.net.networkRegistry in every program depending on
+# it (see sys/dub_compat/inject/). If several are registered, ae.sys.net.net
+# must be assigned explicitly; accessing it otherwise throws.
 
 subPackage {
 	name "sys-net-ae"
 	targetType "library"
 	dependency "ae" version="*" path="."
 	sourceFiles "sys/net/ae.d"
+	injectSourceFiles "sys/dub_compat/inject/sys_net_ae.d"
 }
 
 subPackage {
@@ -236,6 +239,7 @@ subPackage {
 	targetType "library"
 	dependency "ae" version="*" path="."
 	sourceFiles "sys/net/cachedcurl.d"
+	injectSourceFiles "sys/dub_compat/inject/sys_net_cachedcurl.d"
 }
 
 subPackage {
@@ -243,6 +247,7 @@ subPackage {
 	targetType "library"
 	dependency "ae" version="*" path="."
 	sourceFiles "sys/net/curl.d"
+	injectSourceFiles "sys/dub_compat/inject/sys_net_curl.d"
 }
 
 subPackage {
@@ -260,6 +265,7 @@ subPackage {
 	targetType "library"
 	dependency "ae" version="*" path="."
 	sourceFiles "sys/net/wininet.d"
+	injectSourceFiles "sys/dub_compat/inject/sys_net_wininet.d" platform="windows"
 }
 
 subPackage {
