@@ -201,7 +201,7 @@ private struct SSLSettings
 	}
 }
 
-private enum noSSLProviderMessage = "TLS requires an SSL provider, but none is linked in (import e.g. ae.net.ssl.openssl)";
+private enum noSSLProviderMessage = "TLS requires an SSL provider, but none is registered (with Dub, depend on ae:openssl; otherwise import ae.net.ssl.openssl)";
 
 private @property string defaultUser()
 {
@@ -1637,12 +1637,10 @@ debug(ae_unittest) unittest
 // `prefer` (the default) silently skips TLS, `require` fails cleanly.
 debug(ae_unittest) unittest
 {
-	import ae.net.ssl : SSLProvider, NoSSLProvider;
+	import ae.net.ssl : SSLProviderIsolation;
 	import ae.utils.promise.await : async, await, awaitSync;
 
-	auto savedProvider = ssl;
-	ssl = new NoSSLProvider;
-	scope(exit) ssl = savedProvider;
+	auto isolation = SSLProviderIsolation(true);
 
 	// Mock server: expects a StartupMessage (not an SSLRequest), and
 	// replies with AuthenticationOk + ReadyForQuery.

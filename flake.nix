@@ -413,6 +413,7 @@
               cat > bare/source/app.d <<'D'
               import std.algorithm.searching : canFind;
               import std.exception : collectException;
+              import ae.net.ssl;
               import ae.sys.net;
               import ae.utils.compression;
 
@@ -423,6 +424,9 @@
                   assert(networkRegistry.empty);
                   auto networkError = collectException(net);
                   assert(networkError && networkError.msg.canFind("No ae.sys.net Network implementation is registered"));
+                  assert(!sslAvailable);
+                  auto sslError = collectException(ssl);
+                  assert(sslError && sslError.msg.canFind("No ae.net.ssl SSL provider is registered"));
               }
               D
 

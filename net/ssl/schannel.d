@@ -1147,7 +1147,7 @@ class SChannelCertificate : SSLCertificate
 
 static this()
 {
-    ssl = new SChannelProvider();
+	sslProviderRegistry.register("schannel", () => new SChannelProvider());
 }
 
 // =============================================================================

@@ -550,7 +550,7 @@ class OpenSSLContext : SSLContext
 
 static this()
 {
-	ssl = new OpenSSLProvider();
+	sslProviderRegistry.register("openssl", () => new OpenSSLProvider());
 }
 
 // ***************************************************************************

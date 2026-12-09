@@ -14,6 +14,7 @@
 module ae.net.ssl;
 
 import ae.net.asockets : IConnection, ConnectionAdapter, ConnectionState;
+import ae.utils.registry;
 
 /// Abstract interface for an SSL context provider.
 class SSLProvider
@@ -81,31 +82,6 @@ private final class HandshakeGate : ConnectionAdapter
 		if (next.state == ConnectionState.connected)
 			onConnect();
 	}
-}
-
-/// The default (null) `SSLProvider` implementation, used when no SSL
-/// implementation (such as `ae.net.ssl.openssl`) is linked in.
-/// Throws an exception when used.
-class NoSSLProvider : SSLProvider
-{
-	override SSLContext createContext(SSLContext.Kind kind)
-	{
-		throw new Exception(notSetMessage);
-	} ///
-
-	override SSLAdapter createAdapter(SSLContext context, IConnection next)
-	{
-		throw new Exception(notSetMessage);
-	} ///
-
-	private enum notSetMessage = "SSL implementation not set (import e.g. ae.net.ssl.openssl)";
-}
-
-/// Returns `true` if an SSL implementation has been set as the global
-/// `ssl` provider (i.e. it is not `NoSSLProvider`).
-@property bool sslAvailable()
-{
-	return ssl !is null && cast(NoSSLProvider)ssl is null;
 }
 
 enum SSLVersion
@@ -201,11 +177,144 @@ abstract class SSLCertificate
 	abstract string getSubjectName();
 }
 
-/// The current global SSL provider.
-SSLProvider ssl;
+/// Registered providers: "openssl" (ae.net.ssl.openssl) and "schannel" (ae.net.ssl.schannel).
+Registry!SSLProvider sslProviderRegistry = Registry!SSLProvider(
+	"ae.net.ssl SSL provider",
+	"With Dub, depend on ae:openssl; otherwise import ae.net.ssl.openssl (or ae.net.ssl.schannel on Windows). " ~
+	"Link only one of them, or assign the provider to use explicitly, e.g. `ssl = sslProviderRegistry.get(\"openssl\");`.");
 
-static this()
+private SSLProvider sslOverride;
+
+/// The assigned provider or the single registered provider, constructed on
+/// first use in this thread. Throws if no override is set and zero or several
+/// providers are registered.
+@property SSLProvider ssl()
 {
-	assert(!ssl);
-	ssl = new NoSSLProvider();
+	return sslOverride ? sslOverride : sslProviderRegistry.the;
+}
+
+/// Override the provider for this thread. `null` clears the override.
+/// Saving and assigning back the value of `ssl` pins the resolved instance.
+/// Reading `ssl` to save it requires a resolvable provider.
+@property void ssl(SSLProvider value)
+{
+	sslOverride = value;
+}
+
+/// True if a provider is assigned or registered. Never throws or constructs a provider.
+/// With several registered providers, `ssl` requires an explicit override.
+@property bool sslAvailable()
+{
+	return sslOverride !is null || !sslProviderRegistry.empty;
+}
+
+debug(ae_unittest) package(ae) struct SSLProviderIsolation
+{
+	private Registry!SSLProvider savedRegistry;
+	private SSLProvider savedOverride;
+
+	this(bool)
+	{
+		savedRegistry = sslProviderRegistry;
+		savedOverride = sslOverride;
+		sslProviderRegistry = Registry!SSLProvider(savedRegistry.what, savedRegistry.hint);
+		sslOverride = null;
+	}
+
+	@disable this();
+	@disable this(this);
+
+	~this()
+	{
+		sslProviderRegistry = savedRegistry;
+		sslOverride = savedOverride;
+	}
+}
+
+debug(ae_unittest) private final class TestSSLProvider : SSLProvider
+{
+	override SSLContext createContext(SSLContext.Kind kind)
+	{
+		assert(false);
+	}
+
+	override SSLAdapter createAdapter(SSLContext context, IConnection next)
+	{
+		assert(false);
+	}
+}
+
+debug(ae_unittest) unittest
+{
+	import std.algorithm.searching : canFind;
+	import std.exception : collectException;
+
+	auto isolation = SSLProviderIsolation(true);
+	assert(!sslAvailable);
+	auto error = collectException(ssl);
+	assert(error && error.msg.canFind("ae:openssl"));
+}
+
+debug(ae_unittest) unittest
+{
+	auto isolation = SSLProviderIsolation(true);
+	int constructions;
+	TestSSLProvider provider;
+
+	SSLProvider construct()
+	{
+		constructions++;
+		provider = new TestSSLProvider;
+		return provider;
+	}
+
+	sslProviderRegistry.register("test", &construct);
+	assert(sslAvailable);
+	assert(constructions == 0);
+	auto selected = ssl;
+	assert(constructions == 1);
+	assert(selected is provider);
+}
+
+debug(ae_unittest) unittest
+{
+	import std.algorithm.searching : canFind;
+	import std.exception : collectException;
+
+	auto isolation = SSLProviderIsolation(true);
+	sslProviderRegistry.register("x", () => new TestSSLProvider);
+	sslProviderRegistry.register("y", () => new TestSSLProvider);
+	assert(sslAvailable);
+	auto error = collectException(ssl);
+	assert(error && error.msg.canFind("More than one"));
+}
+
+debug(ae_unittest) unittest
+{
+	import std.exception : assertThrown;
+
+	auto isolation = SSLProviderIsolation(true);
+	auto provider = new TestSSLProvider;
+	ssl = provider;
+	assert(sslAvailable);
+	assert(ssl is provider);
+
+	ssl = null;
+	assert(!sslAvailable);
+	assertThrown(ssl);
+}
+
+debug(ae_unittest) unittest
+{
+	auto isolation = SSLProviderIsolation(true);
+	sslProviderRegistry.register("x", () => new TestSSLProvider);
+	auto saved = ssl;
+	auto replacement = new TestSSLProvider;
+	ssl = replacement;
+	assert(ssl is replacement);
+	ssl = saved;
+
+	// The saved provider stays selected if another provider registers.
+	sslProviderRegistry.register("y", () => new TestSSLProvider);
+	assert(ssl is saved);
 }
