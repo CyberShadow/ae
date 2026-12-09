@@ -447,6 +447,7 @@ protected:
 	}
 
 	/// Send the given HTTP response, and do nothing else.
+	/// Consumes the response body: `response.data` is empty afterwards.
 	final void writeResponse(HttpResponse response)
 	{
 		assert(response.status != 0, "Attempting to write a response without a status code");
@@ -459,8 +460,9 @@ protected:
 				response.sliceData(currentRequest.headers);
 		}
 
+		const bodySize = response.data.bytes.length;
 		if ("Content-Length" !in response.headers)
-			response.headers["Content-Length"] = text(response.data.bytes.length);
+			response.headers["Content-Length"] = text(bodySize);
 
 		sendHeaders(response);
 
@@ -468,12 +470,18 @@ protected:
 		if (response && response.data.length && !isHead)
 			sendData(response.data[]);
 
-		responseSize = response ? response.data.bytes.length : 0;
+		// Release our reference to the body (e.g. a mapped file's descriptor),
+		// so that the transport's send queue is its last owner.
+		response.data = null;
+
+		responseSize = bodySize;
 		debug (HTTP) debugLog("Sent response (%d bytes data)", responseSize);
 	}
 
 public:
 	/// Send the given HTTP response.
+	/// This consumes the response body: `response.data` is empty afterwards.
+	/// Callers which still need it should keep their own copy (e.g. `.dup`).
 	final void sendResponse(HttpResponse response)
 	{
 		requestProcessing = false;
@@ -493,7 +501,8 @@ public:
 	}
 
 	/// Switch protocols.
-	/// If `response` is given, send that first.
+	/// If `response` is given, send that first
+	/// (this consumes its body: `response.data` is empty afterwards).
 	/// Then, release the connection and return it.
 	final Upgrade upgrade(HttpResponse response = null)
 	{
@@ -1487,4 +1496,81 @@ debug(ae_unittest) version (Windows) unittest
 
 	socketManager.loop();
 	assert(gotResponse);
+}
+
+version (linux)
+debug(ae_unittest) unittest
+{
+	import core.memory : GC;
+	import core.sys.posix.stdlib : mkstemp;
+	import core.sys.posix.unistd : close;
+	import std.algorithm.searching : count;
+	import std.file : SpanMode, dirEntries, readLink, remove, tempDir, write;
+	import std.path : baseName, buildPath, dirName;
+
+	enum fdPath = "/proc/self/fd";
+	enum contents = "mapped HTTP response body";
+	enum requests = 8;
+	auto templatePath = (buildPath(tempDir(), "ae-http-serve-file-XXXXXX") ~ '\0').dup;
+	auto fd = mkstemp(templatePath.ptr);
+	enforce(fd >= 0, "Could not create HTTP file fixture");
+	auto path = templatePath[0 .. $ - 1].idup;
+	scope(exit) remove(path);
+	auto target = readLink(buildPath(fdPath, to!string(fd)));
+	enforce(close(fd) == 0, "Could not close the fixture descriptor");
+	write(path, contents);
+
+	size_t fixtureDescriptors()
+	{
+		return dirEntries(fdPath, SpanMode.shallow).count!(entry => readLink(entry.name) == target);
+	}
+
+	auto baseline = fixtureDescriptors();
+	GC.disable();
+	scope(exit) GC.enable();
+
+	auto server = new HttpServer;
+	auto port = server.listen(0, "127.0.0.1");
+	auto client = new TcpConnection;
+	auto requestText = Data(("GET /" ~ baseName(path) ~ " HTTP/1.1\r\nHost: localhost\r\n\r\n").asBytes);
+	TcpConnection sender;
+	server.handleRequest = (HttpRequest request, HttpServerConnection connection) {
+		auto transport = cast(TcpConnection) connection.transport;
+		if (sender is null)
+			sender = transport;
+		assert(transport !is null && transport is sender, "Expected one persistent TCP connection");
+		auto response = new HttpResponseEx;
+		connection.sendResponse(response.serveFile(request.resource[1 .. $], dirName(path) ~ "/"));
+		assert(sender.writePending, "Expected queued HTTP response data");
+	};
+
+	string received;
+	size_t completed;
+	size_t remaining;
+	client.handleConnect = { client.send(requestText); };
+	client.handleReadData = (Data data) {
+		received ~= cast(const(char)[]) data.unsafeContents;
+		auto headerEnd = received.indexOf("\r\n\r\n");
+		if (headerEnd < 0 || received.length < headerEnd + 4 + contents.length)
+			return;
+
+		assert(received.startsWith("HTTP/1.1 200 "), "Expected a successful file response");
+		assert(received[headerEnd + 4 .. $] == contents, "File response body differs from fixture");
+		assert(!sender.writePending, "TCP send queue still contains response data");
+		assert(sender.state == ConnectionState.connected, "Server closed the persistent connection");
+		received = null;
+		if (++completed == requests)
+		{
+			remaining = fixtureDescriptors();
+			server.close();
+		}
+		else
+			client.send(requestText);
+	};
+	client.connect("127.0.0.1", port);
+	loopWithWatchdog("Timed out receiving file responses");
+	assert(completed == requests, "Missing file responses");
+	assert(remaining == baseline, format(
+		"Fixture descriptors after %s responses and an empty TCP send queue: expected %s, got %s",
+		completed, baseline, remaining));
 }
