@@ -43,17 +43,30 @@ import ae.sys.osrng : genRandom;
 import ae.utils.array : as, asBytes, asStaticBytes, asSlice;
 import ae.utils.bitmanip : NetworkByteOrder;
 
+import ae.utils.compression;
+
 static if (haveZlib)
-{
-	import zlib = ae.utils.zlib;
-}
+	import ae.utils.compression.zlib;
 
 /// Compression mode for WebSocket permessage-deflate (RFC 7692).
 enum PerMessageDeflate
 {
-	disable,   /// Never use compression, even if built with zlib.
-	negotiate, /// Use compression if peer supports it.
-	force,     /// Require compression; fail if peer does not support it.
+	disable,   /// Never use compression.
+	negotiate, /// Use compression if a codec is registered and the peer supports it.
+	force,     /// Require a registered codec and peer support.
+}
+
+private struct PerMessageDeflateStreams
+{
+	CompressionStream deflater, inflater;
+
+	this(int compressionLevel)
+	{
+		auto codec = compressionCodec("raw-deflate");
+		deflater = codec.compressor(compressionLevel);
+		scope(failure) destroy(deflater);
+		inflater = codec.decompressor();
+	}
 }
 
 /// Adapter which decodes/encodes WebSocket frames.
@@ -93,10 +106,7 @@ class WebSocketAdapter : ConnectionAdapter
 	/// Whether permessage-deflate compression is active on this connection.
 	@property bool deflateEnabled() const
 	{
-		static if (haveZlib)
-			return useDeflate_;
-		else
-			return false;
+		return deflater !is null;
 	}
 
 	this(
@@ -112,12 +122,27 @@ class WebSocketAdapter : ConnectionAdapter
 		bool noInflateContextTakeover = false,
 	)
 	{
-		// A ping is sent after `pingInterval` without incoming data;
-		// if nothing at all is received within `pongTimeout` of that,
-		// the connection is disconnected with reason "Time-out".
-		keepalive = new KeepaliveAdapter(next, pingInterval, pongTimeout);
-		super(keepalive);
-		keepalive.handleProbe = &sendPing;
+		this(next, useMask, requireMask, sendBinary, pingInterval, pongTimeout,
+			useDeflate ? PerMessageDeflateStreams(compressionLevel) : PerMessageDeflateStreams.init,
+			noDeflateContextTakeover, noInflateContextTakeover);
+	}
+
+	private this(
+		IConnection next,
+		bool useMask,
+		bool requireMask,
+		bool sendBinary,
+		Duration pingInterval,
+		Duration pongTimeout,
+		PerMessageDeflateStreams streams,
+		bool noDeflateContextTakeover,
+		bool noInflateContextTakeover,
+	)
+	{
+		deflater = streams.deflater;
+		inflater = streams.inflater;
+		noDeflateContextTakeover_ = noDeflateContextTakeover;
+		noInflateContextTakeover_ = noInflateContextTakeover;
 		this.useMask = useMask;
 		this.requireMask = requireMask;
 		this.sendBinary = sendBinary;
@@ -129,22 +154,12 @@ class WebSocketAdapter : ConnectionAdapter
 			this.maskRNG = Mt19937_64(bytes.as!ulong);
 		}
 
-		static if (haveZlib)
-		{
-			this.useDeflate_ = useDeflate;
-			this.noDeflateContextTakeover_ = noDeflateContextTakeover;
-			this.noInflateContextTakeover_ = noInflateContextTakeover;
-			if (useDeflate)
-			{
-				deflater.init(zlib.ZlibOptions(compressionLevel, 15, zlib.ZlibMode.raw));
-				inflater.init(zlib.ZlibOptions(zlib.ZlibOptions.init.deflateLevel, 15, zlib.ZlibMode.raw));
-			}
-		}
-		else
-		{
-			if (useDeflate)
-				throw new Exception("WebSocket compression not available (built without zlib)");
-		}
+		// A ping is sent after `pingInterval` without incoming data;
+		// if nothing at all is received within `pongTimeout` of that,
+		// the connection is disconnected with reason "Time-out".
+		keepalive = new KeepaliveAdapter(next, pingInterval, pongTimeout);
+		super(keepalive);
+		keepalive.handleProbe = &sendPing;
 	}
 
 	final void send(Data message)
@@ -156,21 +171,18 @@ class WebSocketAdapter : ConnectionAdapter
 
 	override void send(scope Data[] message, int priority)
 	{
-		static if (haveZlib)
+		if (deflater !is null)
 		{
-			if (useDeflate_)
-			{
-				auto compressed = compressMessage(message);
-				sendFrame(
-					cast(Flags)(
-						(sendBinary ? Flags.opBinaryFrame : Flags.opTextFrame) |
-						Flags.rsv1 |
-						Flags.fin
-					),
-					compressed,
-				);
-				return;
-			}
+			auto compressed = compressMessage(message);
+			sendFrame(
+				cast(Flags)(
+					(sendBinary ? Flags.opBinaryFrame : Flags.opTextFrame) |
+					Flags.rsv1 |
+					Flags.fin
+				),
+				compressed,
+			);
+			return;
 		}
 
 		foreach (fragmentIndex, fragment; message)
@@ -206,45 +218,39 @@ private:
 	/// Sends pings and enforces the pong time-out.
 	KeepaliveAdapter keepalive;
 
-	static if (haveZlib)
+	bool messageCompressed_;
+	bool noDeflateContextTakeover_;
+	bool noInflateContextTakeover_;
+	CompressionStream deflater, inflater;
+
+	Data compressMessage(scope Data[] message)
 	{
-		bool useDeflate_;
-		bool messageCompressed_;
-		bool noDeflateContextTakeover_;
-		bool noInflateContextTakeover_;
-		zlib.ZlibProcess!true deflater;
-		zlib.ZlibProcess!false inflater;
+		deflater.put(message);
+		auto compressed = deflater.syncFlush().joinData;
+		if (noDeflateContextTakeover_)
+			deflater.reset();
+		// Strip trailing 0x00 0x00 0xFF 0xFF (sync flush marker)
+		// per RFC 7692 Section 7.2.1.
+		// The tail is absent when there is nothing new to flush
+		// (e.g. empty message after a prior flush).
+		if (compressed.length == 0)
+			return Data.init;
+		assert(compressed.length >= 4);
+		return compressed[0 .. $ - 4];
+	}
 
-		Data compressMessage(scope Data[] message)
-		{
-			foreach (ref chunk; message)
-				deflater.processChunk(chunk);
-			auto compressed = deflater.syncFlush().joinData;
-			if (noDeflateContextTakeover_)
-				deflater.reset();
-			// Strip trailing 0x00 0x00 0xFF 0xFF (sync flush marker)
-			// per RFC 7692 Section 7.2.1.
-			// The tail is absent when there is nothing new to flush
-			// (e.g. empty message after a prior flush).
-			if (compressed.length == 0)
-				return Data.init;
-			assert(compressed.length >= 4);
-			return compressed[0 .. $ - 4];
-		}
-
-		Data decompressMessage(Data compressed)
-		{
-			if (compressed.length == 0)
-				return Data.init;
-			// Append 0x00 0x00 0xFF 0xFF per RFC 7692 Section 7.2.1
-			inflater.processChunk(compressed);
-			auto tail = Data(cast(ubyte[])[0x00, 0x00, 0xFF, 0xFF]);
-			inflater.processChunk(tail);
-			auto result = inflater.syncFlush().joinData;
-			if (noInflateContextTakeover_)
-				inflater.reset();
-			return result;
-		}
+	Data decompressMessage(Data compressed)
+	{
+		if (compressed.length == 0)
+			return Data.init;
+		// Append 0x00 0x00 0xFF 0xFF per RFC 7692 Section 7.2.1
+		inflater.put(compressed.asSlice);
+		auto tail = Data(cast(ubyte[])[0x00, 0x00, 0xFF, 0xFF]);
+		inflater.put(tail.asSlice);
+		auto result = inflater.syncFlush().joinData;
+		if (noInflateContextTakeover_)
+			inflater.reset();
+		return result;
 	}
 
 	void sendFrame(Flags flags, Data payload)
@@ -403,11 +409,8 @@ protected:
 					case Flags.opTextFrame:
 					case Flags.opBinaryFrame:
 						enforce(outBuffer.length == 0, "Unexpected non-continuation frame");
-						static if (haveZlib)
-						{
-							if (useDeflate_)
-								messageCompressed_ = cast(bool)(flags & Flags.rsv1);
-						}
+						if (inflater !is null)
+							messageCompressed_ = cast(bool)(flags & Flags.rsv1);
 						goto dataFrame;
 
 					dataFrame:
@@ -416,13 +419,10 @@ protected:
 						{
 							auto m = outBuffer.joinData;
 							outBuffer = null;
-							static if (haveZlib)
+							if (messageCompressed_)
 							{
-								if (messageCompressed_)
-								{
-									m = decompressMessage(m);
-									messageCompressed_ = false;
-								}
+								m = decompressMessage(m);
+								messageCompressed_ = false;
 							}
 							super.onReadData(m);
 						}
@@ -462,10 +462,7 @@ protected:
 		super.onDisconnect(reason, type);
 		inBuffer.clear();
 		outBuffer = null;
-		static if (haveZlib)
-		{
-			useDeflate_ = false;
-		}
+		deflater = inflater = null;
 	}
 }
 
@@ -489,6 +486,9 @@ WebSocketAdapter accept(
 	Duration pongTimeout = 1.minutes,
 )
 {
+	if (deflateMode == PerMessageDeflate.force)
+		compressionCodec("raw-deflate");
+
 	enforce(request.method == "GET", "WebSocket request method is not GET");
 	enforce(request.protocolVersion >= "1.1", "WebSocket request HTTP version < 1.1");
 	enforce(request.headers.get("Upgrade", null).icmp("websocket") == 0, "WebSocket request missing 'Upgrade: websocket' header");
@@ -507,56 +507,49 @@ WebSocketAdapter accept(
 	bool useDeflate = false;
 	bool serverNoContextTakeover = false;
 	bool clientNoContextTakeover = false;
-	static if (haveZlib)
+	if (deflateMode != PerMessageDeflate.disable && !compressionRegistry("raw-deflate").empty)
 	{
-		if (deflateMode != PerMessageDeflate.disable)
+		auto exts = request.headers.get("Sec-WebSocket-Extensions", null);
+		if (exts !is null)
 		{
-			auto exts = request.headers.get("Sec-WebSocket-Extensions", null);
-			if (exts !is null)
+			foreach (ext; exts.splitter(','))
 			{
-				foreach (ext; exts.splitter(','))
+				auto params = ext.splitter(';');
+				if (params.front.strip != "permessage-deflate")
+					continue;
+				useDeflate = true;
+				params.popFront();
+				// Parse extension parameters (RFC 7692 Section 7.1)
+				string responseExt = "permessage-deflate";
+				foreach (param; params)
 				{
-					auto params = ext.splitter(';');
-					if (params.front.strip != "permessage-deflate")
-						continue;
-					useDeflate = true;
-					params.popFront();
-					// Parse extension parameters (RFC 7692 Section 7.1)
-					string responseExt = "permessage-deflate";
-					foreach (param; params)
+					auto p = param.strip;
+					// RFC 7692 §7.1.1.1: If client offered server_no_context_takeover,
+					// server MUST include it in the response.
+					if (p == "server_no_context_takeover")
 					{
-						auto p = param.strip;
-						// RFC 7692 §7.1.1.1: If client offered server_no_context_takeover,
-						// server MUST include it in the response.
-						if (p == "server_no_context_takeover")
-						{
-							serverNoContextTakeover = true;
-							responseExt ~= "; server_no_context_takeover";
-						}
-						// RFC 7692 §7.1.2.1: If client offered client_no_context_takeover,
-						// server MAY include it in the response. We honor it.
-						else if (p == "client_no_context_takeover")
-						{
-							clientNoContextTakeover = true;
-							responseExt ~= "; client_no_context_takeover";
-						}
-						// client_max_window_bits (with or without value) — acknowledged
-						// server_max_window_bits — not currently supported
+						serverNoContextTakeover = true;
+						responseExt ~= "; server_no_context_takeover";
 					}
-					response.headers["Sec-WebSocket-Extensions"] = responseExt;
-					break;
+					// RFC 7692 §7.1.2.1: If client offered client_no_context_takeover,
+					// server MAY include it in the response. We honor it.
+					else if (p == "client_no_context_takeover")
+					{
+						clientNoContextTakeover = true;
+						responseExt ~= "; client_no_context_takeover";
+					}
+					// client_max_window_bits (with or without value) — acknowledged
+					// server_max_window_bits — not currently supported
 				}
+				response.headers["Sec-WebSocket-Extensions"] = responseExt;
+				break;
 			}
-			if (deflateMode == PerMessageDeflate.force)
-				enforce(useDeflate, "Client did not offer permessage-deflate");
 		}
-	}
-	else
-	{
 		if (deflateMode == PerMessageDeflate.force)
-			throw new Exception("WebSocket compression not available (built without zlib)");
+			enforce(useDeflate, "Client did not offer permessage-deflate");
 	}
 
+	auto streams = useDeflate ? PerMessageDeflateStreams(compressionLevel) : PerMessageDeflateStreams.init;
 	auto upgrade = conn.upgrade(response);
 	enforce(upgrade.initialData.bytes.length == 0, "WebSocket data before handshake");
 
@@ -567,8 +560,7 @@ WebSocketAdapter accept(
 		true, // sendBinary
 		pingInterval,
 		pongTimeout,
-		useDeflate,
-		compressionLevel,
+		streams,
 		serverNoContextTakeover, // noDeflateContextTakeover (server's deflater)
 		clientNoContextTakeover, // noInflateContextTakeover (client's inflater = server's inflater for client msgs)
 	);
@@ -596,6 +588,9 @@ void connectWebSocket(
 	Duration pongTimeout = 1.minutes,
 )
 {
+	if (deflateMode == PerMessageDeflate.force)
+		compressionCodec("raw-deflate");
+
 	auto resource = url;
 	bool secure;
 	if (resource.skipOver("wss://"))
@@ -684,6 +679,9 @@ class WebSocketClient : HttpClient
 		Duration pongTimeout = 1.minutes,
 	)
 	{
+		if (deflateMode == PerMessageDeflate.force)
+			compressionCodec("raw-deflate");
+
 		ubyte[16] keyBytes;
 		genRandom(keyBytes);
 		wsKey = Base64.encode(keyBytes[]).assumeUnique;
@@ -693,16 +691,8 @@ class WebSocketClient : HttpClient
 		req.headers["Sec-WebSocket-Key"] = wsKey;
 		req.headers["Sec-WebSocket-Version"] = "13";
 
-		static if (haveZlib)
-		{
-			if (deflateMode != PerMessageDeflate.disable)
-				req.headers["Sec-WebSocket-Extensions"] = "permessage-deflate; client_max_window_bits";
-		}
-		else
-		{
-			if (deflateMode == PerMessageDeflate.force)
-				throw new Exception("WebSocket compression not available (built without zlib)");
-		}
+		if (deflateMode != PerMessageDeflate.disable && !compressionRegistry("raw-deflate").empty)
+			req.headers["Sec-WebSocket-Extensions"] = "permessage-deflate; client_max_window_bits";
 
 		deflateMode_ = deflateMode;
 		compressionLevel_ = compressionLevel;
@@ -778,36 +768,34 @@ protected:
 		bool useDeflate = false;
 		bool serverNoContextTakeover = false;
 		bool clientNoContextTakeover = false;
-		static if (haveZlib)
+		if (deflateMode_ != PerMessageDeflate.disable && !compressionRegistry("raw-deflate").empty)
 		{
-			if (deflateMode_ != PerMessageDeflate.disable)
+			auto exts = currentResponse.headers.get("Sec-WebSocket-Extensions", null);
+			if (exts !is null)
 			{
-				auto exts = currentResponse.headers.get("Sec-WebSocket-Extensions", null);
-				if (exts !is null)
+				foreach (ext; exts.splitter(','))
 				{
-					foreach (ext; exts.splitter(','))
+					auto params = ext.splitter(';');
+					if (params.front.strip != "permessage-deflate")
+						continue;
+					useDeflate = true;
+					params.popFront();
+					foreach (param; params)
 					{
-						auto params = ext.splitter(';');
-						if (params.front.strip != "permessage-deflate")
-							continue;
-						useDeflate = true;
-						params.popFront();
-						foreach (param; params)
-						{
-							auto p = param.strip;
-							if (p == "server_no_context_takeover")
-								serverNoContextTakeover = true;
-							else if (p == "client_no_context_takeover")
-								clientNoContextTakeover = true;
-						}
-						break;
+						auto p = param.strip;
+						if (p == "server_no_context_takeover")
+							serverNoContextTakeover = true;
+						else if (p == "client_no_context_takeover")
+							clientNoContextTakeover = true;
 					}
+					break;
 				}
-				if (deflateMode_ == PerMessageDeflate.force)
-					enforce(useDeflate, "Server did not accept permessage-deflate");
 			}
+			if (deflateMode_ == PerMessageDeflate.force)
+				enforce(useDeflate, "Server did not accept permessage-deflate");
 		}
 
+		auto streams = useDeflate ? PerMessageDeflateStreams(compressionLevel_) : PerMessageDeflateStreams.init;
 		auto response = currentResponse;
 		auto rest = move(headerBuffer);
 
@@ -832,8 +820,7 @@ protected:
 			true,  // sendBinary
 			pingInterval_,
 			pongTimeout_,
-			useDeflate,
-			compressionLevel_,
+			streams,
 			clientNoContextTakeover, // noDeflateContextTakeover (client's deflater)
 			serverNoContextTakeover, // noInflateContextTakeover (server's inflater = client's inflater for server msgs)
 		);
@@ -879,6 +866,163 @@ debug(ae_unittest) unittest
 
 	socketManager.loop();
 	assert(ok);
+}
+
+debug(ae_unittest) unittest
+{
+	import ae.utils.compression : CompressionRegistryOverride;
+	import std.algorithm.searching : canFind;
+	import std.exception : collectException;
+
+	auto isolation = CompressionRegistryOverride(true);
+	enum missingCodec = `No implementation of the "raw-deflate" compression format is registered`;
+	enum url = "http://127.0.0.1/";
+	auto client = new WebSocketClient(Duration.zero);
+
+	auto upgradeError = collectException(client.upgradeRequest(new HttpRequest(url), PerMessageDeflate.force));
+	assert(upgradeError && upgradeError.msg.canFind(missingCodec));
+
+	auto connectError = collectException(connectWebSocket(url, null, null, PerMessageDeflate.force));
+	assert(connectError && connectError.msg.canFind(missingCodec));
+
+	// Force must report the missing codec before validating the request.
+	auto acceptError = collectException(accept(new HttpRequest(url), null, PerMessageDeflate.force));
+	assert(acceptError && acceptError.msg.canFind(missingCodec));
+}
+
+debug(ae_unittest) unittest
+{
+	import ae.net.asockets : TcpConnection;
+	import ae.sys.timing : mainTimer;
+	import ae.utils.compression : CompressionRegistryOverride;
+	import std.algorithm.searching : canFind;
+	import std.exception : collectException;
+
+	auto isolation = CompressionRegistryOverride(true);
+	assert(!mainTimer.hasNonDaemonTasks());
+
+	auto error = collectException(new WebSocketAdapter(new TcpConnection, false, false, true,
+		1.minutes, 1.minutes, true));
+	assert(error && error.msg.canFind(`No implementation of the "raw-deflate" compression format is registered`));
+	assert(!mainTimer.hasNonDaemonTasks());
+}
+
+debug(ae_unittest) unittest
+{
+	import ae.net.asockets : socketManager;
+	import ae.net.http.server : HttpServer;
+	import ae.utils.compression : CompressionRegistryOverride, TestCodec;
+	import std.algorithm.searching : canFind;
+
+	foreach (rejectOnServer; [true, false])
+	{
+		auto isolation = CompressionRegistryOverride(true);
+		compressionRegistry("raw-deflate").register("first", () => new TestCodec);
+
+		auto server = new HttpServer;
+		server.handleRequest = (HttpRequest request, HttpServerConnection serverConn)
+		{
+			assert("Sec-WebSocket-Extensions" in request.headers);
+			if (rejectOnServer)
+				compressionRegistry("raw-deflate").register("second", () => new TestCodec);
+
+			auto ws = accept(request, serverConn);
+			assert(!rejectOnServer, "Ambiguous server codec accepted the upgrade");
+			ws.handleReadData = (Data data)
+			{
+				assert(false, "Client sent WebSocket frames after the failed upgrade");
+			};
+			compressionRegistry("raw-deflate").register("second", () => new TestCodec);
+		};
+		auto port = server.listen(0, "127.0.0.1");
+
+		bool rejected;
+		auto client = new WebSocketClient;
+		client.handleWebSocketConnect = (WebSocketAdapter ws, HttpResponse response)
+		{
+			assert(false, "Client completed the WebSocket upgrade");
+		};
+		client.handleResponse = (HttpResponse response, string reason)
+		{
+			enum message = `More than one implementation of the "raw-deflate" compression format is registered`;
+			if (rejectOnServer)
+			{
+				assert(response && response.status == HttpStatusCode.InternalServerError);
+				debug assert(response.getContent().toGC().canFind(message.asBytes));
+			}
+			else
+			{
+				assert(!response);
+				assert(reason.canFind(message), reason);
+			}
+			rejected = true;
+			server.close();
+		};
+		client.upgradeRequest(new HttpRequest("http://127.0.0.1:" ~ port.to!string ~ "/"));
+
+		socketManager.loop();
+		assert(rejected);
+	}
+}
+
+debug(ae_unittest) unittest
+{
+	import ae.net.asockets : socketManager;
+	import ae.net.http.server : HttpServer;
+	import ae.utils.compression : CompressionRegistryOverride, TestCodec;
+
+	foreach (withCodec; [false, true])
+	{
+		auto isolation = CompressionRegistryOverride(true);
+		if (withCodec)
+			compressionRegistry("raw-deflate").register("test", () => new TestCodec);
+
+		enum extension = "Sec-WebSocket-Extensions";
+		auto server = new HttpServer;
+		server.handleRequest = (HttpRequest request, HttpServerConnection serverConn)
+		{
+			assert(((extension in request.headers) !is null) == withCodec);
+			auto ws = accept(request, serverConn, PerMessageDeflate.negotiate);
+			assert(ws.deflateEnabled == withCodec);
+			ws.handleReadData = (Data data)
+			{
+				ws.send(data);
+			};
+		};
+		auto port = server.listen(0, "127.0.0.1");
+
+		enum messages = ["Message one", "Message two", "Message three"];
+		size_t received;
+		auto client = new WebSocketClient;
+		client.handleResponse = (HttpResponse response, string reason)
+		{
+			assert(false, "WebSocket upgrade failed: " ~ reason);
+		};
+		client.handleWebSocketConnect = (WebSocketAdapter ws, HttpResponse response)
+		{
+			assert(response.status == HttpStatusCode.SwitchingProtocols);
+			assert(((extension in response.headers) !is null) == withCodec);
+			assert(ws.deflateEnabled == withCodec);
+			ws.handleReadData = (Data data)
+			{
+				assert(data.toGC() == messages[received]);
+				received++;
+				if (received < messages.length)
+					ws.send(Data(messages[received].asBytes));
+				else
+				{
+					ws.disconnect("Test complete");
+					server.close();
+				}
+			};
+			ws.send(Data(messages[0].asBytes));
+		};
+		auto request = new HttpRequest("http://127.0.0.1:" ~ port.to!string ~ "/");
+		client.upgradeRequest(request, PerMessageDeflate.negotiate);
+
+		socketManager.loop();
+		assert(received == messages.length);
+	}
 }
 
 version (HAVE_WS_PEER)
