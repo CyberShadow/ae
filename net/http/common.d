@@ -575,19 +575,19 @@ public:
 	// TODO: there is no reason for above limitation
 	Data getContent()
 	{
-		if ("Content-Encoding" in headers && headers["Content-Encoding"]=="deflate")
+		auto encodings = headers.getAll("Content-Encoding");
+		if (encodings.length)
 		{
+			auto encoding = encodings.join(", ");
 			static if (haveZlib)
-				return zlib.uncompress(data[]).joinData();
-			else
-				throw new Exception("Built without zlib - can't decompress \"Content-Encoding: deflate\" content");
-		}
-		if ("Content-Encoding" in headers && headers["Content-Encoding"]=="gzip")
-		{
-			static if (haveZlib)
-				return gzip.uncompress(data[]).joinData();
-			else
-				throw new Exception("Built without zlib - can't decompress \"Content-Encoding: gzip\" content");
+			{
+				if (encoding.icmp("deflate") == 0)
+					return zlib.uncompress(data[]).joinData();
+				if (encoding.icmp("gzip") == 0)
+					return gzip.uncompress(data[]).joinData();
+			}
+			if (encoding.icmp("identity") != 0)
+				throw new Exception("Can't decode \"Content-Encoding: %s\" content".format(encoding));
 		}
 		return data.joinData();
 	}
@@ -726,6 +726,39 @@ debug(ae_unittest) unittest
 
 	assert(duped.data.length == 3, "Duplicated response should have 3 data items");
 	assert(duped.status == HttpStatusCode.OK, "Duplicated response should have same status");
+}
+
+debug(ae_unittest) unittest
+{
+	auto response = new HttpResponse;
+	auto body = "Hello, world!".asBytes;
+	response.data ~= Data(body);
+
+	response.headers["Content-Encoding"] = "br";
+	auto error = collectException(response.getContent());
+	assert(error && error.msg == "Can't decode \"Content-Encoding: br\" content");
+
+	response.headers["Content-Encoding"] = "gzip, br";
+	error = collectException(response.getContent());
+	assert(error && error.msg == "Can't decode \"Content-Encoding: gzip, br\" content");
+
+	response.headers["Content-Encoding"] = "identity";
+	response.getContent().enter((contents) { assert(contents == body); });
+
+	response.headers["Content-Encoding"] = "IDENTITY";
+	response.getContent().enter((contents) { assert(contents == body); });
+
+	response.headers["Content-Encoding"] = "identity";
+	response.headers.add("Content-Encoding", "br");
+	error = collectException(response.getContent());
+	assert(error && error.msg == "Can't decode \"Content-Encoding: identity, br\" content");
+
+	static if (haveZlib)
+	{
+		response.data = gzip.compress(response.data[], zlib.ZlibOptions(1));
+		response.headers["Content-Encoding"] = "GZIP";
+		response.getContent().enter((contents) { assert(contents == body); });
+	}
 }
 
 /// Sets headers to request clients to not cache a response.
