@@ -276,5 +276,5 @@ alias CachedCurlException = CachedCurlNetwork.CachedCurlException; ///
 
 static this()
 {
-	net = new CachedCurlNetwork();
+	networkRegistry.register("cachedcurl", () => new CachedCurlNetwork());
 }

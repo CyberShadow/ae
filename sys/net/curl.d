@@ -163,5 +163,5 @@ class CurlNetwork : Network
 
 static this()
 {
-	net = new CurlNetwork();
+	networkRegistry.register("curl", () => new CurlNetwork());
 }

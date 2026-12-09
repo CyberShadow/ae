@@ -134,5 +134,5 @@ class AENetwork : Network
 
 static this()
 {
-	net = new AENetwork();
+	networkRegistry.register("ae", () => new AENetwork());
 }

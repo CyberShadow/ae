@@ -281,5 +281,5 @@ public:
 
 static this()
 {
-	net = new WinINetNetwork();
+	networkRegistry.register("wininet", () => new WinINetNetwork());
 }

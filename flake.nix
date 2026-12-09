@@ -411,12 +411,18 @@
               SDL
 
               cat > bare/source/app.d <<'D'
+              import std.algorithm.searching : canFind;
+              import std.exception : collectException;
+              import ae.sys.net;
               import ae.utils.compression;
 
               void main()
               {
                   foreach (format; ["raw-deflate", "zlib", "gzip"])
                       assert(compressionRegistry(format).empty);
+                  assert(networkRegistry.empty);
+                  auto networkError = collectException(net);
+                  assert(networkError && networkError.msg.canFind("No ae.sys.net Network implementation is registered"));
               }
               D
 

@@ -20,6 +20,7 @@ import std.process : environment;
 import ae.net.http.common;
 import ae.sys.data : Data;
 import ae.sys.dataset : DataVec, joinToGC;
+import ae.sys.net : net, networkRegistry;
 import ae.utils.array : asBytes, as;
 
 static import ae.sys.net.ae;
@@ -36,13 +37,11 @@ debug static import std.stdio;
 string testBaseURL = "http://thecybershadow.net/d/nettest/"; // (must be HTTP)
 
 /// Test a `ae.sys.net.Network` implementation.
-void test(string moduleName, string className)()
+void test(string name)
 {
-	debug std.stdio.stderr.writeln("Testing " ~ className);
+	debug std.stdio.stderr.writeln("Testing " ~ name);
 
-	mixin("import ae.sys.net." ~ moduleName ~ ";");
-	mixin("alias Net = " ~ className ~ ";");
-	auto net = new Net();
+	auto net = networkRegistry.get(name);
 
 	debug std.stdio.stderr.writeln(" - getFile");
 	{
@@ -63,7 +62,7 @@ void test(string moduleName, string className)()
 	{
 		assert( net.urlOK(testBaseURL ~ "testUrl1"));
 		assert(!net.urlOK(testBaseURL ~ "testUrlNX"));
-		static if (moduleName == "wininet")
+		if (name == "wininet")
 			assert( net.urlOK(testBaseURL.replace("http://", "https://") ~  "testUrl1"));
 	}
 
@@ -95,6 +94,19 @@ void test(string moduleName, string className)()
 
 debug(ae_unittest) unittest
 {
+	import std.algorithm.searching : canFind;
+	import std.algorithm.sorting : sort;
+	import std.exception : collectException;
+
+	version(Windows)
+		enum expectedNames = ["ae", "cachedcurl", "curl", "wininet"];
+	else
+		enum expectedNames = ["ae", "cachedcurl", "curl"];
+	assert(networkRegistry.names.dup.sort().release == expectedNames);
+
+	auto error = collectException(net);
+	assert(error && error.msg.canFind("More than one"));
+
 	// Don't do network requests on the project tester.
 	// See:
 	// - https://github.com/CyberShadow/ae/issues/30
@@ -102,14 +114,14 @@ debug(ae_unittest) unittest
 	if (environment.get("BUILDKITE_AGENT_NAME"))
 		return;
 
-	test!("ae", "AENetwork");
-	test!("curl", "CurlNetwork");
+	test("ae");
+	test("curl");
 	version(Windows)
-	test!("wininet", "WinINetNetwork");
+	test("wininet");
 
 	import ae.utils.meta : classInit;
 	auto cacheDir = classInit!(ae.sys.net.cachedcurl.CachedCurlNetwork).cacheDir;
 	if (cacheDir.exists) cacheDir.rmdirRecurse();
 	scope(exit) if (cacheDir.exists) cacheDir.rmdirRecurse();
-	test!("cachedcurl", "CachedCurlNetwork");
+	test("cachedcurl");
 }
