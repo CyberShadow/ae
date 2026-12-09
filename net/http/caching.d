@@ -136,14 +136,14 @@ private:
 		static if (haveZlib)
 		override void compressWithDeflate()
 		{
-			assert(data is uncompressedData);
+			assert(data[] == uncompressedData[]);
 			data = deflateData.dup;
 		}
 
 		static if (haveZlib)
 		override void compressWithGzip()
 		{
-			assert(data is uncompressedData);
+			assert(data[] == uncompressedData[]);
 			data = gzipData.dup;
 		}
 	}
@@ -272,4 +272,23 @@ public:
 		this.data = move(data);
 		invalidate();
 	}
+}
+
+static if (haveZlib)
+debug(ae_unittest) unittest
+{
+	import ae.utils.array : asBytes;
+	import ae.sys.dataset : joinToGC;
+
+	enum original = "A cached response requested with deflate encoding.";
+	auto resource = new CachedResource(DataVec(Data(original.asBytes)), "text/plain");
+	auto request = new HttpRequest();
+	request.headers["Accept-Encoding"] = "deflate";
+
+	auto response = resource.getResponse(request);
+	response.optimizeData(request.headers);
+
+	assert(response.headers["Content-Encoding"] == "deflate");
+	assert(response.data.bytes.length > 0, "Cached deflate response has an empty body");
+	assert(zlib.uncompress(response.data[]).joinToGC == original.asBytes);
 }
