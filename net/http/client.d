@@ -17,6 +17,7 @@
 module ae.net.http.client;
 
 import std.algorithm.comparison : among;
+import std.array : join;
 import std.algorithm.mutation : move, swap;
 import std.exception : enforce;
 import std.string;
@@ -384,12 +385,7 @@ public:
 		if ("User-Agent" !in request.headers && agent)
 			request.headers["User-Agent"] = agent;
 		if ("Accept-Encoding" !in request.headers)
-		{
-			static if (haveZlib)
-				request.headers["Accept-Encoding"] = "gzip, deflate, identity;q=0.5, *;q=0";
-			else
-				request.headers["Accept-Encoding"] = "identity;q=0.5, *;q=0";
-		}
+			request.headers["Accept-Encoding"] = (availableContentCodings() ~ ["identity;q=0.5", "*;q=0"]).join(", ");
 		if (request.data)
 			request.headers["Content-Length"] = to!string(request.data.bytes.length);
 		if ("Connection" !in request.headers)
@@ -882,6 +878,30 @@ debug (ae_unittest)
 {
 	static import ae.net.http.server;
 	static import ae.net.http.responseex;
+}
+
+debug(ae_unittest) unittest
+{
+	import ae.utils.compression;
+
+	auto isolation = CompressionRegistryOverride(true);
+	auto client = new HttpClient(Duration.zero);
+
+	string acceptEncoding()
+	{
+		auto request = new HttpRequest("http://127.0.0.1/");
+		client.normalizeRequest(request);
+		return request.headers["Accept-Encoding"];
+	}
+
+	assert(acceptEncoding() == "identity;q=0.5, *;q=0");
+
+	compressionRegistry("gzip").register("test", () => new TestCodec);
+	compressionRegistry("zlib").register("test", () => new TestCodec);
+	assert(acceptEncoding() == "gzip, deflate, identity;q=0.5, *;q=0");
+
+	compressionRegistry("br").register("test", () => new TestCodec);
+	assert(acceptEncoding() == "gzip, deflate, br, identity;q=0.5, *;q=0");
 }
 
 debug(ae_unittest) unittest

@@ -20,16 +20,10 @@ import ae.net.http.common;
 import ae.net.http.responseex;
 import ae.sys.data;
 import ae.sys.dataset : DataVec, bytes;
+import ae.utils.compression;
 import ae.utils.mime;
 import ae.utils.time.common;
 import ae.utils.time.parse;
-static if (haveZlib)
-{
-	import ae.utils.zlib;
-	import ae.utils.gzip;
-	private alias zlib = ae.utils.zlib;
-}
-
 /// Controls which caching headers are sent to clients.
 enum CachePolicy
 {
@@ -86,8 +80,7 @@ protected: // interface with descendant classes
 	final void invalidate()
 	{
 		uncompressedDataCache = null;
-		static if (haveZlib)
-			deflateDataCache = gzipDataCache = null;
+		compressedDataCache = null;
 		lastModified = getLastModified();
 	}
 
@@ -98,8 +91,7 @@ protected: // interface with descendant classes
 
 private:
 	DataVec uncompressedDataCache;
-	static if (haveZlib)
-		DataVec deflateDataCache, gzipDataCache;
+	DataVec[string] compressedDataCache;
 	SysTime lastModified;
 
 	@property final ref DataVec uncompressedData()
@@ -109,21 +101,12 @@ private:
 		return uncompressedDataCache;
 	}
 
-	static if (haveZlib)
-	@property final ref DataVec deflateData()
+	final ref DataVec compressedData(string format)
 	{
-		if (!deflateDataCache)
-			deflateDataCache = zlib.compress(uncompressedData[], zlib.ZlibOptions(compressionLevel));
-		return deflateDataCache;
-	}
-
-	static if (haveZlib)
-	@property final ref DataVec gzipData()
-	{
-		// deflate2gzip doesn't actually make a copy of the compressed data (thanks to DataVec).
-		if (!gzipDataCache)
-			gzipDataCache = deflate2gzip(deflateData[], crc32(uncompressedData[]), uncompressedData.bytes.length);
-		return gzipDataCache;
+		if (auto cached = format in compressedDataCache)
+			return *cached;
+		compressedDataCache[format] = compress(format, uncompressedData[], compressionLevel);
+		return compressedDataCache[format];
 	}
 
 	// Use one response object per HTTP request (as opposed to one response
@@ -133,18 +116,10 @@ private:
 	final class Response : HttpResponse
 	{
 	protected:
-		static if (haveZlib)
-		override void compressWithDeflate()
+		override void compressWith(string format)
 		{
 			assert(data[] == uncompressedData[]);
-			data = deflateData.dup;
-		}
-
-		static if (haveZlib)
-		override void compressWithGzip()
-		{
-			assert(data[] == uncompressedData[]);
-			data = gzipData.dup;
+			data = compressedData(format).dup;
 		}
 	}
 
@@ -274,40 +249,37 @@ public:
 	}
 }
 
-static if (haveZlib)
 debug(ae_unittest) unittest
 {
 	import ae.utils.array : asBytes;
-	import ae.sys.dataset : joinToGC;
 
-	enum original = "A cached response requested with deflate encoding.";
-	auto resource = new CachedResource(DataVec(Data(original.asBytes)), "text/plain");
-	auto request = new HttpRequest();
-	request.headers["Accept-Encoding"] = "deflate";
-
-	auto response = resource.getResponse(request);
-	response.optimizeData(request.headers);
-
-	assert(response.headers["Content-Encoding"] == "deflate");
-	assert(response.data.bytes.length > 0, "Cached deflate response has an empty body");
-	assert(zlib.uncompress(response.data[]).joinToGC == original.asBytes);
-}
-
-static if (haveZlib)
-debug(ae_unittest) unittest
-{
-	import ae.utils.array : asBytes;
-	import ae.sys.dataset : joinToGC;
+	auto isolation = CompressionRegistryOverride(true);
+	compressionRegistry("gzip").register("test", () => new TestCodec);
+	auto savedCalls = TestCodec.compressorCalls;
+	scope(exit) TestCodec.compressorCalls = savedCalls;
+	TestCodec.compressorCalls = 0;
 
 	enum original = "A cached response requested with gzip encoding.";
 	auto resource = new CachedResource(DataVec(Data(original.asBytes)), "text/plain");
 	auto request = new HttpRequest();
 	request.headers["Accept-Encoding"] = "gzip";
 
-	auto response = resource.getResponse(request);
-	response.optimizeData(request.headers);
+	void checkResponse(string body)
+	{
+		auto response = resource.getResponse(request);
+		response.optimizeData(request.headers);
+		assert(response.headers["Content-Encoding"] == "gzip");
+		assert(response.data.bytes.length > 0);
+		assert(response.getContent().toGC() == body);
+	}
 
-	assert(response.headers["Content-Encoding"] == "gzip");
-	assert(response.data.bytes.length > 0, "Cached gzip response has an empty body");
-	assert(ae.utils.gzip.uncompress(response.data[]).joinToGC == original.asBytes);
+	checkResponse(original);
+	assert(TestCodec.compressorCalls == 1);
+	checkResponse(original);
+	assert(TestCodec.compressorCalls == 1);
+
+	enum updated = "An updated cached response.";
+	resource.setData(DataVec(Data(updated.asBytes)));
+	checkResponse(updated);
+	assert(TestCodec.compressorCalls == 2);
 }

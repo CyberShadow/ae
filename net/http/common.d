@@ -32,6 +32,7 @@ import ae.net.ietf.headers;
 import ae.sys.data;
 import ae.sys.dataset;
 import ae.utils.array : amap, afilter, auniq, asort, asBytes, asSlice, as;
+import ae.utils.compression;
 import ae.utils.text;
 import ae.utils.time;
 
@@ -52,9 +53,61 @@ else // Not building with Dub
 	enum haveZlib = true; // Pull in zlib by default
 
 static if (haveZlib)
+	import ae.utils.compression.zlib;
+
+/// Maps a lower-case HTTP content-coding token to a compression format.
+struct HttpContentCoding
 {
-	import zlib = ae.utils.zlib;
-	import gzip = ae.utils.gzip;
+	string token; /// HTTP content-coding token.
+	string format; /// Registered compression format.
+	bool advertise; /// Whether HttpClient advertises this token.
+}
+
+/// Standard compression codings in Accept-Encoding preference order.
+static immutable HttpContentCoding[] standardHttpContentCodings = [
+	HttpContentCoding("gzip", "gzip", true),
+	HttpContentCoding("deflate", "zlib", true),
+	HttpContentCoding("br", "br", true),
+	HttpContentCoding("zstd", "zstd", true),
+	HttpContentCoding("compress", "compress", true),
+	HttpContentCoding("x-gzip", "gzip", false),
+	HttpContentCoding("x-compress", "compress", false),
+];
+
+private HttpContentCoding[] extraHttpContentCodings;
+
+private const(HttpContentCoding)* findHttpContentCoding(string token)
+{
+	foreach (ref coding; standardHttpContentCodings)
+		if (token.icmp(coding.token) == 0)
+			return &coding;
+	foreach (ref coding; extraHttpContentCodings)
+		if (token.icmp(coding.token) == 0)
+			return &coding;
+	return null;
+}
+
+/// Register a content coding from a module constructor. Identical mappings
+/// are allowed and conflicting mappings throw. Callers are responsible for
+/// the semantics of any excluded or non-standard coding they register.
+void registerHttpContentCoding(string token, string format, bool advertise = true)
+{
+	if (auto coding = findHttpContentCoding(token))
+		enforce(coding.format == format && coding.advertise == advertise,
+			"Conflicting HTTP content coding mapping for \"%s\"".format(token));
+	else
+		extraHttpContentCodings ~= HttpContentCoding(token.toLower(), format, advertise);
+}
+
+/// Advertised tokens whose formats have registered implementations.
+package(ae.net.http) string[] availableContentCodings()
+{
+	string[] tokens;
+	foreach (table; [standardHttpContentCodings, extraHttpContentCodings])
+		foreach (ref coding; table)
+			if (coding.advertise && !compressionRegistry(coding.format).empty)
+				tokens ~= coding.token;
+	return tokens;
 }
 
 /// Base HTTP message class
@@ -576,34 +629,33 @@ public:
 	Data getContent()
 	{
 		auto encodings = headers.getAll("Content-Encoding");
-		if (encodings.length)
+		if (!encodings.length)
+			return data.joinData();
+
+		auto encoding = encodings.join(", ");
+		auto decoded = data.dup;
+		foreach_reverse (item; encoding.split(','))
 		{
-			auto encoding = encodings.join(", ");
-			static if (haveZlib)
+			auto token = item.strip();
+			if (token.icmp("identity") == 0)
+				continue;
+			auto coding = findHttpContentCoding(token);
+			if (!coding || compressionRegistry(coding.format).empty)
 			{
-				if (encoding.icmp("deflate") == 0)
-					return zlib.uncompress(data[]).joinData();
-				if (encoding.icmp("gzip") == 0)
-					return gzip.uncompress(data[]).joinData();
+				auto message = "Can't decode \"Content-Encoding: %s\" content".format(encoding);
+				if (coding)
+					message ~= " (no implementation of the \"%s\" compression format is registered)".format(coding.format);
+				throw new Exception(message);
 			}
-			if (encoding.icmp("identity") != 0)
-				throw new Exception("Can't decode \"Content-Encoding: %s\" content".format(encoding));
+			decoded = decompress(coding.format, decoded[]);
 		}
-		return data.joinData();
+		return decoded.joinData();
 	}
 
-	static if (haveZlib)
-	protected void compressWithDeflate()
+	protected void compressWith(string format)
 	{
 		assert(compressionLevel >= 0);
-		data = zlib.compress(data[], zlib.ZlibOptions(compressionLevel));
-	}
-
-	static if (haveZlib)
-	protected void compressWithGzip()
-	{
-		assert(compressionLevel >= 0);
-		data = gzip.compress(data[], zlib.ZlibOptions(compressionLevel));
+		data = compress(format, data[], compressionLevel);
 	}
 
 	/// Called by the server to compress content, if possible/appropriate
@@ -622,28 +674,24 @@ public:
 			{
 				auto supported = parseItemList(acceptEncoding) ~ ["*"];
 				foreach (method; supported)
-					switch (method)
+				{
+					if (method == "*")
 					{
-						static if (haveZlib)
-						{
-							case "deflate":
-								headers["Content-Encoding"] = method;
-								headers.add("Vary", "Accept-Encoding");
-								compressWithDeflate();
-								return;
-							case "gzip":
-								headers["Content-Encoding"] = method;
-								headers.add("Vary", "Accept-Encoding");
-								compressWithGzip();
-								return;
-						}
-						case "*":
-							if("Content-Encoding" in headers)
-								headers.remove("Content-Encoding");
-							return;
-						default:
-							break;
+						if ("Content-Encoding" in headers)
+							headers.remove("Content-Encoding");
+						return;
 					}
+					if (method.icmp("identity") == 0)
+						continue;
+					auto coding = findHttpContentCoding(method);
+					if (coding && !compressionRegistry(coding.format).empty)
+					{
+						headers["Content-Encoding"] = coding.token;
+						headers.add("Vary", "Accept-Encoding");
+						compressWith(coding.format);
+						return;
+					}
+				}
 				assert(0);
 			}
 		}
@@ -730,35 +778,107 @@ debug(ae_unittest) unittest
 
 debug(ae_unittest) unittest
 {
+	auto isolation = CompressionRegistryOverride(true);
 	auto response = new HttpResponse;
 	auto body = "Hello, world!".asBytes;
 	response.data ~= Data(body);
 
-	response.headers["Content-Encoding"] = "br";
-	auto error = collectException(response.getContent());
-	assert(error && error.msg == "Can't decode \"Content-Encoding: br\" content");
+	foreach (encoding; ["br", "aes128gcm", "gzip, br", "gzip"])
+	{
+		response.headers["Content-Encoding"] = encoding;
+		auto error = collectException(response.getContent());
+		assert(error && error.msg.startsWith(`Can't decode "Content-Encoding: ` ~ encoding ~ `" content`));
+		if (encoding == "gzip")
+			assert(error.msg.canFind(`"gzip" compression format`));
+	}
 
-	response.headers["Content-Encoding"] = "gzip, br";
-	error = collectException(response.getContent());
-	assert(error && error.msg == "Can't decode \"Content-Encoding: gzip, br\" content");
-
-	response.headers["Content-Encoding"] = "identity";
-	response.getContent().enter((contents) { assert(contents == body); });
-
-	response.headers["Content-Encoding"] = "IDENTITY";
-	response.getContent().enter((contents) { assert(contents == body); });
+	foreach (encoding; ["identity", "IDENTITY"])
+	{
+		response.headers["Content-Encoding"] = encoding;
+		assert(response.getContent().toGC() == "Hello, world!");
+	}
 
 	response.headers["Content-Encoding"] = "identity";
 	response.headers.add("Content-Encoding", "br");
-	error = collectException(response.getContent());
-	assert(error && error.msg == "Can't decode \"Content-Encoding: identity, br\" content");
+	auto error = collectException(response.getContent());
+	assert(error && error.msg.startsWith(`Can't decode "Content-Encoding: identity, br" content`));
+}
 
-	static if (haveZlib)
+debug(ae_unittest) unittest
+{
+	auto isolation = CompressionRegistryOverride(true);
+	auto response = new HttpResponse;
+	response.headers["Content-Type"] = "text/plain";
+	enum original = "A response with no available compression codecs.";
+	response.data ~= Data(original.asBytes);
+	Headers requestHeaders;
+	requestHeaders["Accept-Encoding"] = "gzip, deflate";
+
+	response.optimizeData(requestHeaders);
+
+	assert("Content-Encoding" !in response.headers);
+	assert(response.data.joinToGC == original.asBytes);
+}
+
+debug(ae_unittest) unittest
+{
+	auto isolation = CompressionRegistryOverride(true);
+	compressionRegistry("gzip").register("test", () => new TestCodec);
+
+	enum original = "A response with a test compression codec.";
+	foreach (accepted, encoding; ["deflate, gzip": "gzip", "x-gzip": "x-gzip"])
 	{
-		response.data = gzip.compress(response.data[], zlib.ZlibOptions(1));
-		response.headers["Content-Encoding"] = "GZIP";
-		response.getContent().enter((contents) { assert(contents == body); });
+		auto response = new HttpResponse;
+		response.headers["Content-Type"] = "text/plain";
+		response.data ~= Data(original.asBytes);
+		Headers requestHeaders;
+		requestHeaders["Accept-Encoding"] = accepted;
+
+		response.optimizeData(requestHeaders);
+
+		assert(response.headers["Content-Encoding"] == encoding);
+		assert(response.headers["Vary"] == "Accept-Encoding");
+		assert(response.data.joinToGC != original.asBytes);
+		assert(response.getContent().toGC() == original);
+
+		response.headers["Content-Encoding"] = encoding.toUpper();
+		assert(response.getContent().toGC() == original);
 	}
+}
+
+debug(ae_unittest) unittest
+{
+	auto isolation = CompressionRegistryOverride(true);
+	compressionRegistry("gzip").register("test", () => new TestCodec);
+
+	enum original = "A response encoded twice.";
+	auto encoded = compress("gzip", [Data(original.asBytes)]);
+	auto response = new HttpResponse;
+	response.data = compress("gzip", encoded[]);
+	response.headers["Content-Encoding"] = "gzip, gzip";
+	assert(response.getContent().toGC() == original);
+
+	response.headers["Content-Encoding"] = "gzip";
+	response.headers.add("Content-Encoding", "gzip");
+	assert(response.getContent().toGC() == original);
+}
+
+debug(ae_unittest) unittest
+{
+	auto isolation = CompressionRegistryOverride(true);
+	auto saved = extraHttpContentCodings;
+	extraHttpContentCodings = null;
+	scope(exit) extraHttpContentCodings = saved;
+
+	compressionRegistry("test").register("test", () => new TestCodec);
+	registerHttpContentCoding("x-test", "test");
+	registerHttpContentCoding("x-test", "test");
+	assertThrown(registerHttpContentCoding("x-test", "other"));
+	registerHttpContentCoding("GZIP", "gzip", true);
+	assert(availableContentCodings() == ["x-test"]);
+
+	compressionRegistry("gzip").register("test", () => new TestCodec);
+	assert(availableContentCodings() == ["gzip", "x-test"]);
 }
 
 /// Sets headers to request clients to not cache a response.

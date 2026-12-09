@@ -55,6 +55,7 @@ excludedSourceFiles "sys/net/test.d"
 excludedSourceFiles "utils/gzip.d"
 excludedSourceFiles "utils/zlib.d"
 excludedSourceFiles "utils/compression/zlib.d"
+excludedSourceFiles "net/http/zlibtest.d"
 
 # Triggers on import
 excludedSourceFiles "sys/benchmark.d"
@@ -99,7 +100,8 @@ subPackage {
 	sourceFiles \
 		"utils/gzip.d" \
 		"utils/zlib.d" \
-		"utils/compression/zlib.d"
+		"utils/compression/zlib.d" \
+		"net/http/zlibtest.d"
 
 	# Registers compression formats in programs depending on ae:zlib.
 	injectSourceFiles "sys/dub_compat/inject/zlib.d"
