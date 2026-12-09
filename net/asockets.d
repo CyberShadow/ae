@@ -59,9 +59,6 @@ private enum eventLoopMechanism = {
 		version (linux)
 			return EventLoopMechanism.epoll;
 		else
-		version (Have_libev)
-			return EventLoopMechanism.libev;
-		else
 		version (Windows)
 			return EventLoopMechanism.iocp;
 		else
