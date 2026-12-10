@@ -502,6 +502,7 @@ protected:
 
 import ae.net.http.common : HttpRequest, HttpResponse, HttpStatusCode;
 import ae.net.http.server : HttpServerConnection;
+import ae.net.ietf.headers : HeaderElement, HeaderListException, HeaderParameter, parseHeaderList;
 import std.algorithm.iteration : splitter;
 import std.algorithm.searching : any;
 import std.base64 : Base64;
@@ -509,6 +510,110 @@ import std.digest.sha : sha1Of;
 import std.string : strip;
 
 private enum wsGUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+/// Validates permessage-deflate extension elements (RFC 7692).
+private struct DeflateParameters
+{
+	enum Param : ubyte
+	{
+		serverNoContextTakeover = 1,
+		clientNoContextTakeover = 2,
+		serverMaxWindowBits = 4,
+		clientMaxWindowBits = 8,
+	}
+
+	ubyte seen;
+
+	bool has(Param param) const
+	{
+		return (seen & param) != 0;
+	}
+
+	/// Parses Sec-WebSocket-Extensions header fields.
+	/// Returns null if they are malformed, so that nothing is negotiated.
+	static HeaderElement[] parseList(string[] fields)
+	{
+		try
+			return parseHeaderList(fields);
+		catch (HeaderListException)
+			return null;
+	}
+
+	/// Whether a Sec-WebSocket-Extensions request header offers permessage-deflate.
+	static bool offered(string[] fields)
+	{
+		return parseList(fields).any!(element => element.value == "permessage-deflate");
+	}
+
+	/// Validate an extension element, recording its parameters.
+	/// `offer` selects the rules for a client offer (as opposed to a server response).
+	bool parse(HeaderElement element, bool offer)
+	{
+		if (element.value != "permessage-deflate")
+			return false;
+
+		foreach (parameter; element.parameters)
+		{
+			Param param;
+			switch (parameter.name)
+			{
+				case "server_no_context_takeover":
+					param = Param.serverNoContextTakeover;
+					if (parameter.hasValue)
+						return false;
+					break;
+
+				case "client_no_context_takeover":
+					param = Param.clientNoContextTakeover;
+					if (parameter.hasValue)
+						return false;
+					break;
+
+				case "server_max_window_bits":
+					param = Param.serverMaxWindowBits;
+					auto bits = parseWindowBits(parameter);
+					if (bits == 0 || (offer && bits != 15))
+						return false;
+					break;
+
+				case "client_max_window_bits":
+					param = Param.clientMaxWindowBits;
+					// The client offer omits this parameter because our deflater uses 15 bits.
+					if (!offer || (parameter.hasValue && parseWindowBits(parameter) == 0))
+						return false;
+					break;
+
+				default:
+					return false;
+			}
+
+			if (has(param))
+				return false;
+			seen |= param;
+		}
+
+		return true;
+	}
+
+	// RFC 7692 §7.1.2.1: a decimal number from 8 to 15, without leading zeros.
+	// Returns 0 if the parameter is not one.
+	private static uint parseWindowBits(HeaderParameter parameter)
+	{
+		if (!parameter.hasValue)
+			return 0;
+
+		uint bits;
+		foreach (digit; parameter.value)
+		{
+			if (digit < '0' || digit > '9' || (bits == 0 && digit == '0'))
+				return 0;
+			bits = bits * 10 + digit - '0';
+			if (bits > 15)
+				return 0;
+		}
+		return bits >= 8 ? bits : 0;
+	}
+}
 
 /// Accept a WebSocket upgrade request on the server side.
 WebSocketAdapter accept(
@@ -544,41 +649,25 @@ WebSocketAdapter accept(
 	bool clientNoContextTakeover = false;
 	if (deflateMode != PerMessageDeflate.disable && !compressionRegistry("raw-deflate").empty)
 	{
-		auto exts = request.headers.get("Sec-WebSocket-Extensions", null);
-		if (exts !is null)
+		foreach (extension; DeflateParameters.parseList(request.headers.getAll("Sec-WebSocket-Extensions")))
 		{
-			foreach (ext; exts.splitter(','))
-			{
-				auto params = ext.splitter(';');
-				if (params.front.strip != "permessage-deflate")
-					continue;
-				useDeflate = true;
-				params.popFront();
-				// Parse extension parameters (RFC 7692 Section 7.1)
-				string responseExt = "permessage-deflate";
-				foreach (param; params)
-				{
-					auto p = param.strip;
-					// RFC 7692 §7.1.1.1: If client offered server_no_context_takeover,
-					// server MUST include it in the response.
-					if (p == "server_no_context_takeover")
-					{
-						serverNoContextTakeover = true;
-						responseExt ~= "; server_no_context_takeover";
-					}
-					// RFC 7692 §7.1.2.1: If client offered client_no_context_takeover,
-					// server MAY include it in the response. We honor it.
-					else if (p == "client_no_context_takeover")
-					{
-						clientNoContextTakeover = true;
-						responseExt ~= "; client_no_context_takeover";
-					}
-					// client_max_window_bits (with or without value) — acknowledged
-					// server_max_window_bits — not currently supported
-				}
-				response.headers["Sec-WebSocket-Extensions"] = responseExt;
-				break;
-			}
+			DeflateParameters params;
+			if (!params.parse(extension, true))
+				continue;
+
+			useDeflate = true;
+			serverNoContextTakeover = params.has(DeflateParameters.Param.serverNoContextTakeover);
+			clientNoContextTakeover = params.has(DeflateParameters.Param.clientNoContextTakeover);
+
+			string responseExt = "permessage-deflate";
+			if (serverNoContextTakeover)
+				responseExt ~= "; server_no_context_takeover";
+			if (clientNoContextTakeover)
+				responseExt ~= "; client_no_context_takeover";
+			if (params.has(DeflateParameters.Param.serverMaxWindowBits))
+				responseExt ~= "; server_max_window_bits=15";
+			response.headers["Sec-WebSocket-Extensions"] = responseExt;
+			break;
 		}
 		if (deflateMode == PerMessageDeflate.force)
 			enforce(useDeflate, "Client did not offer permessage-deflate");
@@ -730,7 +819,7 @@ class WebSocketClient : HttpClient
 		req.headers["Sec-WebSocket-Version"] = "13";
 
 		if (deflateMode != PerMessageDeflate.disable && !compressionRegistry("raw-deflate").empty)
-			req.headers["Sec-WebSocket-Extensions"] = "permessage-deflate; client_max_window_bits";
+			req.headers["Sec-WebSocket-Extensions"] = "permessage-deflate";
 
 		deflateMode_ = deflateMode;
 		compressionLevel_ = compressionLevel;
@@ -746,6 +835,7 @@ private:
 	SSLContext sslCtx;
 	SSLAdapter sslAdapter;
 	PerMessageDeflate deflateMode_;
+	bool offeredDeflate_;
 	int compressionLevel_;
 	Duration pingInterval_, pongTimeout_;
 	size_t maxMessageSize_;
@@ -770,6 +860,9 @@ protected:
 
 	override void sendRequest(HttpRequest request)
 	{
+		// RFC 6455 §4.1: the response may only use extensions the request offered.
+		offeredDeflate_ = DeflateParameters.offered(request.headers.getAll("Sec-WebSocket-Extensions"));
+
 		// WebSocket requires HTTP/1.1 (HttpClient defaults to HTTP/1.0)
 		string reqMessage = request.method ~ " ";
 		if (request.proxy !is null)
@@ -808,32 +901,22 @@ protected:
 		bool useDeflate = false;
 		bool serverNoContextTakeover = false;
 		bool clientNoContextTakeover = false;
-		if (deflateMode_ != PerMessageDeflate.disable && !compressionRegistry("raw-deflate").empty)
+		auto extensions = currentResponse.headers.getAll("Sec-WebSocket-Extensions");
+		if (extensions.length)
 		{
-			auto exts = currentResponse.headers.get("Sec-WebSocket-Extensions", null);
-			if (exts !is null)
-			{
-				foreach (ext; exts.splitter(','))
-				{
-					auto params = ext.splitter(';');
-					if (params.front.strip != "permessage-deflate")
-						continue;
-					useDeflate = true;
-					params.popFront();
-					foreach (param; params)
-					{
-						auto p = param.strip;
-						if (p == "server_no_context_takeover")
-							serverNoContextTakeover = true;
-						else if (p == "client_no_context_takeover")
-							clientNoContextTakeover = true;
-					}
-					break;
-				}
-			}
-			if (deflateMode_ == PerMessageDeflate.force)
-				enforce(useDeflate, "Server did not accept permessage-deflate");
+			DeflateParameters params;
+			auto elements = DeflateParameters.parseList(extensions);
+			enforce(offeredDeflate_ &&
+				deflateMode_ != PerMessageDeflate.disable &&
+				!compressionRegistry("raw-deflate").empty &&
+				elements.length == 1 && params.parse(elements[0], false),
+				"Invalid Sec-WebSocket-Extensions in WebSocket handshake response");
+			useDeflate = true;
+			serverNoContextTakeover = params.has(DeflateParameters.Param.serverNoContextTakeover);
+			clientNoContextTakeover = params.has(DeflateParameters.Param.clientNoContextTakeover);
 		}
+		if (deflateMode_ == PerMessageDeflate.force)
+			enforce(useDeflate, "Server did not accept permessage-deflate");
 
 		auto streams = useDeflate ? PerMessageDeflateStreams(compressionLevel_, maxMessageSize_) : PerMessageDeflateStreams.init;
 		auto response = currentResponse;
@@ -1319,4 +1402,146 @@ debug(ae_unittest) unittest
 {
 	// A 64-bit length of 2^32 exceeds the limit, even with no payload bytes.
 	testMessageSize(65535, [0x82, 127, 0, 0, 0, 1, 0, 0, 0, 0]);
+}
+
+debug(ae_unittest) unittest
+{
+	import ae.net.asockets : socketManager;
+	import ae.net.http.server : HttpServer, HttpServerConnection;
+	import ae.utils.compression : CompressionRegistryOverride, TestCodec;
+
+	static class OfferClient : WebSocketClient
+	{
+		string offer;
+
+		override void sendRequest(HttpRequest request)
+		{
+			request.headers["Sec-WebSocket-Extensions"] = offer;
+			super.sendRequest(request);
+		}
+	}
+
+	static void check(string offer, string expected)
+	{
+		auto isolation = CompressionRegistryOverride(true);
+		compressionRegistry("raw-deflate").register("test", () => new TestCodec);
+
+		auto server = new HttpServer;
+		bool serverDeflate;
+		server.handleRequest = (HttpRequest request, HttpServerConnection conn) {
+			auto ws = accept(request, conn);
+			serverDeflate = ws.deflateEnabled;
+			ws.handleReadData = (Data) {};
+		};
+		auto port = server.listen(0, "127.0.0.1");
+
+		bool upgraded, clientDeflate;
+		string negotiatedExtension;
+		auto client = new OfferClient;
+		client.offer = offer;
+		client.handleResponse = (HttpResponse, string error) { assert(false, error); };
+		client.handleWebSocketConnect = (WebSocketAdapter ws, HttpResponse response) {
+			negotiatedExtension = response.headers.get("Sec-WebSocket-Extensions", null);
+			clientDeflate = ws.deflateEnabled;
+			upgraded = true;
+			ws.disconnect("Test complete");
+			server.close();
+		};
+		client.upgradeRequest(new HttpRequest("http://127.0.0.1:" ~ port.to!string ~ "/"));
+		socketManager.loop();
+		assert(upgraded, offer);
+		assert(negotiatedExtension == expected, offer);
+		assert(serverDeflate == (expected !is null), offer);
+		assert(clientDeflate == serverDeflate, offer);
+	}
+
+	enum deflate = "permessage-deflate";
+	enum supportedWindow = deflate ~ "; server_max_window_bits=15";
+	check(deflate ~ "; server_max_window_bits=14", null);
+	check(supportedWindow, supportedWindow);
+	check(deflate ~ `; server_max_window_bits="1\5"`, supportedWindow);
+	check(deflate ~ `; server_max_window_bits="1, permessage-deflate, 5"`, null);
+	check(deflate ~ `; server_max_window_bits="1\5`, null);
+	check(deflate ~ `; server_max_window_bits="1\;"`, null);
+	check(deflate ~ "; unknown", null);
+	check(supportedWindow ~ "; server_max_window_bits=15", null);
+	check(deflate ~ "; client_max_window_bits=7", null);
+	check(deflate ~ "; server_no_context_takeover=1", null);
+	check(deflate ~ "; server_max_window_bits=14, " ~ supportedWindow, supportedWindow);
+}
+
+debug(ae_unittest) unittest
+{
+	import ae.net.asockets : socketManager;
+	import ae.net.http.server : HttpServer, HttpServerConnection;
+	import ae.utils.compression : CompressionRegistryOverride, TestCodec;
+
+	static class NoOfferClient : WebSocketClient
+	{
+		override void sendRequest(HttpRequest request)
+		{
+			request.headers["Sec-WebSocket-Extensions"] = "x-other-extension";
+			super.sendRequest(request);
+		}
+	}
+
+	static void check(string extension, bool expected, bool withCodec = true,
+		PerMessageDeflate mode = PerMessageDeflate.negotiate, bool offered = true)
+	{
+		auto isolation = CompressionRegistryOverride(true);
+		if (withCodec)
+			compressionRegistry("raw-deflate").register("test", () => new TestCodec);
+
+		auto server = new HttpServer;
+		string offer;
+		server.handleRequest = (HttpRequest request, HttpServerConnection conn) {
+			offer = request.headers.get("Sec-WebSocket-Extensions", null);
+			auto response = new HttpResponse;
+			response.status = HttpStatusCode.SwitchingProtocols;
+			response.headers["Upgrade"] = "websocket";
+			response.headers["Connection"] = "Upgrade";
+			response.headers["Sec-WebSocket-Accept"] =
+				Base64.encode(sha1Of(request.headers["Sec-WebSocket-Key"] ~ wsGUID));
+			response.headers["Sec-WebSocket-Extensions"] = extension;
+			auto upgrade = conn.upgrade(response);
+			upgrade.conn.handleReadData = (Data) {};
+		};
+		auto port = server.listen(0, "127.0.0.1");
+
+		bool upgraded;
+		string failure;
+		auto client = offered ? new WebSocketClient : new NoOfferClient;
+		client.handleWebSocketConnect = (WebSocketAdapter ws, HttpResponse response)
+		{
+			assert(ws.deflateEnabled);
+			upgraded = true;
+			ws.disconnect("Test complete");
+			server.close();
+		};
+		client.handleResponse = (HttpResponse response, string error)
+		{
+			assert(!response);
+			failure = error;
+			server.close();
+		};
+		auto request = new HttpRequest("http://127.0.0.1:" ~ port.to!string ~ "/");
+		if (!withCodec || mode == PerMessageDeflate.disable)
+			request.headers["Sec-WebSocket-Extensions"] = "permessage-deflate";
+		client.upgradeRequest(request, mode);
+		socketManager.loop();
+		assert(upgraded == expected, extension);
+		assert(offer == (offered ? "permessage-deflate" : "x-other-extension"), offer);
+		if (!expected)
+			assert(failure == "Invalid Sec-WebSocket-Extensions in WebSocket handshake response", failure);
+	}
+
+	check("permessage-deflate; client_max_window_bits=15", false);
+	check("permessage-deflate; client_max_window_bits=14", false);
+	check(`permessage-deflate; server_max_window_bits="1\5"`, true);
+	check(`permessage-deflate; server_max_window_bits="1\5`, false);
+	check(`permessage-deflate; server_max_window_bits="1\;"`, false);
+	check("permessage-deflate", false, false);
+	check("permessage-deflate", false, true, PerMessageDeflate.disable);
+	// The server must not accept an extension the client did not offer.
+	check("permessage-deflate", false, true, PerMessageDeflate.negotiate, false);
 }
