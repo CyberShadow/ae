@@ -391,7 +391,7 @@ public:
 				enforce(boundary.length, "multipart/form-data without boundary");
 				return decodeMultipart(data.joinData(), boundary)
 					.map!((ref part) => tuple(
-						part.headers.get("Content-Disposition", null).decodeTokenHeader.properties.get("name", null),
+						part.headers.get("Content-Disposition", null).parseFormDataName,
 						part.data.asDataOf!char.toGC().assumeUnique,
 					))
 					.array // https://issues.dlang.org/show_bug.cgi?id=24050
@@ -1038,6 +1038,105 @@ string httpEscape(string str)
 
 public import ae.net.ietf.url : UrlParameters, encodeUrlParameter, encodeUrlParameters, decodeUrlParameter, decodeUrlParameters;
 
+private string decodeFormDataNameUtf8(string bytes)
+{
+	auto result = appender!string();
+	size_t pos;
+	while (pos < bytes.length)
+	{
+		auto start = pos;
+		char lead = bytes[pos++];
+		if (lead < 0x80)
+		{
+			result.put(lead);
+			continue;
+		}
+
+		uint remaining;
+		if (lead >= 0xC2 && lead <= 0xDF)
+			remaining = 1;
+		else if (lead >= 0xE0 && lead <= 0xEF)
+			remaining = 2;
+		else if (lead >= 0xF0 && lead <= 0xF4)
+			remaining = 3;
+		else
+		{
+			result.put("\uFFFD");
+			continue;
+		}
+
+		uint lower = 0x80, upper = 0xBF;
+		switch (lead)
+		{
+			case 0xE0: lower = 0xA0; break;
+			case 0xED: upper = 0x9F; break;
+			case 0xF0: lower = 0x90; break;
+			case 0xF4: upper = 0x8F; break;
+			default: break;
+		}
+		while (remaining && pos < bytes.length && bytes[pos] >= lower && bytes[pos] <= upper)
+		{
+			pos++;
+			remaining--;
+			lower = 0x80;
+			upper = 0xBF;
+		}
+		// On error, pos still points at the offending byte or end of input.
+		// Copy valid sequences verbatim, including an initial UTF-8 BOM.
+		result.put(remaining ? "\uFFFD" : bytes[start..pos]);
+	}
+	return result.data;
+}
+
+private string parseFormDataName(string contentDisposition)
+{
+	enum prefix = `form-data; name="`;
+	enum filenamePrefix = `; filename="`;
+	enum error = "Malformed multipart/form-data part: ";
+	enforce(contentDisposition.startsWith(prefix), error ~ "expected form-data name");
+	contentDisposition = contentDisposition[prefix.length..$];
+
+	string takeName()
+	{
+		size_t end;
+		while (end < contentDisposition.length && contentDisposition[end] != '"'
+			&& contentDisposition[end] != '\r' && contentDisposition[end] != '\n')
+			end++;
+		enforce(end < contentDisposition.length && contentDisposition[end] == '"',
+			error ~ "unterminated name or filename");
+		auto name = contentDisposition[0..end];
+		contentDisposition = contentDisposition[end+1..$];
+		return name;
+	}
+
+	auto name = takeName();
+	if (contentDisposition.startsWith(filenamePrefix))
+	{
+		contentDisposition = contentDisposition[filenamePrefix.length..$];
+		takeName();
+	}
+	enforce(!contentDisposition.length, error ~ "unexpected Content-Disposition suffix");
+	auto decoded = appender!string();
+	for (size_t i; i < name.length; i++)
+	{
+		char c = name[i];
+		if (c == '%' && name.length - i >= 3)
+		{
+			switch (name[i+1..i+3])
+			{
+				case "0A": c = '\n'; break;
+				case "0D": c = '\r'; break;
+				case "22": c = '"'; break;
+				default: break;
+			}
+			if (c != '%')
+				i += 2;
+		}
+		decoded.put(c);
+	}
+	return decodeFormDataNameUtf8(decoded.data);
+}
+
 /// Represents a part from a multipart/* message.
 struct MultipartPart
 {
@@ -1111,6 +1210,56 @@ debug(ae_unittest) unittest
 	request.data = DataVec.init;
 	request.data ~= Data("f=value".asBytes);
 	assert(request.decodePostData()["f"] == "value");
+}
+
+debug(ae_unittest) unittest
+{
+	static UrlParameters decodePart(string partHeader)
+	{
+		auto request = new HttpRequest;
+		request.headers["Content-Type"] = "multipart/form-data; boundary=abc";
+		request.data ~= Data(("--abc\r\n" ~ partHeader ~
+			"\r\n\r\nvalue\r\n--abc--\r\n").asBytes);
+		return request.decodePostData();
+	}
+
+	foreach (test; [
+		[`form-data; name="a%22b\c"`, `a"b\c`],
+		[`form-data; name="f"; filename="x.txt"`, "f"],
+		["form-data; name=\"\xFF\"", "\uFFFD"],
+	])
+	{
+		auto form = decodePart("Content-Disposition: " ~ test[0]);
+		assert(form.get(test[1], null) == "value", "Wrong field name for " ~ test[0]);
+	}
+
+	string utf8Errors;
+	foreach (test; [
+		["\xE2\x82A", "\uFFFDA", "reprocess offending ASCII"],
+		["\xE0\x80\x80", "\uFFFD\uFFFD\uFFFD", "reject overlong sequence"],
+		["\xED\xA0\x80", "\uFFFD\uFFFD\uFFFD", "reject surrogate"],
+		["\xF0\x90\x80", "\uFFFD", "replace truncated sequence once"],
+		["\xF4\x90\x80\x80", "\uFFFD\uFFFD\uFFFD\uFFFD", "reject out-of-range sequence"],
+		["\xEF\xBB\xBF" ~ "name", "\uFEFFname", "preserve leading BOM"],
+		["caf\xC3\xA9 \xE2\x82\xAC \xF0\x9F\x8C\x8D", "café € 🌍", "preserve valid UTF-8"],
+	])
+	{
+		auto form = decodePart("Content-Disposition: form-data; name=\"" ~ test[0] ~ "\"");
+		if (form.get(test[1], null) != "value")
+			utf8Errors ~= test[2] ~ "\n";
+	}
+	assert(!utf8Errors.length, utf8Errors);
+
+	foreach (partHeader; [
+		`Content-Disposition: name="a"`,
+		`Content-Disposition: form-data; name="a"junk`,
+		"Content-Type: text/plain",
+	])
+	{
+		auto error = collectException(decodePart(partHeader));
+		assert(error && error.msg.startsWith("Malformed multipart/form-data part:"),
+			"Expected a malformed multipart part error for " ~ partHeader);
+	}
 }
 
 debug(ae_unittest) unittest
