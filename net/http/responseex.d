@@ -15,7 +15,7 @@
 module ae.net.http.responseex;
 
 import std.algorithm.mutation : move;
-import std.algorithm.searching : countUntil, skipOver, findSplit;
+import std.algorithm.searching : all, any, countUntil, skipOver, findSplit;
 import std.base64;
 import std.exception;
 import std.string;
@@ -336,19 +336,30 @@ public:
 		catch (HeaderListException)
 			return false;
 
-		auto html = matchMediaRange(ranges, "text", "html");
-		auto plain = matchMediaRange(ranges, "text", "plain");
+		auto parameters = [HeaderParameter("charset", "utf-8", true)];
+		auto html = matchMediaRange(ranges, "text", "html", parameters);
+		auto plain = matchMediaRange(ranges, "text", "plain", parameters);
 		return html.q > plain.q || (html.q == plain.q && html.q > 0 && html.index < plain.index);
 	}
 
+	/// Finds the media range which applies to a representation with the
+	/// given media type and parameters, per RFC 9110 section 12.5.1.
+	/// A range with parameters only matches representations which have
+	/// those parameters, and takes precedence over the same range without.
 	private static Tuple!(ushort, "q", size_t, "index")
-	matchMediaRange(const(WeightedElement)[] ranges, string type, string subtype)
+	matchMediaRange(const(WeightedElement)[] ranges, string type, string subtype, const(HeaderParameter)[] parameters)
 	{
 		typeof(return) result;
 		int bestSpecificity;
 		foreach (index, range; ranges)
 		{
-			if (range.parameters.length)
+			bool parametersMatch = range.parameters.all!(rangeParameter =>
+				parameters.any!(parameter =>
+					CIAsciiString(parameter.name) == CIAsciiString(rangeParameter.name) &&
+					(CIAsciiString(rangeParameter.name) == CIAsciiString("charset")
+						? CIAsciiString(parameter.value) == CIAsciiString(rangeParameter.value)
+						: parameter.value == rangeParameter.value)));
+			if (!parametersMatch)
 				continue;
 
 			int specificity;
@@ -367,6 +378,7 @@ public:
 				else
 					continue;
 			}
+			specificity = specificity * 2 + (range.parameters.length ? 1 : 0);
 
 			if (specificity > bestSpecificity)
 			{
@@ -569,6 +581,16 @@ debug(ae_unittest) unittest
 		"text/*;q=0.5, text/html": "text/html",
 		"text/html, text/plain": "text/html",
 		"text/html;q=x": "text/plain",
+		"text/html;charset=utf-8": "text/html",
+		"text/html;Charset=UTF-8": "text/html",
+		"text/html;charset=\"utf-8\"": "text/html",
+		"text/html;charset=iso-8859-1": "text/plain",
+		"text/html;level=1": "text/plain",
+		"text/html;charset=utf-8;level=1": "text/plain",
+		"text/*;q=0.1, text/html;charset=utf-8": "text/html",
+		"text/html;q=0.5, text/plain;charset=utf-8;q=0.1": "text/html",
+		"text/html;charset=utf-8;q=0.1, text/html;q=0.9, text/plain;q=0.5": "text/plain",
+		"text/html;charset=utf-8;q=0.9, text/html;q=0.1, text/plain;q=0.5": "text/html",
 	])
 	{
 		auto request = new HttpRequest;
