@@ -41,7 +41,7 @@ private struct PerMessageDeflateStreams
 {
 	CompressionStream deflater, inflater;
 
-	this(int compressionLevel, size_t maxMessageSize = size_t.max)
+	this(int compressionLevel, size_t maxMessageSize)
 	{
 		auto codec = compressionCodec("raw-deflate");
 		deflater = codec.compressor(compressionLevel);
@@ -120,7 +120,7 @@ class WebSocketAdapter : ConnectionAdapter
 		PerMessageDeflateStreams streams,
 		bool noDeflateContextTakeover,
 		bool noInflateContextTakeover,
-		size_t maxMessageSize = size_t.max,
+		size_t maxMessageSize,
 	)
 	{
 		deflater = streams.deflater;
@@ -518,6 +518,7 @@ WebSocketAdapter accept(
 	int compressionLevel = -1,
 	Duration pingInterval = 1.minutes,
 	Duration pongTimeout = 1.minutes,
+	size_t maxMessageSize = size_t.max,
 )
 {
 	if (deflateMode == PerMessageDeflate.force)
@@ -583,7 +584,7 @@ WebSocketAdapter accept(
 			enforce(useDeflate, "Client did not offer permessage-deflate");
 	}
 
-	auto streams = useDeflate ? PerMessageDeflateStreams(compressionLevel) : PerMessageDeflateStreams.init;
+	auto streams = useDeflate ? PerMessageDeflateStreams(compressionLevel, maxMessageSize) : PerMessageDeflateStreams.init;
 	auto upgrade = conn.upgrade(response);
 	enforce(upgrade.initialData.bytes.length == 0, "WebSocket data before handshake");
 
@@ -597,6 +598,7 @@ WebSocketAdapter accept(
 		streams,
 		serverNoContextTakeover, // noDeflateContextTakeover (server's deflater)
 		clientNoContextTakeover, // noInflateContextTakeover (client's inflater = server's inflater for client msgs)
+		maxMessageSize,
 	);
 }
 
@@ -620,6 +622,7 @@ void connectWebSocket(
 	int compressionLevel = -1,
 	Duration pingInterval = 1.minutes,
 	Duration pongTimeout = 1.minutes,
+	size_t maxMessageSize = size_t.max,
 )
 {
 	if (deflateMode == PerMessageDeflate.force)
@@ -653,7 +656,7 @@ void connectWebSocket(
 	};
 
 	auto req = new HttpRequest(resource);
-	client.upgradeRequest(req, deflateMode, compressionLevel, pingInterval, pongTimeout);
+	client.upgradeRequest(req, deflateMode, compressionLevel, pingInterval, pongTimeout, maxMessageSize);
 }
 
 /// WebSocket client that performs the HTTP upgrade handshake.
@@ -711,6 +714,7 @@ class WebSocketClient : HttpClient
 		int compressionLevel = -1,
 		Duration pingInterval = 1.minutes,
 		Duration pongTimeout = 1.minutes,
+		size_t maxMessageSize = size_t.max,
 	)
 	{
 		if (deflateMode == PerMessageDeflate.force)
@@ -732,6 +736,7 @@ class WebSocketClient : HttpClient
 		compressionLevel_ = compressionLevel;
 		pingInterval_ = pingInterval;
 		pongTimeout_ = pongTimeout;
+		maxMessageSize_ = maxMessageSize;
 
 		this.request(req, false);
 	}
@@ -743,6 +748,7 @@ private:
 	PerMessageDeflate deflateMode_;
 	int compressionLevel_;
 	Duration pingInterval_, pongTimeout_;
+	size_t maxMessageSize_;
 
 protected:
 	override IConnection adaptConnection(IConnection conn)
@@ -829,7 +835,7 @@ protected:
 				enforce(useDeflate, "Server did not accept permessage-deflate");
 		}
 
-		auto streams = useDeflate ? PerMessageDeflateStreams(compressionLevel_) : PerMessageDeflateStreams.init;
+		auto streams = useDeflate ? PerMessageDeflateStreams(compressionLevel_, maxMessageSize_) : PerMessageDeflateStreams.init;
 		auto response = currentResponse;
 		auto rest = move(headerBuffer);
 
@@ -857,6 +863,7 @@ protected:
 			streams,
 			clientNoContextTakeover, // noDeflateContextTakeover (client's deflater)
 			serverNoContextTakeover, // noInflateContextTakeover (server's inflater = client's inflater for server msgs)
+			maxMessageSize_,
 		);
 
 		if (handleWebSocketConnect)
