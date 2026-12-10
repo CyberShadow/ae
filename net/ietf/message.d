@@ -275,8 +275,8 @@ class Rfc850Message
 
 		// Parse message-part properties
 
-		name = contentType.properties.get("name", string.init);
-		fileName = contentDisposition.properties.get("filename", string.init);
+		name = contentType.properties.get("name", string.init).decodeRfc1522;
+		fileName = contentDisposition.properties.get("filename", string.init).decodeRfc1522;
 		description = headers.get("Content-Description", string.init);
 		if (name == fileName)
 			name = null;
@@ -649,6 +649,37 @@ string encodeRfc1522Chunk(string str) pure
 {
 	auto result = "=?UTF-8?B?" ~ Base64.encode(cast(ubyte[])str) ~ "?=";
 	return result;
+}
+
+debug(ae_unittest) unittest
+{
+	auto post = new Rfc850Message("Content-Type: multipart/mixed; boundary=test\n\n" ~
+		"--test\nContent-Type: text/plain\n" ~
+		"Content-Disposition: attachment; filename=\"=?UTF-8?B?0YTQsNC50LsudHh0?=\"\n\n" ~
+		"First attachment\n" ~
+		"--test\nContent-Type: text/plain\n" ~
+		"Content-Disposition: attachment; filename=\"a b.txt\"\n\n" ~
+		"Second attachment\n" ~
+		"--test\nContent-Type: text/plain; name=\"=?UTF-8?B?0YTQsNC50LsudHh0?=\"\n\n" ~
+		"Third attachment\n" ~
+		"--test--\n");
+
+	assert(post.parts.length == 3);
+	assert(post.parts[0].fileName == "файл.txt");
+	assert(post.parts[1].fileName == "a b.txt");
+	assert(post.parts[2].name == "файл.txt");
+}
+
+debug(ae_unittest) unittest
+{
+	foreach (word; ["=?UTF-8?B?!!!!?=", "=?UTF-8?Q?bad=GG?=", "=?UTF-8?Q?bad=A?="])
+	{
+		auto named = new Rfc850Message("Content-Type: text/plain; name=\"" ~ word ~ "\"\n\nText");
+		assert(named.name == word, word);
+		auto attachment = new Rfc850Message(
+			"Content-Disposition: attachment; filename=\"" ~ word ~ "\"\n\nText");
+		assert(attachment.fileName == word, word);
+	}
 }
 
 debug(ae_unittest) unittest
