@@ -480,6 +480,107 @@ package(ae) HeaderElement[] parseHeaderList(const(string)[] fields)
 	return elements;
 }
 
+/// One element of an RFC 9110 weighted list.
+package(ae) struct WeightedElement
+{
+	string value; /// Leading token or media range, as written.
+	HeaderParameter[] parameters; /// Parameters before the weight, in order (all have values).
+	ushort q = 1000; /// Weight in thousandths (RFC 9110 §12.4.2).
+}
+
+/// Parses an RFC 9110 weighted list in field-line order.
+/// Throws HeaderListException if any field line is malformed.
+package(ae) WeightedElement[] parseWeightedList(const(string)[] fields)
+{
+	WeightedElement[] elements;
+	foreach (s; fields)
+	{
+		auto scanner = HeaderScanner(s);
+		while (true)
+		{
+			scanner.skipOWS();
+			if (scanner.i == s.length)
+				break;
+			if (s[scanner.i] == ',')
+			{
+				scanner.i++;
+				continue;
+			}
+
+			WeightedElement element;
+			auto start = scanner.i;
+			element.value = scanner.takeToken();
+			if (!element.value.length)
+				scanner.fail("expected token");
+			if (scanner.i < s.length && s[scanner.i] == '/')
+			{
+				scanner.i++;
+				auto subtype = scanner.takeToken();
+				if (!subtype.length || (element.value == "*" && subtype != "*"))
+					scanner.fail("invalid media range");
+				element.value = s[start .. scanner.i];
+			}
+
+			bool hasWeight;
+			while (true)
+			{
+				scanner.skipOWS();
+				if (scanner.i == s.length || s[scanner.i] == ',')
+					break;
+				if (s[scanner.i] != ';')
+					scanner.fail("expected ';' or ','");
+				scanner.i++;
+				scanner.skipOWS();
+				if (scanner.i == s.length || s[scanner.i] == ';' || s[scanner.i] == ',')
+					continue;
+				if (hasWeight)
+					scanner.fail("parameter after weight");
+
+				auto name = scanner.takeToken();
+				if (!name.length || scanner.i == s.length || s[scanner.i] != '=')
+					scanner.fail("expected parameter assignment");
+				scanner.i++;
+				if (name == "q" || name == "Q")
+				{
+					element.q = parseWeight(scanner);
+					hasWeight = true;
+				}
+				else
+				{
+					bool quoted = scanner.i < s.length && s[scanner.i] == '"';
+					auto value = quoted ? scanner.takeQuotedString() : scanner.takeToken();
+					if (!quoted && !value.length)
+						scanner.fail("expected parameter value");
+					element.parameters ~= HeaderParameter(name, value, true);
+				}
+			}
+			elements ~= element;
+		}
+	}
+	return elements;
+}
+
+private ushort parseWeight(ref HeaderScanner scanner)
+{
+	auto value = scanner.takeToken();
+	if (!value.length || (value[0] != '0' && value[0] != '1') ||
+		value.length > 5 || (value.length > 1 && value[1] != '.'))
+		scanner.fail("invalid weight");
+
+	ushort q = cast(ushort)((value[0] - '0') * 1000);
+	if (value.length == 1)
+		return q;
+	int place = 100;
+	foreach (char digit; value[2 .. $])
+	{
+		if (!isDigit(digit) || (value[0] == '1' && digit != '0'))
+			scanner.fail("invalid weight");
+		q += (digit - '0') * place;
+		place /= 10;
+	}
+	return q;
+}
+
 private bool isTokenChar(char c) pure nothrow @nogc
 {
 	// RFC 9110 §5.6.2 tchar
@@ -582,4 +683,49 @@ debug(ae_unittest) unittest
 		"é",          // non-ASCII
 	])
 		assertThrown!HeaderListException(parseHeaderList(bad), bad);
+}
+
+debug(ae_unittest) unittest
+{
+	auto list = parseWeightedList(["text/html;level=1;q=0.5, */*;Q=0"]);
+	assert(list.length == 2, "Expected two weighted media ranges");
+	assert(list[0].value == "text/html" && list[0].q == 500,
+		"Expected text/html with weight 500");
+	assert(list[0].parameters == [HeaderParameter("level", "1", true)],
+		"Expected the level parameter to be preserved");
+	assert(list[1].value == "*/*" && list[1].q == 0,
+		"Expected */* with weight 0 from uppercase Q");
+	assert(list[1].parameters.length == 0, "Q must not appear in the media parameters");
+}
+
+debug(ae_unittest) unittest
+{
+	foreach (value, expected; ["0": 0, "0.": 0, "0.5": 500, "0.123": 123,
+		"1": 1000, "1.": 1000, "1.000": 1000])
+	{
+		auto field = "a;q=" ~ value;
+		auto list = parseWeightedList([field]);
+		assert(list.length == 1 && list[0].q == expected, "Incorrect weight for " ~ field);
+	}
+}
+
+debug(ae_unittest) unittest
+{
+	import std.array : array;
+
+	auto list = parseWeightedList([",a;;b=1,,", "", " , c; ,"]);
+	assert(list.map!(e => e.value).array == ["a", "c"],
+		"Expected nonempty members in field-line order");
+	assert(list[0].parameters == [HeaderParameter("b", "1", true)],
+		"Expected b=1 after an empty parameter");
+	assert(list[1].parameters.length == 0, "Expected a trailing semicolon to add no parameter");
+	assert(list[0].q == 1000 && list[1].q == 1000, "Expected omitted weights to default to 1000");
+}
+
+debug(ae_unittest) unittest
+{
+	foreach (bad; ["a;q=.5", "a;q=1.5", "a;q=1.001", "a;q=0.1234", "a;q=2",
+		`a;q="0.5"`, "a;q=", "a;b", "*/html", "a/", "/a", "a/b/c",
+		"a;q=1;x=y", `a;p="x`])
+		assertThrown!HeaderListException(parseWeightedList([bad]), "Expected rejection of " ~ bad);
 }
