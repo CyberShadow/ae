@@ -183,9 +183,7 @@ class WebSocketAdapter : ConnectionAdapter
 
 	override void disconnect(string reason = defaultDisconnectReason, DisconnectType type = DisconnectType.requested)
 	{
-		if (next.state == ConnectionState.connected)
-			sendFrame(cast(Flags)(Flags.opClose | Flags.fin), Data.init);
-		super.disconnect(reason, type);
+		closeConnection(Data.init, reason, type);
 	}
 
 private:
@@ -299,6 +297,13 @@ private:
 
 		});
 		next.send(packet);
+	}
+
+	void closeConnection(Data payload, string reason, DisconnectType type)
+	{
+		if (next.state == ConnectionState.connected)
+			sendFrame(cast(Flags)(Flags.opClose | Flags.fin), payload);
+		super.disconnect(reason, type);
 	}
 
 	void sendPing()
