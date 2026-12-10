@@ -588,42 +588,65 @@ private:
 /// Decode headers with international characters in them.
 string decodeRfc1522(string str)
 {
-	auto words = str.split(" ");
-	bool[] encoded = new bool[words.length];
+	string result;
+	string space; // Whitespace seen after the previous word, not yet emitted
+	bool wasEncoded; // Whether the previous word was an encoded-word
 
-	foreach (wordIndex, ref word; words)
-		if (word.length > 6 && word.startsWith("=?") && word.endsWith("?="))
+	while (str.length)
+	{
+		size_t n = 0;
+		while (n < str.length && (str[n] == ' ' || str[n] == '\t'))
+			n++;
+		if (n)
+		{
+			space = str[0..n];
+			str = str[n..$];
+			continue;
+		}
+
+		while (n < str.length && str[n] != ' ' && str[n] != '\t')
+			n++;
+		auto word = str[0..n];
+		str = str[n..$];
+
+		bool isEncoded = word.length > 6 && word.startsWith("=?") && word.endsWith("?=");
+		if (isEncoded)
 		{
 			auto parts = split(word[2..$-2], "?");
 			if (parts.length != 3)
-				continue;
-			auto charset = parts[0];
-			auto encoding = parts[1];
-			auto text = parts[2];
-
-			switch (toUpper(encoding))
+				isEncoded = false;
+			else
 			{
-			case "Q":
-				text = decodeQuotedPrintable(text, true);
-				break;
-			case "B":
-				text = cast(ascii)Base64.decode(text);
-				break;
-			default:
-				continue /*foreach*/;
-			}
+				auto charset = parts[0];
+				auto encoding = parts[1];
+				auto text = parts[2];
 
-			word = decodeEncodedText(text, charset);
-			encoded[wordIndex] = true;
+				switch (toUpper(encoding))
+				{
+				case "Q":
+					text = decodeQuotedPrintable(text, true);
+					break;
+				case "B":
+					text = cast(ascii)Base64.decode(text);
+					break;
+				default:
+					isEncoded = false;
+					break;
+				}
+
+				if (isEncoded)
+					word = decodeEncodedText(text, charset);
+			}
 		}
 
-	string result;
-	foreach (wordIndex, word; words)
-	{
-		if (wordIndex > 0 && !(encoded[wordIndex-1] && encoded[wordIndex]))
-			result ~= ' ';
+		// RFC 2047 section 6.2: linear whitespace between adjacent encoded-words is ignored.
+		if (!(wasEncoded && isEncoded))
+			result ~= space;
+		space = null;
 		result ~= word;
+		wasEncoded = isEncoded;
 	}
+	result ~= space;
 
 	try
 	{
@@ -685,6 +708,16 @@ debug(ae_unittest) unittest
 {
 	auto text = "В лесу родилась ёлочка";
 	assert(decodeRfc1522(encodeRfc1522(text)) == text);
+
+	// Whitespace between adjacent encoded-words is dropped, of any kind and amount
+	assert(decodeRfc1522("=?UTF-8?Q?a?= =?UTF-8?Q?b?=") == "ab");
+	assert(decodeRfc1522("=?UTF-8?Q?a?=  =?UTF-8?Q?b?=") == "ab");
+	assert(decodeRfc1522("=?UTF-8?Q?a?=\t=?UTF-8?Q?b?=") == "ab");
+	assert(decodeRfc1522("=?UTF-8?Q?a?= \t =?UTF-8?Q?b?=") == "ab");
+	// ... but preserved next to ordinary text
+	assert(decodeRfc1522("x  =?UTF-8?Q?a?=") == "x  a");
+	assert(decodeRfc1522("=?UTF-8?Q?a?=\ty") == "a\ty");
+	assert(decodeRfc1522("=?UTF-8?Q?a?=  y  =?UTF-8?Q?b?=") == "a  y  b");
 
 	// Make sure email address isn't mangled
 	assert(encodeRfc1522("Sönke Martin <msonke@example.org>").endsWith(" <msonke@example.org>"));
