@@ -302,3 +302,278 @@ TokenHeader decodeTokenHeader(string s)
 
 	return result;
 }
+
+/// Thrown when a header field value does not match the list grammar
+/// accepted by `parseHeaderList`.
+package(ae) class HeaderListException : Exception
+{
+	this(string msg, string file = __FILE__, size_t line = __LINE__)
+	{
+		super(msg, file, line);
+	}
+}
+
+/// One parameter of a `HeaderElement`.
+package(ae) struct HeaderParameter
+{
+	string name; /// Parameter name, as written (not case-folded).
+
+	/// Parameter value, with any quoted-string unquoted and unescaped.
+	/// Empty if `hasValue` is false.
+	string value;
+
+	/// Whether the parameter was written with a value (`name=value`
+	/// or `name=""`), as opposed to bare `name`.
+	/// A bare `name=` is accepted and yields `hasValue` with an empty `value`.
+	bool hasValue;
+}
+
+/// One element of a comma-separated header list:
+/// `value *( OWS ";" OWS name [ "=" value ] )`.
+package(ae) struct HeaderElement
+{
+	string value; /// The leading token.
+	HeaderParameter[] parameters; /// Parameters, in order of appearance (duplicates preserved).
+}
+
+/**
+	Parses a header field value consisting of a comma-separated list
+	of elements, following the RFC 9110 §5.6 grammar:
+
+	---
+	element   = token *( OWS ";" OWS name [ "=" ( token / quoted-string ) ] )
+	list      = [ element ] *( OWS "," OWS [ element ] )
+	---
+
+	Elements and parameters are returned in order, with duplicates
+	preserved. Empty list elements are skipped (RFC 9110 §5.6.1).
+	Quoted-strings are unquoted and their backslash escapes resolved,
+	so commas and semicolons inside them do not split anything.
+	Whitespace (OWS) is allowed around `,` and `;`, but not around `=`.
+	Names and values are not case-folded; interpreting them is up to
+	the caller.
+
+	Input which does not match the grammar (an unterminated quoted-string,
+	a missing element value or parameter name, a non-token character,
+	or anything other than `;` or `,` after an element or parameter)
+	is rejected by throwing `HeaderListException`
+	instead of being interpreted on a best-effort basis.
+
+	The overload taking an array parses each header field line separately
+	(so a quoted-string cannot span lines) and concatenates the results,
+	which is how multiple instances of a list header
+	(e.g. from `Headers.getAll`) are combined.
+*/
+package(ae) HeaderElement[] parseHeaderList(string s)
+{
+	HeaderElement[] elements;
+	size_t i;
+
+	void fail(string what)
+	{
+		import std.conv : to;
+		throw new HeaderListException("Malformed header list: " ~ what ~ " at offset " ~ i.to!string);
+	}
+
+	void skipOWS()
+	{
+		while (i < s.length && (s[i] == ' ' || s[i] == '\t'))
+			i++;
+	}
+
+	string takeToken()
+	{
+		auto start = i;
+		while (i < s.length && isTokenChar(s[i]))
+			i++;
+		return s[start .. i];
+	}
+
+	string takeQuotedString()
+	{
+		assert(s[i] == '"');
+		i++;
+		auto start = i;
+		string unescaped; // Only allocated if there are escapes.
+		bool escaped;
+		for (; ; i++)
+		{
+			if (i == s.length)
+				fail("unterminated quoted-string");
+			char c = s[i];
+			if (c == '"')
+				break;
+			if (c == '\\')
+			{
+				if (!escaped)
+					unescaped = s[start .. i].dup, escaped = true;
+				i++;
+				if (i == s.length)
+					fail("unterminated quoted-string");
+				c = s[i];
+			}
+			if ((c < ' ' && c != '\t') || c == 0x7F)
+				fail("control character in quoted-string");
+			if (escaped)
+				unescaped ~= c;
+		}
+		auto result = escaped ? unescaped : s[start .. i];
+		i++; // closing quote
+		return result;
+	}
+
+	while (true)
+	{
+		skipOWS();
+		if (i == s.length)
+			break;
+		if (s[i] == ',')
+		{
+			i++;
+			continue;
+		}
+
+		HeaderElement element;
+		element.value = takeToken();
+		if (!element.value.length)
+			fail("expected token");
+
+		while (true)
+		{
+			skipOWS();
+			if (i == s.length || s[i] == ',')
+				break;
+			if (s[i] != ';')
+				fail("expected ';' or ','");
+			i++;
+			skipOWS();
+
+			HeaderParameter parameter;
+			parameter.name = takeToken();
+			if (!parameter.name.length)
+				fail("expected parameter name");
+			if (i < s.length && s[i] == '=')
+			{
+				i++;
+				parameter.hasValue = true;
+				parameter.value = i < s.length && s[i] == '"' ? takeQuotedString() : takeToken();
+			}
+			element.parameters ~= parameter;
+		}
+		elements ~= element;
+	}
+	return elements;
+}
+
+/// ditto
+package(ae) HeaderElement[] parseHeaderList(const(string)[] fields)
+{
+	HeaderElement[] elements;
+	foreach (field; fields)
+		elements ~= parseHeaderList(field);
+	return elements;
+}
+
+private bool isTokenChar(char c) pure nothrow @nogc
+{
+	// RFC 9110 §5.6.2 tchar
+	return isAlphaNum(c) || (c < 0x80 && "!#$%&'*+-.^_`|~".indexOf(c) >= 0);
+}
+
+debug(ae_unittest) unittest
+{
+	import std.array : array;
+
+	// Empty input and empty elements
+	assert(parseHeaderList("") is null);
+	assert(parseHeaderList(" \t ") is null);
+	assert(parseHeaderList(" , ,\t,").length == 0);
+	assert(parseHeaderList(",a,, b ,").map!(e => e.value).array == ["a", "b"]);
+
+	// Simple element, and OWS handling
+	{
+		auto list = parseHeaderList("  foo \t; \t a=1 ;b ;\tc=\"x\" \t");
+		assert(list.length == 1);
+		assert(list[0].value == "foo");
+		assert(list[0].parameters == [
+			HeaderParameter("a", "1", true),
+			HeaderParameter("b", null, false),
+			HeaderParameter("c", "x", true),
+		]);
+	}
+
+	// Order and duplicates are preserved
+	{
+		auto list = parseHeaderList("x;a=1;a=2;b;a=3, y, x;a=4");
+		assert(list.map!(e => e.value).array == ["x", "y", "x"]);
+		assert(list[0].parameters.map!(p => p.name ~ "=" ~ p.value).array == ["a=1", "a=2", "b=", "a=3"]);
+		assert(list[1].parameters.length == 0);
+		assert(list[2].parameters == [HeaderParameter("a", "4", true)]);
+	}
+
+	// name / name= / name=""
+	{
+		auto p = parseHeaderList("x;a;b=;c=\"\"")[0].parameters;
+		assert(p == [
+			HeaderParameter("a", "", false),
+			HeaderParameter("b", "", true),
+			HeaderParameter("c", "", true),
+		]);
+	}
+
+	// Quoted-strings: separators, escapes
+	{
+		auto list = parseHeaderList(`a;p="x, y; z=1", b;q="\"\\\a"`);
+		assert(list.length == 2);
+		assert(list[0].value == "a");
+		assert(list[0].parameters == [HeaderParameter("p", "x, y; z=1", true)]);
+		assert(list[1].parameters == [HeaderParameter("q", `"\a`, true)]);
+		assert(parseHeaderList(`a;p="1\5"`)[0].parameters[0].value == "15");
+		assert(parseHeaderList("a;p=\"\\\t\"")[0].parameters[0].value == "\t");
+		// Unescaped result must not alias a stale prefix
+		assert(parseHeaderList(`a;p="ab\cd\ef"`)[0].parameters[0].value == "abcdef");
+	}
+
+	// Names and values are not case-folded
+	assert(parseHeaderList("Foo;Bar=Baz")[0] == HeaderElement("Foo", [HeaderParameter("Bar", "Baz", true)]));
+
+	// Multiple field lines
+	{
+		auto list = parseHeaderList(["a;x=1, b", "", "c;y"]);
+		assert(list.map!(e => e.value).array == ["a", "b", "c"]);
+		assert(list[2].parameters == [HeaderParameter("y", null, false)]);
+		assert(parseHeaderList(cast(string[])[]) is null);
+		// A quoted-string cannot span field lines
+		assertThrown!HeaderListException(parseHeaderList([`a;p="x`, `y"`]));
+	}
+
+	// Malformed input
+	foreach (bad; [
+		`a;p="x`,          // unterminated quoted-string
+		`a;p="x\`,         // unterminated escape
+		`a;p="x\"`,        // escaped closing quote
+		`a;p=x"y"`,        // quote inside token
+		`a;p="x"y`,        // garbage after quoted-string
+		`a;p="x" y`,       // garbage after quoted-string
+		`a b`,             // garbage after element
+		`a;p=x y`,         // garbage after value
+		`a;`,              // missing parameter name
+		`a;;b`,            // empty parameter
+		`a; ;b`,           // empty parameter
+		`a;=b`,            // missing parameter name
+		`a;p =x`,          // whitespace before '='
+		`a;p= x`,          // whitespace after '='
+		`a;p=x=y`,         // second '='
+		`;a`,              // missing element value
+		`a, ;b`,           // missing element value
+		`=a`,              // missing element value
+		`a/b`,             // non-token character
+		`a;p=x/y`,         // non-token character in value
+		`a;p=x@y`,
+		"a;p=\"x\ny\"",    // control character in quoted-string
+		"a;p=\"x\\\ny\"",  // control character in quoted-pair
+		"a\x00",
+		"é",          // non-ASCII
+	])
+		assertThrown!HeaderListException(parseHeaderList(bad), bad);
+}
