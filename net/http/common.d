@@ -649,7 +649,7 @@ public:
 		auto acceptEncoding = requestHeaders.getAll("Accept-Encoding");
 		if (acceptEncoding.length && "Content-Encoding" !in headers && "Content-Length" !in headers)
 		{
-			auto contentType = headers.get("Content-Type", null);
+			auto contentType = headers.getAll("Content-Type").extractMimeType.value;
 			if (contentType.startsWith("text/")
 			 || contentType == "application/json"
 			 || contentType == "image/vnd.microsoft.icon"
@@ -825,6 +825,30 @@ debug(ae_unittest) unittest
 	response.headers.add("Content-Encoding", "br");
 	auto error = collectException(response.getContent());
 	assert(error && error.msg.startsWith(`Can't decode "Content-Encoding: identity, br" content`));
+}
+
+debug(ae_unittest) unittest
+{
+	auto isolation = CompressionRegistryOverride(true);
+	compressionRegistry("gzip").register("test", () => new TestCodec);
+
+	enum original = "A response with a compressible MIME type.";
+	Headers requestHeaders;
+	requestHeaders["Accept-Encoding"] = "gzip";
+
+	foreach (contentType; ["text/plain", "application/json; charset=utf-8"])
+	{
+		auto response = new HttpResponse;
+		response.headers["Content-Type"] = contentType;
+		response.data ~= Data(original.asBytes);
+
+		response.optimizeData(requestHeaders);
+
+		assert(response.headers.get("Content-Encoding", null) == "gzip",
+			"Expected gzip for " ~ contentType);
+		assert(response.data.joinToGC != original.asBytes);
+		assert(response.getContent().toGC() == original);
+	}
 }
 
 debug(ae_unittest) unittest
