@@ -31,7 +31,7 @@ import ae.net.asockets : ConnectionAdapter;
 import ae.net.ietf.headers;
 import ae.sys.data;
 import ae.sys.dataset;
-import ae.utils.array : amap, afilter, auniq, asort, asBytes, asSlice, as;
+import ae.utils.array : amap, afilter, auniq, asBytes, asSlice, as;
 import ae.utils.compression;
 import ae.utils.text;
 import ae.utils.time;
@@ -927,38 +927,47 @@ string httpTime(SysTime time)
 	return time.formatTime!(TimeFormats.HTTP)();
 }
 
-import std.algorithm : sort;
-
-/// Parses a list in the format of "a, b, c;q=0.5, d" and returns
-/// an array of items sorted by "q" (["a", "b", "d", "c"])
+/// Returns acceptable items in descending RFC 9110 §12.4.2 weight order.
+/// Equal weights keep field order. Items with q=0 are omitted, and only
+/// item values are returned. Resolving wildcard exclusions requires the
+/// original weights. An absent, malformed, or entirely unacceptable
+/// list yields an empty array, so callers can use their default.
 string[] parseItemList(string s)
 {
-	static struct Item
-	{
-		float q = 1.0;
-		string str;
+	WeightedElement[] items;
+	try
+		items = parseWeightedList([s]);
+	catch (HeaderListException)
+		return [];
 
-		this(string s)
-		{
-			auto params = s.split(";");
-			if (!params.length) return;
-			str = params[0];
-			foreach (param; params[1..$])
-				if (param.startsWith("q="))
-					q = to!float(param[2..$]);
-		}
-	}
-
-	return s
-		.split(",")
-		.amap!(a => Item(strip(a)))()
-		.asort!`a.q > b.q`()
-		.amap!`a.str`();
+	auto acceptable = items.afilter!(item => item.q != 0);
+	acceptable.sort!((a, b) => a.q > b.q, SwapStrategy.stable);
+	return acceptable.amap!(item => item.value);
 }
 
 debug(ae_unittest) unittest
 {
 	assert(parseItemList("a, b, c;q=0.5, d") == ["a", "b", "d", "c"]);
+}
+
+debug(ae_unittest) unittest
+{
+	assert(parseItemList("gzip;q=0, br") == ["br"], "Expected gzip with weight zero to be omitted");
+}
+
+debug(ae_unittest) unittest
+{
+	import std.array : join;
+
+	string[] items;
+	foreach (i; 0 .. 40)
+		items ~= "item" ~ i.to!string;
+	assert(parseItemList(items.join(", ")) == items, "Expected equal weights to preserve input order");
+}
+
+debug(ae_unittest) unittest
+{
+	assert(parseItemList("text/html;q=x").length == 0, "Expected no preferences for a malformed weight");
 }
 
 // TODO: optimize / move to HtmlWriter
