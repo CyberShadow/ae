@@ -380,14 +380,16 @@ public:
 	/// Decodes submitted form data, and returns an AA of values.
 	UrlParameters decodePostData()
 	{
-		auto contentType = headers.get("Content-Type", "").decodeTokenHeader;
+		auto contentType = headers.getAll("Content-Type").extractMimeType;
 
 		switch (contentType.value)
 		{
 			case "application/x-www-form-urlencoded":
 				return decodeUrlParameters(data.joinToGC().as!string);
 			case "multipart/form-data":
-				return decodeMultipart(data.joinData(), contentType.properties.get("boundary", null))
+				auto boundary = contentType.properties.get("boundary", null);
+				enforce(boundary.length, "multipart/form-data without boundary");
+				return decodeMultipart(data.joinData(), boundary)
 					.map!((ref part) => tuple(
 						part.headers.get("Content-Disposition", null).decodeTokenHeader.properties.get("name", null),
 						part.data.asDataOf!char.toGC().assumeUnique,
@@ -1091,6 +1093,24 @@ MultipartPart[] decodeMultipart(Data data, string boundary)
 		}
 	});
 	return result;
+}
+
+debug(ae_unittest) unittest
+{
+	auto request = new HttpRequest;
+	request.headers["Content-Type"] = `Multipart/Form-Data; boundary="abc"`;
+	request.data ~= Data(("--abc\r\nContent-Disposition: form-data; name=\"f\""
+		~ "\r\n\r\nvalue\r\n--abc--\r\n").asBytes);
+	assert(request.decodePostData()["f"] == "value");
+
+	request.headers["Content-Type"] = "multipart/form-data";
+	auto error = collectException(request.decodePostData());
+	assert(error && error.msg.canFind("boundary"));
+
+	request.headers["Content-Type"] = "application/x-www-form-urlencoded;charset=UTF-8";
+	request.data = DataVec.init;
+	request.data ~= Data("f=value".asBytes);
+	assert(request.decodePostData()["f"] == "value");
 }
 
 debug(ae_unittest) unittest
