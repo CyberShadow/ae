@@ -258,15 +258,15 @@ debug(ae_unittest) unittest
 	assert(normalizeHeaderName("X-ORIGINATING-IP") == "X-Originating-IP");
 }
 
-/// Decodes headers of the form
-/// `"main-value; param1=value1; param2=value2"`
+/// Result of `decodeTokenHeader` and `extractMimeType`:
+/// a leading value followed by named parameters.
 struct TokenHeader
 {
-	string value; /// The main header value.
-	string[string] properties; /// Following properties, as a D associative array.
+	string value; /// The leading value (see the producing function for its normalization).
+	string[string] properties; /// Parameters by lower-case name. Duplicates resolved by the producing function.
 }
 
-/// ditto
+/// Decodes headers of the form `"main-value; param1=value1; param2=value2"`.
 TokenHeader decodeTokenHeader(string s)
 {
 	string take(char until)
@@ -334,6 +334,360 @@ package(ae) struct HeaderElement
 {
 	string value; /// The leading token.
 	HeaderParameter[] parameters; /// Parameters, in order of appearance (duplicates preserved).
+}
+
+private string collectHttpQuotedString(string input, ref size_t pos, bool extractValue)
+{
+	import std.array : appender;
+
+	assert(input[pos] == '"');
+	auto start = pos++;
+	auto value = appender!string();
+	while (pos < input.length)
+	{
+		char c = input[pos++];
+		if (c == '"')
+			break;
+		if (c == '\\' && pos < input.length)
+			c = input[pos++];
+		if (extractValue)
+			value.put(c);
+	}
+	return extractValue ? value.data : input[start..pos];
+}
+
+private bool parseMimeType(string input, out HeaderElement result)
+{
+	bool isHttpWhitespace(char c)
+	{
+		return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+	}
+
+	string trimEnd(string s)
+	{
+		while (s.length && isHttpWhitespace(s[$-1]))
+			s = s[0..$-1];
+		return s;
+	}
+
+	string lowerAscii(string s)
+	{
+		auto lower = s.dup;
+		foreach (ref char c; lower)
+			c = std.ascii.toLower(c);
+		return lower.assumeUnique;
+	}
+
+	while (input.length && isHttpWhitespace(input[0]))
+		input = input[1..$];
+	input = trimEnd(input);
+
+	size_t pos;
+	while (pos < input.length && isTokenChar(input[pos]))
+		pos++;
+	if (!pos || pos == input.length || input[pos] != '/')
+		return false;
+	auto subtypeStart = ++pos;
+	while (pos < input.length && input[pos] != ';')
+		pos++;
+	auto subtype = trimEnd(input[subtypeStart..pos]);
+	if (!subtype.length || !subtype.representation.all!(c => isTokenChar(cast(char)c)))
+		return false;
+	result.value = lowerAscii(input[0..subtypeStart + subtype.length]);
+
+	bool[string] seen;
+	while (pos < input.length)
+	{
+		pos++;
+		while (pos < input.length && isHttpWhitespace(input[pos]))
+			pos++;
+		auto start = pos;
+		while (pos < input.length && input[pos] != ';' && input[pos] != '=')
+			pos++;
+		auto name = input[start..pos];
+		if (pos == input.length)
+			break;
+		if (input[pos] == ';')
+			continue;
+		if (++pos == input.length)
+			break;
+		string value;
+		if (input[pos] == '"')
+		{
+			value = collectHttpQuotedString(input, pos, true);
+			while (pos < input.length && input[pos] != ';')
+				pos++;
+		}
+		else
+		{
+			start = pos;
+			while (pos < input.length && input[pos] != ';')
+				pos++;
+			value = trimEnd(input[start..pos]);
+			if (!value.length)
+				continue;
+		}
+		if (!name.length || !name.representation.all!(c => isTokenChar(cast(char)c))
+		 || !value.representation.all!(c => c == '\t' || (c >= 0x20 && c != 0x7F)))
+			continue;
+		name = lowerAscii(name);
+		if (name !in seen)
+		{
+			seen[name] = true;
+			result.parameters ~= HeaderParameter(name, value, true);
+		}
+	}
+	return true;
+}
+
+private string[] getDecodeSplit(const(string)[] values)
+{
+	import std.array : join;
+
+	if (!values.length)
+		return null;
+
+	auto input = values.join(", ");
+	string[] parts;
+	size_t pos;
+	while (true)
+	{
+		auto start = pos;
+		while (pos < input.length && input[pos] != ',')
+		{
+			if (input[pos] == '"')
+				collectHttpQuotedString(input, pos, false);
+			else
+				pos++;
+		}
+		auto end = pos;
+		while (start < end && (input[start] == ' ' || input[start] == '\t'))
+			start++;
+		while (start < end && (input[end-1] == ' ' || input[end-1] == '\t'))
+			end--;
+		parts ~= input[start..end];
+		if (pos == input.length)
+			return parts;
+		pos++;
+	}
+}
+
+private bool extractMimeTypeRecord(const(string)[] values, out HeaderElement result)
+{
+	HeaderParameter[] charset;
+	foreach (value; getDecodeSplit(values))
+	{
+		HeaderElement record;
+		if (!parseMimeType(value, record) || record.value == "*/*")
+			continue;
+		auto parameter = record.parameters.find!(p => p.name == "charset");
+		if (record.value != result.value)
+			charset = parameter.length ? parameter[0..1] : null;
+		else if (!parameter.length)
+			record.parameters ~= charset;
+		result = record;
+	}
+	return result.value !is null;
+}
+
+/// Extract a MIME type from Content-Type field lines per WHATWG Fetch
+/// and MIME Sniffing. Non-ASCII header octets pass through unchanged.
+/// The essence and parameter names are ASCII lowercase. Parameter values
+/// keep their case and the first occurrence of each parameter wins.
+/// Failure yields a null value. Treat failure or an unexpected essence
+/// as fatal for the format. Unknown parameters can generally be ignored.
+/// See_Also: https://fetch.spec.whatwg.org/#concept-header-extract-mime-type
+/// and https://mimesniff.spec.whatwg.org/#parse-a-mime-type
+TokenHeader extractMimeType(const(string)[] values)
+{
+	HeaderElement record;
+	if (!extractMimeTypeRecord(values, record))
+		return TokenHeader.init;
+	TokenHeader result;
+	result.value = record.value;
+	foreach (parameter; record.parameters)
+		result.properties[parameter.name] = parameter.value;
+	return result;
+}
+
+debug(ae_unittest) unittest
+{
+	string serializeMimeType(HeaderElement record)
+	{
+		auto result = record.value;
+		foreach (parameter; record.parameters)
+		{
+			result ~= ";" ~ parameter.name ~ "=";
+			if (parameter.value.length && parameter.value.representation.all!(c => isTokenChar(cast(char)c)))
+				result ~= parameter.value;
+			else
+			{
+				result ~= '"';
+				foreach (char c; parameter.value)
+				{
+					if (c == '"' || c == '\\')
+						result ~= '\\';
+					result ~= c;
+				}
+				result ~= '"';
+			}
+		}
+		return result;
+	}
+
+	void check(string input, string expected)
+	{
+		HeaderElement record;
+		assert(parseMimeType(input, record) == (expected !is null), input);
+		if (expected !is null)
+			assert(serializeMimeType(record) == expected, input);
+	}
+
+	// WPT mime-types.json. Skip the >Latin1 and Ā/Ā cases: each HTTP byte
+	// represents one Latin-1 code point, unlike WPT's JS string inputs.
+	static immutable string[2][] mimeTypes = [
+		["text/html;charset=gbk", "text/html;charset=gbk"],
+		["TEXT/HTML;CHARSET=GBK", "text/html;charset=GBK"],
+		["text/html;charset=gbk(", "text/html;charset=\"gbk(\""],
+		["text/html;x=(;charset=gbk", "text/html;x=\"(\";charset=gbk"],
+		["text/html;charset=gbk;charset=windows-1255", "text/html;charset=gbk"],
+		["text/html;charset=();charset=GBK", "text/html;charset=\"()\""],
+		["text/html;charset =gbk", "text/html"],
+		["text/html ;charset=gbk", "text/html;charset=gbk"],
+		["text/html; charset=gbk", "text/html;charset=gbk"],
+		["text/html;charset= gbk", "text/html;charset=\" gbk\""],
+		["text/html;charset= \"gbk\"", "text/html;charset=\" \\\"gbk\\\"\""],
+		["text/html;charset=\x0Bgbk", "text/html"],
+		["text/html;charset=\x0Cgbk", "text/html"],
+		["text/html;\x0Bcharset=gbk", "text/html"],
+		["text/html;\x0Ccharset=gbk", "text/html"],
+		["text/html;charset='gbk'", "text/html;charset='gbk'"],
+		["text/html;charset='gbk", "text/html;charset='gbk"],
+		["text/html;charset=gbk'", "text/html;charset=gbk'"],
+		["text/html;charset=';charset=GBK", "text/html;charset='"],
+		["text/html;test;charset=gbk", "text/html;charset=gbk"],
+		["text/html;test=;charset=gbk", "text/html;charset=gbk"],
+		["text/html;';charset=gbk", "text/html;charset=gbk"],
+		["text/html;\";charset=gbk", "text/html;charset=gbk"],
+		["text/html ; ; charset=gbk", "text/html;charset=gbk"],
+		["text/html;;;;charset=gbk", "text/html;charset=gbk"],
+		["text/html;charset= \"\x7F;charset=GBK", "text/html;charset=GBK"],
+		["text/html;charset=\"\x7F;charset=foo\";charset=GBK", "text/html;charset=GBK"],
+		["text/html;charset=\"gbk\"", "text/html;charset=gbk"],
+		["text/html;charset=\"gbk", "text/html;charset=gbk"],
+		["text/html;charset=gbk\"", "text/html;charset=\"gbk\\\"\""],
+		["text/html;charset=\" gbk\"", "text/html;charset=\" gbk\""],
+		["text/html;charset=\"gbk \"", "text/html;charset=\"gbk \""],
+		["text/html;charset=\"\\ gbk\"", "text/html;charset=\" gbk\""],
+		["text/html;charset=\"\\g\\b\\k\"", "text/html;charset=gbk"],
+		["text/html;charset=\"gbk\"x", "text/html;charset=gbk"],
+		["text/html;charset=\"\";charset=GBK", "text/html;charset=\"\""],
+		["text/html;charset=\";charset=GBK", "text/html;charset=\";charset=GBK\""],
+		["text/html;charset={gbk}", "text/html;charset=\"{gbk}\""],
+		["text/html;0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789=x;charset=gbk", "text/html;0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789=x;charset=gbk"],
+		["0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789/0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789", "0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789/0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789"],
+		["text/html;a]=bar;b[=bar;c=bar", "text/html;c=bar"],
+		["text/html;valid=\";\";foo=bar", "text/html;valid=\";\";foo=bar"],
+		["text/html;in]valid=\";asd=foo\";foo=bar", "text/html;foo=bar"],
+		["!#$%&'*+-.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz/!#$%&'*+-.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz;!#$%&'*+-.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz=!#$%&'*+-.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz", "!#$%&'*+-.^_`|~0123456789abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz/!#$%&'*+-.^_`|~0123456789abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz;!#$%&'*+-.^_`|~0123456789abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz=!#$%&'*+-.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"],
+		["x/x;x=\"\x09 !\\\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\\\]^_`abcdefghijklmnopqrstuvwxyz{|}~\x80\x81\x82\x83\x84\x85\x86\x87\x88\x89\x8A\x8B\x8C\x8D\x8E\x8F\x90\x91\x92\x93\x94\x95\x96\x97\x98\x99\x9A\x9B\x9C\x9D\x9E\x9F\xA0\xA1\xA2\xA3\xA4\xA5\xA6\xA7\xA8\xA9\xAA\xAB\xAC\xAD\xAE\xAF\xB0\xB1\xB2\xB3\xB4\xB5\xB6\xB7\xB8\xB9\xBA\xBB\xBC\xBD\xBE\xBF\xC0\xC1\xC2\xC3\xC4\xC5\xC6\xC7\xC8\xC9\xCA\xCB\xCC\xCD\xCE\xCF\xD0\xD1\xD2\xD3\xD4\xD5\xD6\xD7\xD8\xD9\xDA\xDB\xDC\xDD\xDE\xDF\xE0\xE1\xE2\xE3\xE4\xE5\xE6\xE7\xE8\xE9\xEA\xEB\xEC\xED\xEE\xEF\xF0\xF1\xF2\xF3\xF4\xF5\xF6\xF7\xF8\xF9\xFA\xFB\xFC\xFD\xFE\xFF\"", "x/x;x=\"\x09 !\\\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\\\]^_`abcdefghijklmnopqrstuvwxyz{|}~\x80\x81\x82\x83\x84\x85\x86\x87\x88\x89\x8A\x8B\x8C\x8D\x8E\x8F\x90\x91\x92\x93\x94\x95\x96\x97\x98\x99\x9A\x9B\x9C\x9D\x9E\x9F\xA0\xA1\xA2\xA3\xA4\xA5\xA6\xA7\xA8\xA9\xAA\xAB\xAC\xAD\xAE\xAF\xB0\xB1\xB2\xB3\xB4\xB5\xB6\xB7\xB8\xB9\xBA\xBB\xBC\xBD\xBE\xBF\xC0\xC1\xC2\xC3\xC4\xC5\xC6\xC7\xC8\xC9\xCA\xCB\xCC\xCD\xCE\xCF\xD0\xD1\xD2\xD3\xD4\xD5\xD6\xD7\xD8\xD9\xDA\xDB\xDC\xDD\xDE\xDF\xE0\xE1\xE2\xE3\xE4\xE5\xE6\xE7\xE8\xE9\xEA\xEB\xEC\xED\xEE\xEF\xF0\xF1\xF2\xF3\xF4\xF5\xF6\xF7\xF8\xF9\xFA\xFB\xFC\xFD\xFE\xFF\""],
+		["x/x;test", "x/x"],
+		["x/x;test=\"\\", "x/x;test=\"\\\\\""],
+		["x/x;x= ", "x/x"],
+		["x/x;x=\x09", "x/x"],
+		["x/x\x0A\x0D\x09 ;x=x", "x/x;x=x"],
+		["\x0A\x0D\x09 x/x;x=x\x0A\x0D\x09 ", "x/x;x=x"],
+		["x/x;\x0A\x0D\x09 x=x\x0A\x0D\x09 ;x=y", "x/x;x=x"],
+		["text/html;test=\xFF;charset=gbk", "text/html;test=\"\xFF\";charset=gbk"],
+		["\x0Bx/x", null],
+		["\x0Cx/x", null],
+		["x/x\x0B", null],
+		["x/x\x0C", null],
+		["", null],
+		["\x09", null],
+		["/", null],
+		["bogus", null],
+		["bogus/", null],
+		["bogus/ ", null],
+		["bogus/bogus/;", null],
+		["</>", null],
+		["(/)", null],
+		["\xFF/\xFF", null],
+		["text/html(;doesnot=matter", null],
+		["{/}", null],
+		["text /html", null],
+		["text/ html", null],
+		["\"text/html\"", null],
+		["text/html;charset=gbk;CHARSET=windows-1255", "text/html;charset=gbk"],
+		["x/x;x= ;x=x", "x/x;x=x"],
+		["x/x;x=\x09;x=x", "x/x;x=x"],
+	];
+	static assert(mimeTypes.length == 75);
+	foreach (test; mimeTypes)
+		check(test[0], test[1]);
+
+	// WPT generated-mime-types.py, with independent token criteria.
+	size_t count;
+	foreach (cp; 0 .. 256)
+	{
+		auto c = cast(char)cp;
+		if (std.ascii.isAlphaNum(c) || (cp < 128 && "!#$%&'*+-.^_`|~".indexOf(c) >= 0))
+			continue;
+		if (c != '/')
+		{
+			check(c ~ "/x", null);
+			check("x/" ~ c, null);
+			count += 2;
+		}
+		if (c != ';' && c != '=')
+		{
+			check("x/x;" ~ c ~ "=x;bonus=x", "x/x;bonus=x");
+			count++;
+		}
+		if (c != '\t' && c != ' ' && c != '"' && c != ';' && c != '\\')
+		{
+			auto expected = cp >= 0x20 && cp != 0x7F ? "x/x;x=\"" ~ c ~ "\";bonus=x" : "x/x;bonus=x";
+			check("x/x;x=" ~ c ~ ";bonus=x", expected);
+			check("x/x;x=\"" ~ c ~ "\";bonus=x", expected);
+			count += 2;
+		}
+	}
+	assert(count == 881);
+
+	// WPT content-types.json.
+	void checkContentType(string[] values, string expected)
+	{
+		HeaderElement record;
+		assert(extractMimeTypeRecord(values, record));
+		assert(serializeMimeType(record) == expected, expected);
+	}
+
+	checkContentType(["", "text/plain"], "text/plain");
+	checkContentType(["text/plain", ""], "text/plain");
+	checkContentType(["text/html", "text/plain"], "text/plain");
+	checkContentType(["text/plain;charset=gbk", "text/html"], "text/html");
+	checkContentType(["text/plain;charset=gbk", "text/html;charset=windows-1254"], "text/html;charset=windows-1254");
+	checkContentType(["text/plain;charset=gbk", "text/plain"], "text/plain;charset=gbk");
+	checkContentType(["text/plain;charset=gbk", "text/plain;charset=windows-1252"], "text/plain;charset=windows-1252");
+	checkContentType(["text/html;charset=gbk", "text/html;x=\",text/plain"], "text/html;x=\",text/plain\";charset=gbk");
+	checkContentType(["text/plain;charset=gbk;x=foo", "text/plain"], "text/plain;charset=gbk");
+	checkContentType(["text/html;charset=gbk", "text/plain", "text/html"], "text/html");
+	checkContentType(["text/plain", "*/*"], "text/plain");
+	checkContentType(["text/html", "*/*"], "text/html");
+	checkContentType(["*/*", "text/html"], "text/html");
+	checkContentType(["text/plain", "*/*;charset=gbk"], "text/plain");
+	checkContentType(["text/html", "*/*;charset=gbk"], "text/html");
+	checkContentType(["text/html;x=\"", "text/plain"], "text/html;x=\", text/plain\"");
+	checkContentType(["text/html;\"", "text/plain"], "text/html");
+	checkContentType(["text/html;\"", "\\\"", "text/plain"], "text/html");
+	checkContentType(["text/html;\"", "\\\"", "text/plain", "\";charset=GBK"], "text/html;charset=GBK");
+	checkContentType(["text/html;\"", "\"", "text/plain"], "text/plain");
+
+	auto extracted = extractMimeType(["TEXT/HTML ; Charset=\"utf-8\""]);
+	assert(extracted == TokenHeader("text/html", ["charset": "utf-8"]));
+	assert(extractMimeType([]).value is null);
+	assert(extractMimeType(["bogus"]).value is null);
+	assert(extractMimeType(["text/plain;x=\xFF"]).properties["x"] == "\xFF");
 }
 
 private struct HeaderScanner
