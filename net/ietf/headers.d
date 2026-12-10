@@ -336,37 +336,9 @@ package(ae) struct HeaderElement
 	HeaderParameter[] parameters; /// Parameters, in order of appearance (duplicates preserved).
 }
 
-/**
-	Parses a header field value consisting of a comma-separated list
-	of elements, following the RFC 9110 §5.6 grammar:
-
-	---
-	element   = token *( OWS ";" OWS name [ "=" ( token / quoted-string ) ] )
-	list      = [ element ] *( OWS "," OWS [ element ] )
-	---
-
-	Elements and parameters are returned in order, with duplicates
-	preserved. Empty list elements are skipped (RFC 9110 §5.6.1).
-	Quoted-strings are unquoted and their backslash escapes resolved,
-	so commas and semicolons inside them do not split anything.
-	Whitespace (OWS) is allowed around `,` and `;`, but not around `=`.
-	Names and values are not case-folded; interpreting them is up to
-	the caller.
-
-	Input which does not match the grammar (an unterminated quoted-string,
-	a missing element value or parameter name, a non-token character,
-	or anything other than `;` or `,` after an element or parameter)
-	is rejected by throwing `HeaderListException`
-	instead of being interpreted on a best-effort basis.
-
-	The overload taking an array parses each header field line separately
-	(so a quoted-string cannot span lines) and concatenates the results,
-	which is how multiple instances of a list header
-	(e.g. from `Headers.getAll`) are combined.
-*/
-package(ae) HeaderElement[] parseHeaderList(string s)
+private struct HeaderScanner
 {
-	HeaderElement[] elements;
+	string s;
 	size_t i;
 
 	void fail(string what)
@@ -421,42 +393,76 @@ package(ae) HeaderElement[] parseHeaderList(string s)
 		i++; // closing quote
 		return result;
 	}
+}
+
+/**
+	Parses a header field value consisting of a comma-separated list
+	of elements, following the RFC 9110 §5.6 grammar:
+
+	---
+	element   = token *( OWS ";" OWS name [ "=" ( token / quoted-string ) ] )
+	list      = [ element ] *( OWS "," OWS [ element ] )
+	---
+
+	Elements and parameters are returned in order, with duplicates
+	preserved. Empty list elements are skipped (RFC 9110 §5.6.1).
+	Quoted-strings are unquoted and their backslash escapes resolved,
+	so commas and semicolons inside them do not split anything.
+	Whitespace (OWS) is allowed around `,` and `;`, but not around `=`.
+	Names and values are not case-folded; interpreting them is up to
+	the caller.
+
+	Input which does not match the grammar (an unterminated quoted-string,
+	a missing element value or parameter name, a non-token character,
+	or anything other than `;` or `,` after an element or parameter)
+	is rejected by throwing `HeaderListException`
+	instead of being interpreted on a best-effort basis.
+
+	The overload taking an array parses each header field line separately
+	(so a quoted-string cannot span lines) and concatenates the results,
+	which is how multiple instances of a list header
+	(e.g. from `Headers.getAll`) are combined.
+*/
+package(ae) HeaderElement[] parseHeaderList(string s)
+{
+	HeaderElement[] elements;
+	auto scanner = HeaderScanner(s);
 
 	while (true)
 	{
-		skipOWS();
-		if (i == s.length)
+		scanner.skipOWS();
+		if (scanner.i == s.length)
 			break;
-		if (s[i] == ',')
+		if (s[scanner.i] == ',')
 		{
-			i++;
+			scanner.i++;
 			continue;
 		}
 
 		HeaderElement element;
-		element.value = takeToken();
+		element.value = scanner.takeToken();
 		if (!element.value.length)
-			fail("expected token");
+			scanner.fail("expected token");
 
 		while (true)
 		{
-			skipOWS();
-			if (i == s.length || s[i] == ',')
+			scanner.skipOWS();
+			if (scanner.i == s.length || s[scanner.i] == ',')
 				break;
-			if (s[i] != ';')
-				fail("expected ';' or ','");
-			i++;
-			skipOWS();
+			if (s[scanner.i] != ';')
+				scanner.fail("expected ';' or ','");
+			scanner.i++;
+			scanner.skipOWS();
 
 			HeaderParameter parameter;
-			parameter.name = takeToken();
+			parameter.name = scanner.takeToken();
 			if (!parameter.name.length)
-				fail("expected parameter name");
-			if (i < s.length && s[i] == '=')
+				scanner.fail("expected parameter name");
+			if (scanner.i < s.length && s[scanner.i] == '=')
 			{
-				i++;
+				scanner.i++;
 				parameter.hasValue = true;
-				parameter.value = i < s.length && s[i] == '"' ? takeQuotedString() : takeToken();
+				parameter.value = scanner.i < s.length && s[scanner.i] == '"' ? scanner.takeQuotedString() : scanner.takeToken();
 			}
 			element.parameters ~= parameter;
 		}
