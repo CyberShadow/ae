@@ -14,6 +14,7 @@
 
 module ae.utils.iconv;
 
+static import std.ascii;
 import std.string;
 import std.array;
 import std.conv;
@@ -28,7 +29,11 @@ import ae.utils.text : ascii;
 ///   force = do not throw on errors; instead, do a best-effort translation
 string toUtf8(in return ascii data, string cp, bool force = false)
 {
-	cp = toLower(cp).replace("-", "");
+	// Charset names are ASCII; do not decode (and possibly choke on) arbitrary input.
+	auto name = cp.replace("-", "").dup;
+	foreach (ref c; name)
+		c = std.ascii.toLower(c);
+	cp = name.assumeUnique;
 
 	// Windows-1252 is a superset of ISO-8859-1
 	if (cp == "iso88591")
@@ -134,6 +139,13 @@ debug(ae_unittest) unittest
 {
 	foreach (name, chars; codepages)
 		assert(chars.length == 128);
+}
+
+// Charset names come from untrusted input and need not be valid UTF-8.
+debug(ae_unittest) unittest
+{
+	assertThrown!Exception(toUtf8("x\xFF", "\x80=U"));
+	assert(toUtf8("x", "UTF-8") == "x");
 }
 
 deprecated string toUtf8(in return ubyte[] data, string cp, bool force) { return toUtf8(cast(ascii)data, cp, force); }
