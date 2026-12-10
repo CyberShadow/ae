@@ -275,8 +275,8 @@ class Rfc850Message
 
 		// Parse message-part properties
 
-		name = contentType.properties.get("name", string.init).decodeRfc1522;
-		fileName = contentDisposition.properties.get("filename", string.init).decodeRfc1522;
+		name = contentType.properties.get("name", string.init);
+		fileName = contentDisposition.properties.get("filename", string.init);
 		description = headers.get("Content-Description", string.init);
 		if (name == fileName)
 			name = null;
@@ -680,6 +680,14 @@ debug(ae_unittest) unittest
 			"Content-Disposition: attachment; filename=\"" ~ word ~ "\"\n\nText");
 		assert(attachment.fileName == word, word);
 	}
+}
+
+// RFC 2231 values which look like RFC 2047 encoded-words are not decoded twice.
+debug(ae_unittest) unittest
+{
+	auto attachment = new Rfc850Message(
+		"Content-Disposition: attachment; filename*=UTF-8''%3D%3FUTF-8%3FB%3F0YTQsNC50Ls%3D%3F%3D\n\nText");
+	assert(attachment.fileName == "=?UTF-8?B?0YTQsNC50Ls=?=");
 }
 
 debug(ae_unittest) unittest

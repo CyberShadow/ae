@@ -18,6 +18,7 @@ import std.string;
 import std.ascii;
 import std.exception;
 
+import ae.net.ietf.rfc2047;
 import ae.utils.text;
 import ae.utils.aa;
 
@@ -485,14 +486,19 @@ private struct MailParameterSection
 /// removed. Values retain internal spaces and tabs. Unfolding removes only
 /// unescaped CR and LF.
 ///
+/// RFC 2047 encoded-words in plain parameter values are decoded, as mail
+/// clients write non-ASCII file names this way even though RFC 2047 does
+/// not allow it inside quoted strings. Any other invalid UTF-8 in plain
+/// values is interpreted as Windows-1252.
+///
 /// RFC 2231 sections are joined in numeric order, even across gaps. The first
 /// section at each number wins. Extended sections are percent-decoded together
 /// in runs, leaving malformed escapes literal. The charset from extended
 /// section zero defaults to UTF-8 if absent, and the language is discarded.
 /// Unknown charsets and invalid encoded data fall back to Windows-1252.
-/// Assembled values replace plain parameters of the same name. Recognized
-/// section keys are consumed. Other names, including section numbers outside
-/// the range of uint, stay literal.
+/// Assembled values replace plain parameters of the same name, and are not
+/// subject to RFC 2047 decoding. Recognized section keys are consumed. Other
+/// names, including section numbers outside the range of uint, stay literal.
 ///
 /// For HTTP Content-Type, use $(LREF extractMimeType).
 TokenHeader decodeTokenHeader(string s)
@@ -542,7 +548,7 @@ TokenHeader decodeTokenHeader(string s)
 				(*sections)[number] = MailParameterSection(value, extended);
 		}
 		else if (name !in result.properties)
-			result.properties[name] = value;
+			result.properties[name] = decodeRfc1522(value);
 	}
 
 	foreach (base, sections; continuations)
@@ -576,7 +582,8 @@ debug(ae_unittest) unittest
 		Case(`a; (outer(inner\);still inner)=;outer) B=2`, "a", ["b": "2"]),
 		Case(`a; x="value" ignored; y=2`, "a", ["x": "value", "y": "2"]),
 		Case("a; (empty)=ignored; x=1 (unterminated; y=2", "a", ["x": "1"]),
-		Case("a; x=\xFF", "a", ["x": "\xFF"]),
+		Case("a; x=\xFF", "a", ["x": "ÿ"]),
+		Case("a; x=\xC3\xA9", "a", ["x": "é"]),
 	])
 	{
 		auto header = decodeTokenHeader(test.field);
@@ -614,6 +621,11 @@ debug(ae_unittest) unittest
 		Case("attachment; filename*=UTF-8''100%25%G0%", ["filename": "100%%G0%"]),
 		Case("attachment; filename*0*=UTF-8''r%C3%A9; filename*1=sumé", ["filename": "résumé"]),
 		Case("a; name*99999999999=x", ["name*99999999999": "x"]),
+		Case(`attachment; filename="=?UTF-8?B?w6k=?= =?UTF-8?Q?=C3=A9?="`, ["filename": "éé"]),
+		Case(`attachment; filename==?UTF-8?Q?=C3=A9?=`, ["filename": "é"]),
+		Case(`attachment; filename*=UTF-8''%3D%3FUTF-8%3FQ%3Fa%3F%3D`, ["filename": "=?UTF-8?Q?a?="]),
+		Case(`attachment; filename="=?UTF-8?Q?a?="; filename*=UTF-8''%3D%3FUTF-8%3FQ%3Fb%3F%3D`,
+			["filename": "=?UTF-8?Q?b?="]),
 	])
 	{
 		auto header = decodeTokenHeader(test.field);
