@@ -81,7 +81,31 @@ DataVec deflate2gzip(scope Data[] compressed, uint dataCrc, size_t dataLength)
 /// Compress data to Gzip.
 DataVec compress(scope Data[] data, ZlibOptions options = ZlibOptions.init)
 {
-	return deflate2gzip(zlib.compress(data, options)[], crc32(data), data.bytes.length);
+	// Keep the compressed data in a named variable instead of passing a
+	// temporary to `deflate2gzip` in the `return` expression:
+	// DMD (at least up to 2.112) miscompiles returning a struct by hidden
+	// pointer from an expression containing a temporary with a
+	// destructor. The function then returns (in RAX) the address of a
+	// copy in its own, already popped, stack frame instead of the
+	// caller-provided result buffer, so callers which consume the
+	// result by pointer (e.g. `compress(...).joinData()`, as in
+	// `compress(Data)`) read from a clobbered stack.
+	auto compressed = zlib.compress(data, options);
+	return deflate2gzip(compressed[], crc32(data), data.bytes.length);
+}
+
+// Regression test for the DMD miscompilation described in `compress`.
+// The result of `compress` is consumed as an rvalue by a function which
+// takes it by value (`joinData`) and uses a stack frame of its own.
+debug(ae_unittest) unittest
+{
+	auto src = cast(ubyte[])
+"the quick brown fox jumps over the lazy dog\r
+the quick brown fox jumps over the lazy dog\r
+";
+	Data input = Data(src);
+	Data compressed = compress(input.asSlice).joinData();
+	assert(uncompress(compressed).asDataOf!ubyte.toGC() == src);
 }
 
 Data compress(Data input) { return compress(input.asSlice).joinData(); } /// ditto
