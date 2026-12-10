@@ -382,6 +382,95 @@ private struct MailHeaderScanner
 	}
 }
 
+private struct MailParameterSection
+{
+	string value;
+	bool extended;
+
+	static bool parseName(string name, out string base, out uint number, out bool extended) nothrow
+	{
+		auto suffix = name.representation.find(cast(ubyte)'*');
+		if (!suffix.length || suffix.length == name.length)
+			return false;
+		base = name[0..$ - suffix.length];
+		suffix = suffix[1..$];
+		if (!suffix.length)
+		{
+			extended = true;
+			return true;
+		}
+
+		extended = suffix[$-1] == '*';
+		if (extended)
+			suffix = suffix[0..$-1];
+		if (!suffix.length)
+			return false;
+
+		foreach (c; suffix)
+		{
+			if (c < '0' || c > '9')
+				return false;
+			uint digit = c - '0';
+			if (number > (uint.max - digit) / 10)
+				return false;
+			number = number * 10 + digit;
+		}
+		return true;
+	}
+
+	static string assemble(MailParameterSection[uint] sections)
+	{
+		import ae.utils.iconv : toUtf8;
+
+		string result, charset, bytes;
+		auto numbers = sections.keys;
+		numbers.sort();
+		foreach (i, number; numbers)
+		{
+			auto section = sections[number];
+			auto value = section.value;
+			if (!section.extended)
+			{
+				result ~= value;
+				continue;
+			}
+
+			if (number == 0)
+			{
+				auto language = value.representation.find(cast(ubyte)'\'');
+				auto data = language.length ? language[1..$].find(cast(ubyte)'\'') : null;
+				if (data.length)
+				{
+					charset = value[0..$ - language.length];
+					value = value[$ - data.length + 1..$];
+				}
+			}
+
+			for (size_t pos; pos < value.length; pos++)
+			{
+				char c = value[pos];
+				if (c == '%' && value.length - pos >= 3 &&
+					isHexDigit(value[pos+1]) && isHexDigit(value[pos+2]))
+				{
+					c = cast(char)(parseHexDigit(value[pos+1]) * 16 + parseHexDigit(value[pos+2]));
+					pos += 2;
+				}
+				bytes ~= c;
+			}
+
+			if (i + 1 == numbers.length || !sections[numbers[i+1]].extended)
+			{
+				try
+					result ~= toUtf8(bytes, charset.length ? charset : "utf-8");
+				catch (Exception)
+					result ~= toUtf8(bytes, "iso-8859-1");
+				bytes = null;
+			}
+		}
+		return result;
+	}
+}
+
 /// Parse mail parameters per RFC 2045, RFC 2183 and RFC 5322.
 /// Comments may nest and quoted-pairs escape the next byte. Unclosed quotes
 /// and comments end at end of input.
@@ -396,11 +485,21 @@ private struct MailHeaderScanner
 /// removed. Values retain internal spaces and tabs. Unfolding removes only
 /// unescaped CR and LF.
 ///
+/// RFC 2231 sections are joined in numeric order, even across gaps. The first
+/// section at each number wins. Extended sections are percent-decoded together
+/// in runs, leaving malformed escapes literal. The charset from extended
+/// section zero defaults to UTF-8 if absent, and the language is discarded.
+/// Unknown charsets and invalid encoded data fall back to Windows-1252.
+/// Assembled values replace plain parameters of the same name. Recognized
+/// section keys are consumed. Other names, including section numbers outside
+/// the range of uint, stay literal.
+///
 /// For HTTP Content-Type, use $(LREF extractMimeType).
 TokenHeader decodeTokenHeader(string s)
 {
 	auto scanner = MailHeaderScanner(s);
 	TokenHeader result;
+	MailParameterSection[uint][string] continuations;
 	result.value = MailHeaderScanner.stripFws(scanner.take!());
 
 	while (scanner.rest.length)
@@ -430,9 +529,24 @@ TokenHeader decodeTokenHeader(string s)
 			}
 		}
 
-		if (name.length && name !in result.properties)
+		if (!name.length)
+			continue;
+
+		string base;
+		uint number;
+		bool extended;
+		if (MailParameterSection.parseName(name, base, number, extended))
+		{
+			auto sections = &continuations.require(base);
+			if (number !in *sections)
+				(*sections)[number] = MailParameterSection(value, extended);
+		}
+		else if (name !in result.properties)
 			result.properties[name] = value;
 	}
+
+	foreach (base, sections; continuations)
+		result.properties[base] = MailParameterSection.assemble(sections);
 
 	return result;
 }
@@ -467,6 +581,43 @@ debug(ae_unittest) unittest
 	{
 		auto header = decodeTokenHeader(test.field);
 		assert(header.value == test.value && header.properties == test.properties, test.field);
+	}
+}
+
+debug(ae_unittest) unittest
+{
+	struct Case
+	{
+		string field;
+		string[string] properties;
+	}
+
+	foreach (test; [
+		Case(`message/external-body; access-type=URL; URL*0="ftp://"; ` ~
+			`URL*1="cs.utk.edu/pub/moore/bulk-mailer/bulk-mailer.tar"`,
+			["access-type": "URL", "url": "ftp://cs.utk.edu/pub/moore/bulk-mailer/bulk-mailer.tar"]),
+		Case("application/x-stuff; title*=us-ascii'en-us'This%20is%20%2A%2A%2Afun%2A%2A%2A",
+			["title": "This is ***fun***"]),
+		Case("application/x-stuff; title*0*=us-ascii'en'This%20is%20even%20more%20; " ~
+			`title*1*=%2A%2A%2Afun%2A%2A%2A%20; title*2="isn't it!"`,
+			["title": "This is even more ***fun*** isn't it!"]),
+		Case(`attachment; filename="fallback.txt"; filename*=UTF-8''r%C3%A9sum%C3%A9.pdf`,
+			["filename": "résumé.pdf"]),
+		Case("attachment; filename*0*=UTF-8''%E2%82; filename*1*=%AC", ["filename": "€"]),
+		Case("attachment; filename*=ISO-8859-1''caf%E9", ["filename": "café"]),
+		Case("attachment; filename*=x-unknown''caf%E9", ["filename": "café"]),
+		Case("attachment; filename*=x-unknown''%80", ["filename": "€"]),
+		Case("attachment; filename*=UTF-8''%FF", ["filename": "ÿ"]),
+		Case("attachment; filename*=noquotes%41", ["filename": "noquotesA"]),
+		Case("attachment; filename*10=c; filename*1=b; filename*0=a", ["filename": "abc"]),
+		Case("attachment; filename*0=a; filename*0*=UTF-8''b; filename*1=c", ["filename": "ac"]),
+		Case("attachment; filename*=UTF-8''100%25%G0%", ["filename": "100%%G0%"]),
+		Case("attachment; filename*0*=UTF-8''r%C3%A9; filename*1=sumé", ["filename": "résumé"]),
+		Case("a; name*99999999999=x", ["name*99999999999": "x"]),
+	])
+	{
+		auto header = decodeTokenHeader(test.field);
+		assert(header.properties == test.properties, test.field);
 	}
 }
 
