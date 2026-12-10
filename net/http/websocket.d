@@ -61,6 +61,7 @@ class WebSocketAdapter : ConnectionAdapter
 		rsv3 = 0b0001_0000,
 
 		opMask              = 0xF,
+		controlMask         = 0x8,
 
 		// Non-control frames
 		opContinuationFrame = 0x0,
@@ -195,6 +196,7 @@ private:
 
 	/// The accumulated fragments.
 	DataVec outBuffer;
+	bool fragmentedMessageOpen;
 
 	/// Sends pings and enforces the pong time-out.
 	KeepaliveAdapter keepalive;
@@ -333,13 +335,15 @@ protected:
 					                                                                   0;
 				if (inBuffer.length < pos + lengthSize) { stop = true; return; }
 
-				size_t length;
+				ulong length;
 				if ((lengthByte & LengthByte.lengthMask) == LengthByte.lengthIs16Bit)
 				{
 					NetworkByteOrder!ushort len;
 					foreach (ref b; len.asBytes)
 						b = bytes[pos++];
 					length = len;
+					// RFC 6455 §5.2: the minimal number of bytes must be used.
+					enforce(length > 125, "Non-minimal WebSocket frame length encoding");
 				}
 				else
 				if ((lengthByte & LengthByte.lengthMask) == LengthByte.lengthIs64Bit)
@@ -347,21 +351,26 @@ protected:
 					NetworkByteOrder!ulong len;
 					foreach (ref b; len.asBytes)
 						b = bytes[pos++];
-					ulong value = len;
-					length = value.to!size_t;
+					length = len;
+					// RFC 6455 §5.2: the most significant bit must be 0,
+					// and the minimal number of bytes must be used.
+					enforce(!(length >> 63), "Invalid WebSocket frame length");
+					enforce(length > ushort.max, "Non-minimal WebSocket frame length encoding");
 				}
 				else
 					length = (lengthByte & LengthByte.lengthMask);
 
-				auto totalLength =
-					1 + // flags
-					1 + // length byte
-					lengthSize + // length
-					(masked ? 4 : 0) + // mask
-					length; // data
-				if (bytes.length < totalLength) { stop = true; return; }
+				if (flags & Flags.controlMask)
+					enforce(length <= 125, "Control frame payload exceeds 125 bytes");
 
-				auto fragment = Data(length);
+				auto headerLength = pos + (masked ? 4 : 0);
+				if (bytes.length < headerLength || bytes.length - headerLength < length)
+				{
+					stop = true;
+					return;
+				}
+
+				auto fragment = Data(cast(size_t)length);
 				fragment.enter((scope ubyte[] fragmentBytes) {
 					if (masked)
 					{
@@ -378,25 +387,27 @@ protected:
 					}
 				});
 
-				assert(pos == totalLength);
+				assert(pos == headerLength + length);
 				inBuffer = inBuffer[pos .. $];
 
 				switch (flags & Flags.opMask)
 				{
 					case Flags.opContinuationFrame:
-						enforce(outBuffer.length > 0, "Continuation frame without an initial frame");
+						enforce(fragmentedMessageOpen, "Continuation frame without an initial frame");
 						goto dataFrame;
 
 					case Flags.opTextFrame:
 					case Flags.opBinaryFrame:
-						enforce(outBuffer.length == 0, "Unexpected non-continuation frame");
+						enforce(!fragmentedMessageOpen, "Unexpected non-continuation frame");
 						if (inflater !is null)
 							messageCompressed_ = cast(bool)(flags & Flags.rsv1);
 						goto dataFrame;
 
 					dataFrame:
-						outBuffer ~= fragment;
-						if (flags & Flags.fin)
+						if (fragment.length)
+							outBuffer ~= fragment;
+						fragmentedMessageOpen = !(flags & Flags.fin);
+						if (!fragmentedMessageOpen)
 						{
 							auto m = outBuffer.joinData;
 							outBuffer = null;
@@ -443,6 +454,7 @@ protected:
 		super.onDisconnect(reason, type);
 		inBuffer.clear();
 		outBuffer = null;
+		fragmentedMessageOpen = false;
 		deflater = inflater = null;
 	}
 }
@@ -1137,4 +1149,48 @@ debug(ae_unittest) unittest
 			assert(pings[i] - pings[i - 1] >= pingInterval - 20.msecs, "Pings too close together");
 		assert(end - start < pongTimeout);
 	}
+}
+
+debug(ae_unittest) unittest
+{
+	import ae.net.asockets : TcpConnection;
+
+	auto ws = new WebSocketAdapter(new TcpConnection, false, false, true,
+		1.minutes, 1.minutes);
+	scope(exit) (cast(TimeoutAdapter)ws.keepalive.next).cancelIdleTimeout();
+	ubyte[][] received;
+	ws.handleReadData = (Data data) { received ~= data.toGC; };
+
+	ws.onReadData(Data(cast(ubyte[])[0x02, 0]));
+	foreach (i; 0 .. 64)
+		ws.onReadData(Data(cast(ubyte[])[0x00, 0]));
+	assert(ws.outBuffer.length == 0, "Empty fragments must not consume reassembly entries");
+
+	ws.onReadData(Data(cast(ubyte[])[0x00, 1, 'a', 0x80, 0, 0x82, 0]));
+	assert(received == [cast(ubyte[])['a'], cast(ubyte[])[]]);
+}
+
+debug(ae_unittest) unittest
+{
+	import std.exception : assertThrown, assertNotThrown;
+	import ae.net.asockets : TcpConnection;
+
+	void check(ubyte[] header, bool valid)
+	{
+		auto ws = new WebSocketAdapter(new TcpConnection, false, false, true,
+			1.minutes, 1.minutes);
+		scope(exit) (cast(TimeoutAdapter)ws.keepalive.next).cancelIdleTimeout();
+		ws.handleReadData = (Data) {};
+		// Only the header is sent, so a valid frame just waits for its payload.
+		if (valid)
+			assertNotThrown(ws.onReadData(Data(header)));
+		else
+			assertThrown(ws.onReadData(Data(header)));
+	}
+
+	check([0x82, 126, 0x00, 125], false); // fits in 7 bits
+	check([0x82, 126, 0x00, 126], true);
+	check([0x82, 127, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF], false); // fits in 16 bits
+	check([0x82, 127, 0, 0, 0, 0, 0, 1, 0x00, 0x00], true);
+	check([0x82, 127, 0x80, 0, 0, 0, 0, 1, 0x00, 0x00], false); // most significant bit set
 }
