@@ -127,7 +127,7 @@ struct ZlibProcess(bool COMPRESSING)
 
 			assert(zs.avail_in  && zs.next_in );
 			assert(zs.avail_out && zs.next_out);
-			if (zend(processFunc(&zs, Z_NO_FLUSH)))
+			if (zend(processStep(Z_NO_FLUSH)))
 				enforce(zs.avail_in==0, new ZlibException("Trailing data"));
 		} while (zs.avail_in);
 	}
@@ -140,7 +140,7 @@ struct ZlibProcess(bool COMPRESSING)
 
 		while (true)
 		{
-			auto ret = processFunc(&zs, Z_FINISH);
+			auto ret = processStep(Z_FINISH);
 			if (ret == Z_STREAM_END)
 				break;
 
@@ -151,8 +151,7 @@ struct ZlibProcess(bool COMPRESSING)
 			allocChunk(4096);
 		}
 
-		saveChunk();
-		return move(outputChunks);
+		return takeOutput();
 	}
 
 	/// Flush pending output without ending the stream.
@@ -166,7 +165,7 @@ struct ZlibProcess(bool COMPRESSING)
 
 		while (true)
 		{
-			auto ret = processFunc(&zs, Z_SYNC_FLUSH);
+			auto ret = processStep(Z_SYNC_FLUSH);
 			if (ret == Z_STREAM_END)
 				break;
 			if (ret != Z_OK && ret != Z_BUF_ERROR)
@@ -176,9 +175,7 @@ struct ZlibProcess(bool COMPRESSING)
 			allocChunk(4096);
 		}
 
-		saveChunk();
-		zs.avail_out = 0; // force new allocation on next processChunk
-		return move(outputChunks);
+		return takeOutput();
 	}
 
 	/// Reset the stream to its initial state without deallocating.
@@ -238,6 +235,18 @@ private:
 		alias inflateReset resetFunc;
 
 		size_t adjustSize(size_t sz) { return sz * 4 + 1; }
+	}
+
+	int processStep(int flushMode)
+	{
+		return processFunc(&zs, flushMode);
+	}
+
+	DataVec takeOutput()
+	{
+		saveChunk();
+		zs.avail_out = 0;
+		return move(outputChunks);
 	}
 
 	void zenforce(int ret)
