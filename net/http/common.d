@@ -708,8 +708,11 @@ public:
 					ranges[1] = datumLength;
 				if (ranges[0] >= datumLength || ranges[0] >= ranges[1] || ranges[1] > datumLength)
 				{
-					//writeError(HttpStatusCode.RequestedRangeNotSatisfiable);
 					setStatus(HttpStatusCode.RequestedRangeNotSatisfiable);
+					// The error body replaces the selected representation.
+					headers.remove("Content-Encoding");
+					headers["Content-Type"] = "text/plain";
+					headers["Content-Range"] = "bytes */%d".format(datumLength);
 					data = DataVec(Data(statusMessage.asBytes));
 					return;
 				}
@@ -738,6 +741,45 @@ public:
 		copyTo(result);
 		return result;
 	} ///
+}
+
+debug(ae_unittest) unittest
+{
+	// Ranges apply to the (possibly content-coded) stored representation.
+	// Set Content-Encoding manually, as no compression backend is available here.
+	HttpResponse makeResponse()
+	{
+		auto response = new HttpResponse;
+		response.status = HttpStatusCode.OK;
+		response.headers["Content-Type"] = "application/x-whatever";
+		response.headers["Content-Encoding"] = "gzip";
+		response.data = DataVec(Data("0123456789".representation));
+		return response;
+	}
+
+	{
+		auto response = makeResponse();
+		Headers requestHeaders;
+		requestHeaders["Range"] = "bytes=999999-";
+		response.sliceData(requestHeaders);
+		assert(response.status == HttpStatusCode.RequestedRangeNotSatisfiable);
+		assert("Content-Encoding" !in response.headers);
+		assert(response.headers["Content-Type"] == "text/plain");
+		assert(response.headers["Content-Range"] == "bytes */10");
+		assert(response.data.joinToGC().as!string == response.statusMessage);
+	}
+
+	{
+		auto response = makeResponse();
+		Headers requestHeaders;
+		requestHeaders["Range"] = "bytes=0-1";
+		response.sliceData(requestHeaders);
+		assert(response.status == HttpStatusCode.PartialContent);
+		assert(response.headers["Content-Encoding"] == "gzip");
+		assert(response.headers["Content-Type"] == "application/x-whatever");
+		assert(response.headers["Content-Range"] == "bytes 0-1/10");
+		assert(response.data.joinToGC().as!string == "01");
+	}
 }
 
 debug(ae_unittest) unittest
