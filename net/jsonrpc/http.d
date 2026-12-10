@@ -16,7 +16,6 @@
 
 module ae.net.jsonrpc.http;
 
-import std.algorithm.searching : startsWith;
 import std.conv : to;
 import std.typecons : Nullable;
 
@@ -24,6 +23,7 @@ import ae.net.asockets : ConnectionState, DisconnectType, IConnection, socketMan
 import ae.net.http.client;
 import ae.net.http.common;
 import ae.net.http.server;
+import ae.net.ietf.headers : extractMimeType;
 import ae.sys.data;
 import ae.sys.dataset : DataVec, joinData;
 import ae.utils.array : asBytes;
@@ -236,9 +236,11 @@ class HttpServerJsonRpcConnection : IConnection
 				return;
 			}
 
-			// Validate content type
-			auto contentType = "Content-Type" in request.headers;
-			if (contentType is null || !(*contentType).startsWith("application/json"))
+			// Accept the media types documented for JSON-RPC over HTTP.
+			auto contentType = request.headers.getAll("Content-Type").extractMimeType.value;
+			if (contentType != "application/json"
+			 && contentType != "application/json-rpc"
+			 && contentType != "application/jsonrequest")
 			{
 				sendHttpError(HttpStatusCode.UnsupportedMediaType, "Unsupported Media Type");
 				return;
@@ -334,7 +336,7 @@ debug(ae_unittest) unittest
 {
 	import std.exception : assumeUnique;
 
-	import ae.net.asockets : socketManager;
+	import ae.net.asockets : loopWithWatchdog;
 	import ae.net.jsonrpc.binding : jsonRpcDispatcher;
 	import ae.net.jsonrpc.codec : JsonRpcServerCodec;
 	import ae.utils.promise : Promise, resolve;
@@ -362,7 +364,13 @@ debug(ae_unittest) unittest
 	};
 	auto port = server.listen(0, "127.0.0.1");
 
-	bool ok;
+	string statusErrors;
+	size_t pending = 5;
+	void completeRequest()
+	{
+		if (--pending == 0)
+			server.close();
+	}
 
 	// HTTP client - each send() is an HTTP POST, response comes via handleReadData
 	auto conn = new HttpJsonRpcConnection("http://127.0.0.1:" ~ port.to!string);
@@ -374,9 +382,8 @@ debug(ae_unittest) unittest
 			assert(!rpcResponse.isError, "Expected success response");
 			assert(rpcResponse.getResult!int == 5, "Expected 5");
 
-			ok = true;
-			server.close();
 			conn.disconnect();
+			completeRequest();
 		}
 		catch (Exception e)
 		{
@@ -394,6 +401,38 @@ debug(ae_unittest) unittest
 	auto req = JsonRpcRequest.create("add", SO(1), 2, 3);
 	conn.send(Data(req.toJson().asBytes));
 
-	socketManager.loop();
-	assert(ok, "Test did not complete");
+	// Use a raw HTTP client to control the request's Content-Type.
+	void checkContentType(string contentType, HttpStatusCode expectedStatus)
+	{
+		auto client = new HttpClient;
+		client.handleResponse = (HttpResponse response, string reason) {
+			assert(response, "No HTTP response for " ~ contentType ~ ": " ~ reason);
+			if (response.status != expectedStatus)
+				statusErrors ~= contentType ~ ": expected " ~ expectedStatus.to!string
+					~ ", got " ~ response.status.to!string ~ "\n";
+			else if (expectedStatus == HttpStatusCode.OK)
+			{
+				auto rpcResponse = response.getContent().toGC.asText.assumeUnique.parseResponse();
+				assert(!rpcResponse.isError);
+				assert(rpcResponse.getResult!int == 5);
+			}
+			completeRequest();
+		};
+
+		auto request = new HttpRequest;
+		request.resource = "http://127.0.0.1:" ~ port.to!string;
+		request.method = "POST";
+		request.headers["Content-Type"] = contentType;
+		request.data ~= Data(req.toJson().asBytes);
+		client.request(request);
+	}
+
+	checkContentType("Application/JSON; charset=utf-8", HttpStatusCode.OK);
+	checkContentType("application/json-rpc", HttpStatusCode.OK);
+	checkContentType("Application/JSONRequest; charset=utf-8", HttpStatusCode.OK);
+	checkContentType("application/json-seq", HttpStatusCode.UnsupportedMediaType);
+
+	loopWithWatchdog("Timed out receiving JSON-RPC HTTP responses");
+	assert(pending == 0);
+	assert(!statusErrors.length, statusErrors);
 }
