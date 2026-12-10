@@ -102,11 +102,12 @@ class WebSocketAdapter : ConnectionAdapter
 		int compressionLevel = -1,
 		bool noDeflateContextTakeover = false,
 		bool noInflateContextTakeover = false,
+		size_t maxMessageSize = size_t.max,
 	)
 	{
 		this(next, useMask, requireMask, sendBinary, pingInterval, pongTimeout,
 			useDeflate ? PerMessageDeflateStreams(compressionLevel) : PerMessageDeflateStreams.init,
-			noDeflateContextTakeover, noInflateContextTakeover);
+			noDeflateContextTakeover, noInflateContextTakeover, maxMessageSize);
 	}
 
 	private this(
@@ -119,6 +120,7 @@ class WebSocketAdapter : ConnectionAdapter
 		PerMessageDeflateStreams streams,
 		bool noDeflateContextTakeover,
 		bool noInflateContextTakeover,
+		size_t maxMessageSize = size_t.max,
 	)
 	{
 		deflater = streams.deflater;
@@ -128,6 +130,7 @@ class WebSocketAdapter : ConnectionAdapter
 		this.useMask = useMask;
 		this.requireMask = requireMask;
 		this.sendBinary = sendBinary;
+		this.maxMessageSize = maxMessageSize;
 
 		if (useMask)
 		{
@@ -195,6 +198,9 @@ private:
 	/// The accumulated fragments.
 	DataVec outBuffer;
 	bool fragmentedMessageOpen;
+	size_t outBufferSize;
+	/// Largest accepted incoming message, in bytes.
+	size_t maxMessageSize;
 
 	/// Sends pings and enforces the pong time-out.
 	KeepaliveAdapter keepalive;
@@ -306,6 +312,14 @@ private:
 		super.disconnect(reason, type);
 	}
 
+	void messageTooBig()
+	{
+		NetworkByteOrder!ushort status = 1009;
+		// The protocol error is in the reason. A requested transport disconnect
+		// drains the send queue so the peer receives the Close frame.
+		closeConnection(Data(status.asBytes), "WebSocket message exceeds maxMessageSize", DisconnectType.requested);
+	}
+
 	void sendPing()
 	{
 		sendFrame(cast(Flags)(Flags.opPing | Flags.fin), Data.init);
@@ -367,6 +381,16 @@ protected:
 
 				if (flags & Flags.controlMask)
 					enforce(length <= 125, "Control frame payload exceeds 125 bytes");
+				else
+				{
+					auto accumulated = (flags & Flags.opMask) == Flags.opContinuationFrame ? outBufferSize : 0;
+					if (length > maxMessageSize - accumulated)
+					{
+						stop = true;
+						messageTooBig();
+						return;
+					}
+				}
 
 				auto headerLength = pos + (masked ? 4 : 0);
 				if (bytes.length < headerLength || bytes.length - headerLength < length)
@@ -410,12 +434,16 @@ protected:
 
 					dataFrame:
 						if (fragment.length)
+						{
+							outBufferSize += fragment.length;
 							outBuffer ~= fragment;
+						}
 						fragmentedMessageOpen = !(flags & Flags.fin);
 						if (!fragmentedMessageOpen)
 						{
 							auto m = outBuffer.joinData;
 							outBuffer = null;
+							outBufferSize = 0;
 							if (messageCompressed_)
 							{
 								m = decompressMessage(m);
@@ -459,6 +487,7 @@ protected:
 		super.onDisconnect(reason, type);
 		inBuffer.clear();
 		outBuffer = null;
+		outBufferSize = 0;
 		fragmentedMessageOpen = false;
 		deflater = inflater = null;
 	}
@@ -1198,4 +1227,82 @@ debug(ae_unittest) unittest
 	check([0x82, 127, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF], false); // fits in 16 bits
 	check([0x82, 127, 0, 0, 0, 0, 0, 1, 0x00, 0x00], true);
 	check([0x82, 127, 0x80, 0, 0, 0, 0, 1, 0x00, 0x00], false); // most significant bit set
+}
+
+debug(ae_unittest)
+private void testMessageSize(size_t limit, const(ubyte)[] frames, string expectedMessage = null, bool deflate = false)
+{
+	import ae.net.asockets : TcpConnection, TcpServer, socketManager;
+	import ae.sys.timing : setTimeout;
+
+	auto server = new TcpServer;
+	auto port = server.listen(0, "127.0.0.1");
+
+	ubyte[] reply;
+	server.handleAccept = (TcpConnection peer) {
+		peer.handleReadData = (Data data) { reply ~= data.toGC(); };
+		peer.send(Data(frames));
+	};
+
+	string received;
+	string disconnectReason;
+	DisconnectType disconnectType;
+	auto client = new TcpConnection;
+	client.handleConnect = () {
+		auto ws = new WebSocketAdapter(client, false, false, true,
+			1.minutes, 1.minutes, deflate, -1, false, false, limit);
+		ws.handleReadData = (Data data) {
+			assert(expectedMessage !is null, "Oversized message reached the application");
+			received = cast(string) data.toGC().idup;
+			ws.disconnect("Test complete");
+		};
+		ws.handleDisconnect = (string reason, DisconnectType type) {
+			disconnectReason = reason;
+			disconnectType = type;
+			server.close();
+		};
+	};
+	client.connect("127.0.0.1", port);
+
+	auto watchdog = setTimeout({
+		assert(false, "Timed out waiting for WebSocket message or Close");
+	}, 5.seconds);
+	watchdog.daemon = true;
+	scope(exit) if (watchdog.isWaiting()) watchdog.cancel();
+	socketManager.loop();
+
+	if (expectedMessage is null)
+	{
+		assert(reply == [0x88, 0x02, 0x03, 0xF1], "Expected an unmasked Close with status 1009");
+		assert(disconnectReason == "WebSocket message exceeds maxMessageSize", disconnectReason);
+		assert(disconnectType == DisconnectType.requested);
+	}
+	else
+	{
+		assert(disconnectReason == "Test complete", disconnectReason);
+		assert(received == expectedMessage);
+	}
+}
+
+debug(ae_unittest) unittest
+{
+	// Each fragment fits by itself. Their combined payload exceeds the limit.
+	testMessageSize(5, [0x02, 3, 'a', 'b', 'c', 0x80, 3, 'd', 'e', 'f']);
+}
+
+debug(ae_unittest) unittest
+{
+	testMessageSize(6, [0x02, 3, 'a', 'b', 'c', 0x80, 3, 'd', 'e', 'f'], "abcdef");
+}
+
+debug(ae_unittest) unittest
+{
+	// An extended length of 256 exceeds the limit without sending a payload.
+	testMessageSize(255, [0x82, 126, 0x01, 0x00]);
+}
+
+debug(ae_unittest) unittest
+{
+	// A 64-bit length of 2^32 exceeds the limit, even with no payload bytes.
+	testMessageSize(65535, [0x82, 127, 0, 0, 0, 1, 0, 0, 0, 0]);
 }
