@@ -21,6 +21,7 @@ import std.exception;
 import ae.sys.data;
 import ae.sys.dataset : DataVec, joinData;
 import ae.utils.array;
+import ae.utils.compression : CompressionOutputLimitException;
 
 /// Thrown on zlib errors.
 class ZlibException : Exception
@@ -107,6 +108,17 @@ struct ZlibProcess(bool COMPRESSING)
 		initialized_ = true;
 	}
 
+	static if (!COMPRESSING)
+	{
+		/// Limit the decoded bytes produced between flushes or resets.
+		/// After a limit exception, reset or discard the inflater.
+		void init(ZlibOptions options, size_t maxOutputSize)
+		{
+			init(options);
+			outputLimit = remainingOutput = maxOutputSize;
+		}
+	}
+
 	/// Process one chunk of data.
 	void processChunk(ref const Data chunk)
 	{
@@ -190,6 +202,8 @@ struct ZlibProcess(bool COMPRESSING)
 		zs.avail_out = 0;
 		currentChunk = Data.init;
 		outputChunks = DataVec.init;
+		static if (!COMPRESSING)
+			remainingOutput = outputLimit;
 	}
 
 	/// Process all input.
@@ -237,15 +251,32 @@ private:
 		size_t adjustSize(size_t sz) { return sz * 4 + 1; }
 	}
 
+	static if (!COMPRESSING)
+		size_t outputLimit = size_t.max, remainingOutput = size_t.max;
+
 	int processStep(int flushMode)
 	{
-		return processFunc(&zs, flushMode);
+		auto available = zs.avail_out;
+		auto result = processFunc(&zs, flushMode);
+		static if (!COMPRESSING)
+		{
+			if (outputLimit != size_t.max)
+			{
+				auto written = available - zs.avail_out;
+				if (written > remainingOutput)
+					throw new CompressionOutputLimitException;
+				remainingOutput -= written;
+			}
+		}
+		return result;
 	}
 
 	DataVec takeOutput()
 	{
 		saveChunk();
 		zs.avail_out = 0;
+		static if (!COMPRESSING)
+			remainingOutput = outputLimit;
 		return move(outputChunks);
 	}
 
@@ -276,8 +307,17 @@ private:
 	void allocChunk(size_t sz)
 	{
 		saveChunk();
-		currentChunk = Data(sz);
-		currentChunk.length = currentChunk.capacity;
+		import std.algorithm.comparison : min;
+
+		size_t capacity = size_t.max;
+		static if (!COMPRESSING)
+		{
+			// Allow one extra byte to distinguish exact fit from overflow.
+			if (outputLimit != size_t.max)
+				capacity = remainingOutput + 1;
+		}
+		currentChunk = Data(min(sz, capacity));
+		currentChunk.length = min(currentChunk.capacity, capacity);
 		zs.next_out  = cast(ubyte*)currentChunk.unsafeContents.ptr;
 		zs.avail_out = to!uint(currentChunk.length);
 	}
@@ -389,4 +429,21 @@ debug(ae_unittest) unittest
 	Data[2] input = [Data(prefix), Data(suffix)];
 	ubyte[21] expected;
 	assert(ZlibInflater.process(input[], ZlibOptions(-1, 15, ZlibMode.raw)).joinToGC == expected[]);
+}
+
+debug(ae_unittest) unittest
+{
+	enum limit = 4096;
+	auto original = Data(new ubyte[1024 * 1024]);
+	auto compressed = ZlibDeflater.process(original);
+	assert(compressed.length < limit);
+
+	ZlibInflater inflater;
+	inflater.init(ZlibOptions.init, limit);
+	assertThrown!CompressionOutputLimitException(inflater.processChunk(compressed));
+
+	inflater.reset();
+	auto exact = ZlibDeflater.process(original[0 .. limit]);
+	inflater.processChunk(exact);
+	assert(inflater.flush().joinData.length == limit);
 }

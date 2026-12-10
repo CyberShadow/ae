@@ -26,10 +26,16 @@ final class ZlibCompressionStream(bool compressing) : CompressionStream
 	private ZlibProcess!compressing process;
 
 	/// Initialize the stream with the given zlib options.
-	this(ZlibOptions options)
-	{
-		process.init(options);
-	}
+	static if (compressing)
+		this(ZlibOptions options)
+		{
+			process.init(options);
+		}
+	else
+		this(ZlibOptions options, size_t maxOutput = size_t.max)
+		{
+			process.init(options, maxOutput);
+		}
 
 	override void put(scope const(Data)[] input)
 	{
@@ -69,9 +75,9 @@ final class ZlibCompressionCodec : CompressionCodec
 		return new ZlibCompressionStream!true(ZlibOptions(level, 15, mode));
 	}
 
-	override CompressionStream decompressor()
+	override CompressionStream decompressor(size_t maxOutput = size_t.max)
 	{
-		return new ZlibCompressionStream!false(ZlibOptions(ZlibOptions.init.deflateLevel, 15, mode));
+		return new ZlibCompressionStream!false(ZlibOptions(ZlibOptions.init.deflateLevel, 15, mode), maxOutput);
 	}
 }
 
@@ -241,4 +247,24 @@ debug(ae_unittest) unittest
 		stream.put(encoded[]);
 		assert(stream.finish().joinToGC == original, format);
 	}
+}
+
+debug(ae_unittest) unittest
+{
+	import std.exception : assertThrown;
+	import ae.sys.dataset : joinToGC;
+
+	enum limit = 4096;
+	auto original = Data(new ubyte[1024 * 1024]);
+	auto encoded = compress("zlib", [original]);
+	assert(encoded.joinToGC.length < limit);
+
+	auto stream = compressionCodec("zlib").decompressor(limit);
+	scope(exit) destroy(stream);
+	assertThrown!CompressionOutputLimitException(stream.put(encoded[]));
+
+	stream.reset();
+	auto exact = compress("zlib", [original[0 .. limit]]);
+	stream.put(exact[]);
+	assert(stream.finish().joinToGC.length == limit);
 }

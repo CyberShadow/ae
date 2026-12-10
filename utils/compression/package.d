@@ -32,6 +32,12 @@ import ae.utils.registry;
 
 import std.exception : enforce;
 
+/// Thrown when a decompression stream exceeds its output limit.
+class CompressionOutputLimitException : Exception
+{
+	this() { super("Decompressed output exceeds the size limit"); } ///
+}
+
 /// A stateful compressor or decompressor.
 interface CompressionStream
 {
@@ -61,8 +67,11 @@ interface CompressionCodec
 	/// `level`: -1 for the implementation default, otherwise 0 (store) .. 9 (best).
 	CompressionStream compressor(int level);
 
-	/// Create a decompression stream.
-	CompressionStream decompressor();
+	/// Create a decompression stream with an output budget in bytes.
+	/// If output since the last syncFlush, finish or reset exceeds maxOutput,
+	/// put, syncFlush or finish throws CompressionOutputLimitException.
+	/// The stream must then be reset or discarded.
+	CompressionStream decompressor(size_t maxOutput = size_t.max);
 }
 
 /// The registry of implementations of compression format `format`
@@ -130,19 +139,38 @@ debug(ae_unittest) package(ae) final class TestCodec : CompressionCodec
 		return new Stream!true;
 	}
 
-	override CompressionStream decompressor()
+	override CompressionStream decompressor(size_t maxOutput)
 	{
-		return new Stream!false;
+		return new Stream!false(maxOutput);
 	}
 
 	private static final class Stream(bool compressing) : CompressionStream
 	{
 		private DataVec pending;
 
+		static if (!compressing)
+		{
+			private size_t maxOutput, pendingSize;
+
+			this(size_t maxOutput)
+			{
+				this.maxOutput = maxOutput;
+			}
+		}
+
 		override void put(scope const(Data)[] input)
 		{
 			foreach (ref chunk; input)
+			{
+				static if (!compressing)
+				{
+					pendingSize += chunk.length;
+					// Up to four trailing bytes may be framing, resolved by take().
+					if (pendingSize > 4 && pendingSize - 4 > maxOutput)
+						throw new CompressionOutputLimitException;
+				}
 				pending ~= Data(chunk.unsafeContents);
+			}
 		}
 
 		override DataVec syncFlush()
@@ -158,6 +186,8 @@ debug(ae_unittest) package(ae) final class TestCodec : CompressionCodec
 		override void reset()
 		{
 			pending = DataVec.init;
+			static if (!compressing)
+				pendingSize = 0;
 		}
 
 		private DataVec take(const(ubyte)[] trailer)
@@ -174,6 +204,8 @@ debug(ae_unittest) package(ae) final class TestCodec : CompressionCodec
 				auto bytes = pending.joinToGC;
 				enforce(bytes.length >= trailer.length && bytes[$ - trailer.length .. $] == trailer,
 					"Invalid test compression trailer");
+				if (bytes.length - trailer.length > maxOutput)
+					throw new CompressionOutputLimitException;
 				reset();
 				DataVec result;
 				result ~= Data(bytes[0 .. $ - trailer.length]);
