@@ -41,12 +41,12 @@ private struct PerMessageDeflateStreams
 {
 	CompressionStream deflater, inflater;
 
-	this(int compressionLevel)
+	this(int compressionLevel, size_t maxMessageSize = size_t.max)
 	{
 		auto codec = compressionCodec("raw-deflate");
 		deflater = codec.compressor(compressionLevel);
 		scope(failure) destroy(deflater);
-		inflater = codec.decompressor();
+		inflater = codec.decompressor(maxMessageSize);
 	}
 }
 
@@ -106,7 +106,7 @@ class WebSocketAdapter : ConnectionAdapter
 	)
 	{
 		this(next, useMask, requireMask, sendBinary, pingInterval, pongTimeout,
-			useDeflate ? PerMessageDeflateStreams(compressionLevel) : PerMessageDeflateStreams.init,
+			useDeflate ? PerMessageDeflateStreams(compressionLevel, maxMessageSize) : PerMessageDeflateStreams.init,
 			noDeflateContextTakeover, noInflateContextTakeover, maxMessageSize);
 	}
 
@@ -199,7 +199,7 @@ private:
 	DataVec outBuffer;
 	bool fragmentedMessageOpen;
 	size_t outBufferSize;
-	/// Largest accepted incoming message, in bytes.
+	/// Largest accepted incoming message, in bytes, both as received and after decompression.
 	size_t maxMessageSize;
 
 	/// Sends pings and enforces the pong time-out.
@@ -446,7 +446,14 @@ protected:
 							outBufferSize = 0;
 							if (messageCompressed_)
 							{
-								m = decompressMessage(m);
+								try
+									m = decompressMessage(m);
+								catch (CompressionOutputLimitException)
+								{
+									stop = true;
+									messageTooBig();
+									return;
+								}
 								messageCompressed_ = false;
 							}
 							super.onReadData(m);
@@ -1230,7 +1237,7 @@ debug(ae_unittest) unittest
 }
 
 debug(ae_unittest)
-private void testMessageSize(size_t limit, const(ubyte)[] frames, string expectedMessage = null, bool deflate = false)
+package(ae) void testMessageSize(size_t limit, const(ubyte)[] frames, string expectedMessage = null, bool deflate = false)
 {
 	import ae.net.asockets : TcpConnection, TcpServer, socketManager;
 	import ae.sys.timing : setTimeout;

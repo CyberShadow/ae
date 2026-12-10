@@ -358,3 +358,44 @@ debug(ae_unittest) unittest
 		"Compressed WebSocket message three",
 	]);
 }
+
+debug(ae_unittest) unittest
+{
+	import std.range : repeat;
+	import std.array : array;
+	import ae.net.http.websocket : testMessageSize;
+	import ae.sys.dataset : joinData;
+	import ae.utils.zlib : ZlibDeflater, ZlibMode, ZlibOptions;
+
+	ZlibDeflater deflater;
+	deflater.init(ZlibOptions(-1, 15, ZlibMode.raw));
+	auto original = Data('a'.repeat(256).array.asBytes);
+	deflater.processChunk(original);
+	auto payload = deflater.syncFlush().joinData.toGC();
+	payload = payload[0 .. $ - 4];
+	assert(payload.length < 126);
+
+	// RSV1 belongs to the empty initial fragment. FIN belongs to the empty last one.
+	ubyte[] frames = [0x42, 0, 0x00, 0, 0x00, cast(ubyte)payload.length];
+	testMessageSize(original.length, frames ~ payload ~ cast(ubyte[])[0x80, 0x00], cast(string)original.toGC, true);
+}
+
+debug(ae_unittest) unittest
+{
+	import ae.net.http.websocket : testMessageSize;
+	import ae.sys.dataset : joinData;
+	import ae.utils.zlib : ZlibDeflater, ZlibMode, ZlibOptions;
+
+	enum limit = 8 * 1024;
+	ZlibDeflater deflater;
+	deflater.init(ZlibOptions(-1, 15, ZlibMode.raw));
+	auto message = Data(new ubyte[3 * 1024 * 1024]);
+	deflater.processChunk(message);
+	auto payload = deflater.syncFlush().joinData.toGC();
+	payload = payload[0 .. $ - 4]; // Omit the sync flush marker for permessage-deflate.
+	assert(payload.length >= 126 && payload.length < limit);
+
+	// FIN | RSV1 | binary, followed by a 16-bit payload length.
+	ubyte[] header = [0xC2, 126, cast(ubyte)(payload.length >> 8), cast(ubyte)payload.length];
+	testMessageSize(limit, header ~ payload, null, true);
+}
