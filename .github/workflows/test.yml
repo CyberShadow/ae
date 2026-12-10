@@ -56,6 +56,9 @@ jobs:
 
       - run: dub test --debug=ae_unittest --arch=${{ matrix.arch }} :sys-net-test
 
+      # libz comes from Phobos on Windows, and from the system elsewhere
+      - run: dub test --debug=ae_unittest --arch=${{ matrix.arch }} :zlib
+
       - if: ${{ matrix.os == 'ubuntu-22.04' }}
         run: dub test --debug=ae_unittest --arch=${{ matrix.arch }} :sqlite
 
