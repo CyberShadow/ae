@@ -644,8 +644,8 @@ public:
 	{
 		if (compressionLevel < 0)
 			return;
-		auto acceptEncoding = requestHeaders.get("Accept-Encoding", null);
-		if (acceptEncoding && "Content-Encoding" !in headers && "Content-Length" !in headers)
+		auto acceptEncoding = requestHeaders.getAll("Accept-Encoding");
+		if (acceptEncoding.length && "Content-Encoding" !in headers && "Content-Length" !in headers)
 		{
 			auto contentType = headers.get("Content-Type", null);
 			if (contentType.startsWith("text/")
@@ -653,18 +653,17 @@ public:
 			 || contentType == "image/vnd.microsoft.icon"
 			 || contentType == "image/svg+xml")
 			{
-				auto supported = parseItemList(acceptEncoding) ~ ["*"];
-				foreach (method; supported)
+				WeightedElement[] supported;
+				try
+					supported = parseWeightedList(acceptEncoding);
+				catch (HeaderListException)
+					return;
+				supported.sort!((a, b) => a.q > b.q, SwapStrategy.stable);
+				foreach (item; supported)
 				{
-					if (method == "*")
-					{
-						if ("Content-Encoding" in headers)
-							headers.remove("Content-Encoding");
+					if (item.q == 0 || item.value == "*" || item.value.icmp("identity") == 0)
 						return;
-					}
-					if (method.icmp("identity") == 0)
-						continue;
-					auto coding = findHttpContentCoding(method);
+					auto coding = findHttpContentCoding(item.value);
 					if (coding && !compressionRegistry(coding.format).empty)
 					{
 						headers["Content-Encoding"] = coding.token;
@@ -673,7 +672,6 @@ public:
 						return;
 					}
 				}
-				assert(0);
 			}
 		}
 	}
@@ -841,6 +839,46 @@ debug(ae_unittest) unittest
 
 	assert("Content-Encoding" !in response.headers);
 	assert(response.data.joinToGC == original.asBytes);
+}
+
+debug(ae_unittest) unittest
+{
+	auto isolation = CompressionRegistryOverride(true);
+	compressionRegistry("gzip").register("test", () => new TestCodec);
+
+	enum original = "A response with a test compression codec.";
+	foreach (accepted; ["gzip;q=0", "gzip;q=0.5, identity", "gzip;q=x"])
+	{
+		auto response = new HttpResponse;
+		response.headers["Content-Type"] = "text/plain";
+		response.data ~= Data(original.asBytes);
+		Headers requestHeaders;
+		requestHeaders.add("Accept-Encoding", accepted);
+
+		response.optimizeData(requestHeaders);
+
+		assert("Content-Encoding" !in response.headers, "Expected identity for " ~ accepted);
+		assert(response.data.joinToGC == original.asBytes, "Expected an unchanged body for " ~ accepted);
+	}
+}
+
+debug(ae_unittest) unittest
+{
+	auto isolation = CompressionRegistryOverride(true);
+	compressionRegistry("gzip").register("test", () => new TestCodec);
+
+	auto response = new HttpResponse;
+	response.headers["Content-Type"] = "text/plain";
+	enum original = "A response with a test compression codec.";
+	response.data ~= Data(original.asBytes);
+	Headers requestHeaders;
+	requestHeaders.add("Accept-Encoding", "identity;q=0.1");
+	requestHeaders.add("Accept-Encoding", "gzip");
+
+	response.optimizeData(requestHeaders);
+
+	assert(response.headers.get("Content-Encoding", null) == "gzip",
+		"Expected gzip from the second Accept-Encoding field line to outrank identity");
 }
 
 debug(ae_unittest) unittest
