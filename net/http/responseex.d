@@ -15,10 +15,11 @@
 module ae.net.http.responseex;
 
 import std.algorithm.mutation : move;
-import std.algorithm.searching : skipOver, findSplit;
+import std.algorithm.searching : countUntil, skipOver, findSplit;
 import std.base64;
 import std.exception;
 import std.string;
+import std.typecons : Tuple;
 import std.conv;
 import std.file;
 import std.path;
@@ -329,19 +330,52 @@ public:
 	{
 		if (request is null)
 			return false;
-		auto accept = request.headers.get("Accept", null);
-		if (!accept)
+		WeightedElement[] ranges;
+		try
+			ranges = parseWeightedList(request.headers.getAll("Accept"));
+		catch (HeaderListException)
 			return false;
-		auto items = parseItemList(accept);
-		foreach (item; items)
+
+		auto html = matchMediaRange(ranges, "text", "html");
+		auto plain = matchMediaRange(ranges, "text", "plain");
+		return html.q > plain.q || (html.q == plain.q && html.q > 0 && html.index < plain.index);
+	}
+
+	private static Tuple!(ushort, "q", size_t, "index")
+	matchMediaRange(const(WeightedElement)[] ranges, string type, string subtype)
+	{
+		typeof(return) result;
+		int bestSpecificity;
+		foreach (index, range; ranges)
 		{
-			// First match wins (items are sorted by quality)
-			if (item == "text/html")
-				return true;
-			if (item == "text/plain" || item == "text/*" || item == "*/*")
-				return false;
+			if (range.parameters.length)
+				continue;
+
+			int specificity;
+			if (range.value == "*/*")
+				specificity = 1;
+			else
+			{
+				auto slash = (cast(const(ubyte)[]) range.value).countUntil(cast(ubyte) '/');
+				if (slash < 0 || CIAsciiString(range.value[0 .. slash]) != CIAsciiString(type))
+					continue;
+				auto rangeSubtype = range.value[slash + 1 .. $];
+				if (rangeSubtype == "*")
+					specificity = 2;
+				else if (CIAsciiString(rangeSubtype) == CIAsciiString(subtype))
+					specificity = 3;
+				else
+					continue;
+			}
+
+			if (specificity > bestSpecificity)
+			{
+				bestSpecificity = specificity;
+				result.q = range.q;
+				result.index = index;
+			}
 		}
-		return false;
+		return result;
 	}
 
 	/// Set a `"Refresh"` header requesting a refresh after the given
@@ -525,4 +559,25 @@ debug(ae_unittest) unittest
 	reqTextWildcard.headers["Accept"] = "text/*";
 	response.writeError(reqTextWildcard, HttpStatusCode.NotFound);
 	assert(response.headers["Content-Type"] == "text/plain; charset=utf-8");
+}
+
+debug(ae_unittest) unittest
+{
+	foreach (accept, contentType; [
+		"*/*, text/plain;q=0": "text/html",
+		"text/html;q=0, */*": "text/plain",
+		"text/*;q=0.5, text/html": "text/html",
+		"text/html, text/plain": "text/html",
+		"text/html;q=x": "text/plain",
+	])
+	{
+		auto request = new HttpRequest;
+		request.headers["Accept"] = accept;
+		auto response = new HttpResponseEx;
+
+		response.writeError(request, HttpStatusCode.NotFound);
+
+		assert(response.headers["Content-Type"] == contentType ~ "; charset=utf-8",
+			"Expected " ~ contentType ~ " for Accept " ~ accept);
+	}
 }
