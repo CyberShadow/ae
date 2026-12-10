@@ -266,41 +266,208 @@ struct TokenHeader
 	string[string] properties; /// Parameters by lower-case name. Duplicates resolved by the producing function.
 }
 
-/// Decodes headers of the form `"main-value; param1=value1; param2=value2"`.
-TokenHeader decodeTokenHeader(string s)
+private struct MailHeaderScanner
 {
-	string take(char until)
+	string rest;
+
+	static bool isFws(char c) nothrow
 	{
-		string result;
-		auto p = s.indexOf(until);
-		if (p < 0)
-			result = s,
-			s = null;
-		else
-			result = s[0..p],
-			s = asciiStrip(s[p+1..$]);
-		return result;
+		return c == ' ' || c == '\t' || isLineBreak(c);
 	}
 
-	TokenHeader result;
-	result.value = take(';');
-
-	while (s.length)
+	static bool isLineBreak(char c) nothrow
 	{
-		string name = take('=').toLower();
-		string value;
-		if (s.length && s[0] == '"')
+		return c == '\r' || c == '\n';
+	}
+
+	void skipComment() nothrow
+	{
+		size_t depth = 1;
+		rest = rest[1..$];
+		while (rest.length && depth)
 		{
-			s = s[1..$];
-			value = take('"');
-			take(';');
+			char c = rest[0];
+			rest = rest[1..$];
+			switch (c)
+			{
+				case '(':
+					depth++;
+					break;
+				case ')':
+					depth--;
+					break;
+				case '\\':
+					if (rest.length)
+						rest = rest[1..$];
+					break;
+				default:
+					break;
+			}
 		}
-		else
-			value = take(';');
-		result.properties[name] = value;
+	}
+
+	void skipCfws() nothrow
+	{
+		while (rest.length)
+		{
+			if (isFws(rest[0]))
+				rest = rest[1..$];
+			else if (rest[0] == '(')
+				skipComment();
+			else
+				break;
+		}
+	}
+
+	string takeQuoted(bool decode) nothrow
+	{
+		string value = decode ? null : `"`;
+		rest = rest[1..$];
+		while (rest.length)
+		{
+			char c = rest[0];
+			rest = rest[1..$];
+			if (c == '"')
+			{
+				if (!decode)
+					value ~= c;
+				break;
+			}
+			if (c == '\\' && rest.length)
+			{
+				if (!decode)
+					value ~= c;
+				c = rest[0];
+				rest = rest[1..$];
+			}
+			else if (isLineBreak(c))
+				continue;
+			value ~= c;
+		}
+		return value;
+	}
+
+	// Collect unfolded text without comments up to a delimiter outside quotes.
+	string take(char extraDelimiter = ';')() nothrow
+	{
+		string value;
+		auto start = rest;
+		while (rest.length && rest[0] != ';' && rest[0] != extraDelimiter)
+		{
+			char c = rest[0];
+			if (c == '(' || c == '"' || isLineBreak(c))
+			{
+				value ~= start[0..start.length - rest.length];
+				if (c == '(')
+					skipComment();
+				else if (c == '"')
+					value ~= takeQuoted(false);
+				else
+					rest = rest[1..$];
+				start = rest;
+			}
+			else
+				rest = rest[1..$];
+		}
+		return value ~ start[0..start.length - rest.length];
+	}
+
+	static string stripFws(string s) nothrow
+	{
+		string result;
+		foreach (char c; s)
+			if (!isFws(c))
+				result ~= c;
+		return result;
+	}
+}
+
+/// Parse mail parameters per RFC 2045, RFC 2183 and RFC 5322.
+/// Comments may nest and quoted-pairs escape the next byte. Unclosed quotes
+/// and comments end at end of input.
+///
+/// The leading value preserves case.
+/// Comments and folding whitespace are removed from the leading value and
+/// parameter names. Empty names are ignored, bare names have an empty value,
+/// and the first occurrence of a lower-cased name wins.
+///
+/// After a quoted value, text up to the next parameter is ignored. Unquoted
+/// values run to the next separator, with comments and edge whitespace
+/// removed. Values retain internal spaces and tabs. Unfolding removes only
+/// unescaped CR and LF.
+///
+/// For HTTP Content-Type, use $(LREF extractMimeType).
+TokenHeader decodeTokenHeader(string s)
+{
+	auto scanner = MailHeaderScanner(s);
+	TokenHeader result;
+	result.value = MailHeaderScanner.stripFws(scanner.take!());
+
+	while (scanner.rest.length)
+	{
+		scanner.rest = scanner.rest[1..$];
+		auto rawName = scanner.take!'='();
+		string name;
+		foreach (char c; rawName)
+			if (!MailHeaderScanner.isFws(c))
+				name ~= std.ascii.toLower(c);
+
+		string value;
+		if (scanner.rest.length && scanner.rest[0] == '=')
+		{
+			scanner.rest = scanner.rest[1..$];
+			scanner.skipCfws();
+			if (scanner.rest.length && scanner.rest[0] == '"')
+			{
+				value = scanner.takeQuoted(true);
+				scanner.take!();
+			}
+			else
+			{
+				value = scanner.take!();
+				while (value.length && (value[$-1] == ' ' || value[$-1] == '\t'))
+					value = value[0..$-1];
+			}
+		}
+
+		if (name.length && name !in result.properties)
+			result.properties[name] = value;
 	}
 
 	return result;
+}
+
+debug(ae_unittest) unittest
+{
+	struct Case
+	{
+		string field, value;
+		string[string] properties;
+	}
+
+	foreach (test; [
+		Case(`text/plain ; charset = "a\"b;c"`, "text/plain", ["charset": `a"b;c`]),
+		Case("text/plain; charset=us-ascii (Plain text)", "text/plain", ["charset": "us-ascii"]),
+		Case("attachment; filename=my file.txt", "attachment", ["filename": "my file.txt"]),
+		Case("attachment; filename=\"long\r\n name.txt\"", "attachment", ["filename": "long name.txt"]),
+		Case("attachment; filename=long\r\n name.txt", "attachment", ["filename": "long name.txt"]),
+		Case("attachment; filename=\"a\\\rb\"", "attachment", ["filename": "a\rb"]),
+		Case("attachment; filename=\"a\\\nb\"", "attachment", ["filename": "a\nb"]),
+		Case(`attachment; filename="unterminated`, "attachment", ["filename": "unterminated"]),
+		Case("a; x=1; X=2", "a", ["x": "1"]),
+		Case("a; (c;omment) b=2", "a", ["b": "2"]),
+		Case("a; flag", "a", ["flag": ""]),
+		Case("text (comment) / plain", "text/plain", null),
+		Case("TeXt\r\n\t/ Plain", "TeXt/Plain", null),
+		Case(`a; (outer(inner\);still inner)=;outer) B=2`, "a", ["b": "2"]),
+		Case(`a; x="value" ignored; y=2`, "a", ["x": "value", "y": "2"]),
+		Case("a; (empty)=ignored; x=1 (unterminated; y=2", "a", ["x": "1"]),
+		Case("a; x=\xFF", "a", ["x": "\xFF"]),
+	])
+	{
+		auto header = decodeTokenHeader(test.field);
+		assert(header.value == test.value && header.properties == test.properties, test.field);
+	}
 }
 
 /// Thrown when a header field value does not match the list grammar

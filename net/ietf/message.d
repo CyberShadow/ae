@@ -569,6 +569,13 @@ class Rfc850Message
 
 debug(ae_unittest) unittest
 {
+	auto post = new Rfc850Message("Content-Type: text/plain ; charset=koi8-r\n\n" ~
+		"\xF0\xD2\xC9\xD7\xC5\xD4");
+	assert(post.content == "Привет");
+}
+
+debug(ae_unittest) unittest
+{
 	auto post = new Rfc850Message("From: msonke at example.org (=?ISO-8859-1?Q?S=F6nke_Martin?=)\n\nText");
 	assert(post.author == "Sönke Martin");
 	assert(post.authorEmail == "msonke@example.org");
