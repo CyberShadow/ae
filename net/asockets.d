@@ -52,8 +52,6 @@ private int lastSocketErrorCode() nothrow @nogc
 debug(ASOCKETS) import std.stdio : stderr;
 debug(PRINTDATA) import std.stdio : stderr;
 debug(PRINTDATA) import ae.utils.text : hexDump;
-debug(ASOCKETS_DEBUG_SHUTDOWN) import ae.utils.exception : captureStackTrace, printCapturedStackTrace, TraceInfo;
-debug(ASOCKETS_DEBUG_IDLE) import ae.utils.exception : captureStackTrace, printCapturedStackTrace, TraceInfo;
 private import std.conv : to;
 
 
@@ -4048,11 +4046,15 @@ private struct IdleHandler
 private debug (ASOCKETS_DEBUG_SHUTDOWN)
 {
 	import ae.utils.exception : captureStackTrace, printCapturedStackTrace, TraceInfo;
+	import std.process : environment;
+	import ae.utils.time.parsedur : parseDuration;
 	enum haveEventLoopDebug = true;
 }
 else debug (ASOCKETS_DEBUG_IDLE)
 {
 	import ae.utils.exception : captureStackTrace, printCapturedStackTrace, TraceInfo;
+	import std.process : environment;
+	import ae.utils.time.parsedur : parseDuration;
 	enum haveEventLoopDebug = true;
 }
 else
@@ -4216,9 +4218,6 @@ static if (haveEventLoopDebug)
 // when the application doesn't shut down cleanly after a shutdown was requested.
 private debug (ASOCKETS_DEBUG_SHUTDOWN)
 {
-	import std.process : environment;
-	import ae.utils.time.parsedur : parseDuration;
-
 	struct ShutdownDebugger
 	{
 	static:
@@ -4280,8 +4279,6 @@ private debug (ASOCKETS_DEBUG_SHUTDOWN)
 // (no socket events or idle handlers) for too long, then aborts.
 private debug (ASOCKETS_DEBUG_IDLE)
 {
-	import std.process : environment;
-	import ae.utils.time.parsedur : parseDuration;
 	import core.stdc.stdlib : abort;
 
 	struct IdleDebugger
