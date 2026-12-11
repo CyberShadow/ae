@@ -1557,7 +1557,9 @@ debug(AE_DEBUG_DATA_LEAK)
 		liveAllocations[mem] = captureStackTrace();
 	}
 
-	private void untrackAllocation(Memory mem) nothrow @nogc
+	// Not @nogc: removal may shrink (reallocate) the AA.
+	// The call site in the @nogc Memory destructor is exempt by virtue of being a debug statement.
+	private void untrackAllocation(Memory mem) nothrow
 	{
 		liveAllocations.remove(mem);
 	}
