@@ -68,7 +68,8 @@ private:
 			{
 				// std.allocator does not have opportunistic extend
 				import core.memory : GC;
-				extended = GC.extend(start, newSize * T.sizeof, newSize * 2 * T.sizeof) / T.sizeof;
+				extended = GC.extend(start, (newSize - capacity) * T.sizeof,
+					(newSize * 2 - capacity) * T.sizeof) / T.sizeof;
 			}
 			else
 			{
