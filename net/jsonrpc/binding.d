@@ -28,6 +28,7 @@ import std.typecons : Nullable;
 import ae.net.asockets : IConnection;
 import ae.net.jsonrpc.codec;
 import ae.utils.serialization.json;
+import ae.utils.serialization.serialization : extrasIndex;
 import ae.utils.serialization.store : SerializedObject;
 import ae.utils.jsonrpc;
 import ae.utils.meta : hasAttribute, getAttribute;
@@ -277,18 +278,31 @@ private template isCallableMember(I, string memberName)
 		enum isCallableMember = false;
 }
 
-/// Validate at compile time that an @RPCFlatten struct has no NonSerialized or JSONExtras fields.
+/// Validate at compile time that an @RPCFlatten struct has no NonSerialized or extras fields.
 private template validateRpcFlatten(S)
 {
+	static assert(extrasIndex!S < 0,
+		"@RPCFlatten struct " ~ S.stringof ~ " must not have an extras field");
 	static foreach (i; 0 .. S.tupleof.length)
 	{
 		static assert(!__traits(hasMember, S, __traits(identifier, S.tupleof[i]) ~ "_nonSerialized"),
 			"@RPCFlatten struct " ~ S.stringof ~ " must not have NonSerialized field '"
 			~ __traits(identifier, S.tupleof[i]) ~ "'");
-		static assert(!is(typeof(S.tupleof[i]) == JSONExtras),
-			"@RPCFlatten struct " ~ S.stringof ~ " must not have JSONExtras field");
 	}
 	enum validateRpcFlatten = true;
+}
+
+debug(ae_unittest) unittest
+{
+	import ae.utils.json : LegacyJSONExtras = JSONExtras;
+
+	static struct Plain { int value; }
+	static struct TypedExtras { int value; JSONExtrasOf!(const char) extras; }
+	static struct LegacyExtras { int value; LegacyJSONExtras extras; }
+
+	static assert(validateRpcFlatten!Plain);
+	static assert(!__traits(compiles, validateRpcFlatten!TypedExtras));
+	static assert(!__traits(compiles, validateRpcFlatten!LegacyExtras));
 }
 
 /// Serialize a struct's fields as a flat array SerializedObject (one element per field).

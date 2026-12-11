@@ -48,11 +48,13 @@ alias JSONRequired = Required;
 /// Alias for `IgnoreUnknown` (backwards compat with ae.utils.json.JSONPartial).
 alias JSONPartial = IgnoreUnknown;
 
-/// Raw JSON passthrough type for backwards compatibility.
-/// New code should use `SerializedObject` instead.
-struct JSONFragment
+/// Raw JSON whose character type determines whether re-parsing may retain slices.
+/// Immutable input may be aliased when the destination permits it; retained
+/// mutable or const input is copied. Use `const(char)[]` at ingress and
+/// `JSONFragmentOf!(const char)` fields to also copy text retained on re-parsing.
+struct JSONFragmentOf(C)
 {
-	string json; ///
+	C[] json; ///
 	bool opCast(T)() const if (is(T == bool)) { return !!json; } ///
 
 	enum isSerializationSource = true;
@@ -60,16 +62,13 @@ struct JSONFragment
 
 	void read(Sink)(Sink sink)
 	{
-		auto parser = JsonParser!(immutable(char))(json, 0);
+		auto parser = JsonParser!C(json, 0);
 		parser.read(sink);
 	}
 
-	void putRawJson(C)(C[] raw)
+	void putRawJson(D)(D[] raw)
 	{
-		static if (is(C == immutable(char)))
-			json = raw;
-		else
-			json = to!string(raw);
+		json = retainText!(C[])(raw);
 	}
 
 	void handle(V)(V v)
@@ -78,19 +77,27 @@ struct JSONFragment
 		temp.handle(v);
 		JsonWriter!StringBuilder writer;
 		temp.read(&writer);
-		json = writer.finish();
+		putRawJson(writer.finish());
 	}
 }
+
+/// Raw JSON fragment with immutable characters.
+alias JSONFragment = JSONFragmentOf!(immutable(char));
 
 /// Type for a field that collects unknown fields during deserialization.
 /// During deserialization, any JSON key not matching another struct field is stored here.
 /// During serialization, each entry in the map is emitted as a top-level key-value pair.
-struct JSONExtras
+/// Values follow the retention rules of `JSONFragmentOf!C`. Use
+/// `JSONExtrasOf!(const char)` to copy text retained on re-parsing.
+struct JSONExtrasOf(C)
 {
-	JSONFragment[string] _data;
+	JSONFragmentOf!C[string] _data;
 
 	alias _data this;
 }
+
+/// Extras with immutable JSON fragments.
+alias JSONExtras = JSONExtrasOf!(immutable(char));
 
 /**
  * A template that designates fields which should not be serialized.
@@ -1294,15 +1301,8 @@ string toPrettyJson(T)(auto ref T v)
 // JSON-specific transforms (toJSON / fromJSON hooks)
 // ---------------------------------------------------------------------------
 
-/// Detect JSONFragment-like types (raw JSON passthrough).
-private template isJSONFragment(T)
-{
-	static if (is(T == struct) && __traits(hasMember, T, "json") &&
-		is(typeof(T.init.json) : const(char)[]))
-		enum isJSONFragment = __traits(identifier, T) == "JSONFragment";
-	else
-		enum isJSONFragment = false;
-}
+/// Detect raw JSON fragment types.
+private enum isJSONFragment(T) = is(T == JSONFragmentOf!C, C);
 
 /// Serialization transform: detects `toJSON` on user types and JSONFragment.
 ///
@@ -1321,7 +1321,7 @@ template JsonSerializeTransform(alias read, T)
 				sink.putRawJson(v.json);
 			else
 			{
-				auto parser = JsonParser!(immutable(char))(v.json, 0);
+				auto parser = JsonParser!(typeof(v.json[0]))(v.json, 0);
 				parser.read(sink);
 			}
 		}
@@ -1370,37 +1370,14 @@ template JsonDeserializeTransform(T)
 	{
 		enum hasTransform = true;
 
-		alias SO = SerializedObject!(immutable(char));
-
 		static auto makeSink(T* p)
 		{
 			static struct FragmentSink
 			{
 				T* target;
 
-				// Fast path: source slice handed directly to the JSONFragment's
-				// .json field. Used by JsonParser when it detects this method.
-				// For immutable input the slice is stored as-is (zero-copy);
-				// for mutable inputs `to!string` performs the necessary idup.
-				void putRawJson(C)(C[] raw)
-				{
-					static if (is(C == immutable(char)))
-						target.json = raw;
-					else
-						target.json = to!string(raw);
-				}
-
-				// Fallback path: capture protocol events into SO and re-stringify.
-				// Used when the source is not a JsonParser (e.g., SO.read driving
-				// the standard deserializer).
-				void handle(V)(V v)
-				{
-					SO temp;
-					temp.handle(v);
-					JsonWriter!StringBuilder writer;
-					temp.read(&writer);
-					target.json = writer.finish();
-				}
+				void putRawJson(C)(C[] raw) { target.putRawJson(raw); }
+				void handle(V)(V v) { target.handle(v); }
 			}
 
 			return FragmentSink(p);
@@ -2227,6 +2204,129 @@ debug(ae_unittest) unittest
 	auto frag = jsonParse!JSONFragment(src);
 	assert(frag.json == src);
 	assert(frag.json.ptr == src.ptr);     // zero-copy
+}
+
+debug(ae_unittest) unittest
+{
+	import core.memory : GC;
+	import std.meta : AliasSeq;
+
+	static struct S(C) { JSONFragmentOf!C fragment; }
+
+	auto input = `{"fragment":{"id":"hello"}}`.idup;
+	auto inputBlock = GC.addrOf(input.ptr);
+	assert(inputBlock !is null);
+	const(char)[] constInput = input;
+	auto mutableInput = input.dup;
+
+	foreach (C; AliasSeq!(immutable(char), const(char), char))
+	{
+		auto immutableFragment = jsonParse!(S!C)(input).fragment;
+		auto constFragment = jsonParse!(S!C)(constInput).fragment;
+		auto mutableFragment = jsonParse!(S!C)(mutableInput).fragment;
+		assert(immutableFragment.json == `{"id":"hello"}`);
+		assert(constFragment == immutableFragment);
+		assert(mutableFragment == immutableFragment);
+		assert((GC.addrOf(immutableFragment.json.ptr) is inputBlock) == !is(C == char));
+		assert(GC.addrOf(constFragment.json.ptr) !is inputBlock);
+		assert(GC.addrOf(mutableFragment.json.ptr) !is GC.addrOf(mutableInput.ptr));
+	}
+}
+
+debug(ae_unittest) unittest
+{
+	import core.memory : GC;
+	import std.meta : AliasSeq;
+
+	static struct Payload { string id; string[string] aa; }
+	alias SO = SerializedObject!(immutable(char));
+
+	auto input = `  {"id":"hello","aa":{"key":"value"}}  `.idup;
+	auto immutableFragment = jsonParse!JSONFragment(input);
+	auto immutablePayload = jsonParse!Payload(immutableFragment.json);
+	assert(immutablePayload.id == "hello");
+	assert(GC.addrOf(immutablePayload.id.ptr) is GC.addrOf(immutableFragment.json.ptr));
+
+	const(char)[] constInput = input;
+	foreach (C; AliasSeq!(const(char), char))
+	{
+		auto fragment = jsonParse!(JSONFragmentOf!C)(constInput);
+		auto fragmentBlock = GC.addrOf(fragment.json.ptr);
+		assert(fragmentBlock !is null);
+
+		auto parsed = jsonParse!Payload(fragment.json);
+		auto tree = jsonParse!SO(fragment.json);
+		auto treePayload = tree.deserializeTo!Payload;
+		Payload readPayload;
+		fragment.read(deserializer(&readPayload));
+
+		foreach (payload; [parsed, treePayload, readPayload])
+		{
+			assert(payload.id == "hello");
+			assert(payload.aa == ["key": "value"]);
+			assert(GC.addrOf(payload.id.ptr) !is fragmentBlock);
+			assert(GC.addrOf(payload.aa.keys[0].ptr) !is fragmentBlock);
+			assert(GC.addrOf(payload.aa["key"].ptr) !is fragmentBlock);
+		}
+	}
+}
+
+debug(ae_unittest) unittest
+{
+	import core.memory : GC;
+
+	static struct S { JSONExtrasOf!(const char) extras; }
+
+	const(char)[] input = `{"unknown":"hello"}`.dup;
+	auto inputBlock = GC.addrOf(input.ptr);
+	assert(inputBlock !is null);
+
+	auto parsed = jsonParse!S(input);
+	assert(parsed.extras.length == 1);
+	auto fragment = parsed.extras["unknown"];
+	assert(fragment.json == `"hello"`);
+	assert(GC.addrOf(parsed.extras.keys[0].ptr) !is inputBlock);
+	auto fragmentBlock = GC.addrOf(fragment.json.ptr);
+	assert(fragmentBlock !is null && fragmentBlock !is inputBlock);
+
+	auto value = jsonParse!string(fragment.json);
+	assert(value == "hello");
+	assert(GC.addrOf(value.ptr) !is fragmentBlock);
+}
+
+debug(ae_unittest) unittest
+{
+	import std.meta : AliasSeq;
+
+	static struct S(C)
+	{
+		JSONFragmentOf!C fragment;
+		JSONExtrasOf!C extras;
+	}
+
+	enum input = `{"fragment":{ "n" : 42 },"extra":[ true,  false ]}`;
+	foreach (C; AliasSeq!(const(char), char))
+	{
+		auto parsed = jsonParse!(S!C)(input);
+		assert(toJson(parsed) == input);
+	}
+}
+
+debug(ae_unittest) unittest
+{
+	import std.meta : AliasSeq;
+
+	foreach (C; AliasSeq!(immutable(char), const(char)))
+	{
+		static struct S { @Optional JSONFragmentOf!C fragment; }
+
+		auto absent = jsonParse!S(`{}`).fragment;
+		auto emptyString = jsonParse!S(`{"fragment":""}`).fragment;
+		auto nullValue = jsonParse!S(`{"fragment":null}`).fragment;
+		assert(absent.json is null && !absent);
+		assert(emptyString.json == `""` && cast(bool) emptyString);
+		assert(nullValue.json == `null` && cast(bool) nullValue);
+	}
 }
 
 debug(ae_unittest) unittest

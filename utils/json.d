@@ -1092,7 +1092,7 @@ debug(ae_unittest) unittest
 
 // ************************************************************************
 
-public import ae.utils.serialization.json : JSONFragment;
+public import ae.utils.serialization.json : JSONFragment, JSONFragmentOf, JSONExtrasOf;
 
 debug(ae_unittest) unittest
 {
@@ -1171,6 +1171,23 @@ debug(ae_unittest) unittest
 	JSONFragment[] arr = [JSONFragment(`1`), JSONFragment(`true`), JSONFragment(`"foo"`), JSONFragment(`[55]`)];
 	assert(arr.toJson == `[1,true,"foo",[55]]`);
 	assert(arr.toJson.jsonParse!(JSONFragment[]) == arr);
+}
+
+debug(ae_unittest) unittest
+{
+	import std.meta : AliasSeq;
+	import ae.utils.json : JSONFragmentOf;
+
+	enum input = `[1,true,"foo",[ 55 ]]`;
+	foreach (C; AliasSeq!(const(char), char))
+	{
+		alias Fragment = JSONFragmentOf!C;
+		auto fragments = input.jsonParse!(Fragment[]);
+		assert(fragments.length == 4);
+		assert(fragments[2].json == `"foo"`);
+		assert(fragments.toJson == input);
+		assert(fragments.toJson.jsonParse!(Fragment[]) == fragments);
+	}
 }
 
 // ************************************************************************
