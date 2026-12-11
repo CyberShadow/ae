@@ -434,15 +434,6 @@ debug(ae_unittest) unittest
 		[`\uDC00"`, "Unexpected low surrogate"],
 		[`\uD800\u0041"`, "Expected low surrogate"],
 	];
-	string[] corpus = [
-		`"`, `\"\/\\\b\f\n\r\t"`, `\u0041\u0000\u00e9"`,
-		`line\n\"quote\" \uD83E\uDD40"`,
-		"é\x7F" ~ `a\u00e9\uD83D\uDE00\"b"tail`,
-	];
-	foreach (ref row; errors)
-		corpus ~= row[0];
-	foreach (unit; 0 .. 0x20)
-		corpus ~= "x" ~ cast(char) unit ~ "\"";
 
 	foreach (C; AliasSeq!(char, wchar, dchar))
 	{{
@@ -464,6 +455,11 @@ debug(ae_unittest) unittest
 					throw e;
 				}
 			}());
+			auto input = cast(C) '"' ~ body;
+			auto reader = JsonParser!(const C)(input, 1);
+			assertThrown!Exception(reader.readWholeString());
+			auto skipper = JsonParser!(const C)(input);
+			assertThrown!Exception(skipper.skipValue());
 		}
 
 		foreach (ref row; errors)
@@ -480,47 +476,42 @@ debug(ae_unittest) unittest
 		assertThrown!Exception(deferred.popFront());
 		deferred = Decoder(`x\q"`.to!S);
 		assertThrown!Exception(deferred.skipRest());
+	}}
+}
 
-		foreach (body; corpus)
+debug(ae_unittest) unittest
+{
+	import std.meta : AliasSeq;
+
+	foreach (C; AliasSeq!(char, wchar, dchar))
+	{{
+		alias S = immutable(C)[];
+		alias Parser = JsonParser!(immutable C);
+		foreach (row; [
+			["", ""],
+			["é\x7F", "é\x7F"],
+			[`\"\/\\\b\f\n\r\t`, "\"/\\\b\f\n\r\t"],
+			[`\u0041\u0000\u00e9`, "A\0é"],
+			["é" ~ `line\n\"quote\" \uD83E\uDD80`, "éline\n\"quote\" 🦀"],
+		])
 		{
-			auto full = ("\"" ~ body).to!S;
-			foreach (end; 1 .. full.length + 1)
+			auto token = ('"' ~ row[0] ~ '"').to!S;
+			auto input = token ~ "tail".to!S;
+			auto parser = Parser(input, 1);
+			assert(parser.readWholeString() == row[1].to!S);
+			assert(parser.p == token.length);
+
+			auto skipper = Parser(input);
+			skipper.skipValue();
+			assert(skipper.p == token.length);
+
+			foreach (end; 1 .. token.length)
 			{
-				auto input = full[0 .. end];
-				auto parser = JsonParser!(immutable C)(input[1 .. $]);
-				S expected;
-				bool parsed;
-				try
-				{
-					expected = parser.readWholeString();
-					parsed = true;
-				}
-				catch (Exception) {}
-
-				C[] result;
-				size_t offset;
-				bool decoded;
-				try
-				{
-					auto decoder = Decoder(input[1 .. $]);
-					for (; !decoder.empty; decoder.popFront())
-						result ~= decoder.front;
-					offset = decoder.end;
-					decoded = true;
-				}
-				catch (Exception) {}
-				assert(decoded == parsed, body);
-				if (decoded)
-				{
-					assert(result == expected, body);
-					assert(offset == parser.p, body);
-				}
-
-				auto skipper = JsonParser!(immutable C)(input);
-				if (decoded)
-					skipper.skipValue();
-				else
-					assertThrown!Exception(skipper.skipValue(), body);
+				auto prefix = input[0 .. end];
+				auto reader = Parser(prefix, 1);
+				assertThrown!Exception(reader.readWholeString());
+				skipper = Parser(prefix);
+				assertThrown!Exception(skipper.skipValue());
 			}
 		}
 	}}
@@ -851,7 +842,8 @@ struct JsonParser(C = immutable(char), JsonOptions options = JsonOptions.init)
 		auto start = mark();
 		while (true)
 		{
-			C c = peek();
+			enforce(p < s.length, "Unterminated JSON string");
+			C c = s[p];
 			if (c == '"')
 			{
 				// No escapes -- return slice directly (zero allocation)
@@ -873,81 +865,22 @@ struct JsonParser(C = immutable(char), JsonOptions options = JsonOptions.init)
 			}
 		}
 
-		// Slow path: build with escape processing
 		static if (decode)
 		{
 			C[] buf;
 			buf ~= slice(start, mark());
 		}
 
-		while (true)
-		{
-			C c = peek();
-			if (c == '"')
-			{
-				skip();
-				static if (decode) return buf;
-				else return true;
-			}
-			else if (c == '\\')
-			{
-				skip();
-				switch (next())
-				{
-				case '"':  static if (decode) buf ~= '"'; break;
-				case '/':  static if (decode) buf ~= '/'; break;
-				case '\\': static if (decode) buf ~= '\\'; break;
-				case 'b':  static if (decode) buf ~= '\b'; break;
-				case 'f':  static if (decode) buf ~= '\f'; break;
-				case 'n':  static if (decode) buf ~= '\n'; break;
-				case 'r':  static if (decode) buf ~= '\r'; break;
-				case 't':  static if (decode) buf ~= '\t'; break;
-				case 'u':
-				{
-					auto d = cast(dchar) fromHex!ushort(readN(4));
-					if (d >= 0xD800 && d <= 0xDBFF)
-					{
-						expect('\\');
-						expect('u');
-						auto low = cast(dchar) fromHex!ushort(readN(4));
-						enforce(low >= 0xDC00 && low <= 0xDFFF, "Expected low surrogate");
-						d = 0x10000 + ((d - 0xD800) << 10) + (low - 0xDC00);
-					}
-					else
-						enforce(d < 0xDC00 || d > 0xDFFF, "Unexpected low surrogate");
-
-					static if (decode)
-					{
-						static if (C.sizeof == 1)
-						{
-							char[4] tmpbuf;
-							auto len = encode(tmpbuf, d);
-							buf ~= cast(C[]) tmpbuf[0 .. len];
-						}
-						else static if (C.sizeof == 2)
-						{
-							wchar[2] tmpbuf;
-							auto len = encode(tmpbuf, d);
-							buf ~= cast(C[]) tmpbuf[0 .. len];
-						}
-						else
-						{
-							buf ~= cast(C) d;
-						}
-					}
-					break;
-				}
-				default:
-					enforce(false, "Unknown escape");
-				}
-			}
-			else
-			{
-				enforceJsonStringChar(c);
-				static if (decode) buf ~= c;
-				skip();
-			}
-		}
+		auto decoder = JsonStringDecoder!C(s[p .. $]);
+		static if (decode)
+			decoder.decodeRestTo(buf);
+		else
+			decoder.skipRest();
+		p += decoder.end;
+		static if (decode)
+			return buf;
+		else
+			return true;
 	}
 
 	C[] readNumeric()
@@ -1606,6 +1539,33 @@ debug(ae_unittest) unittest
 
 debug(ae_unittest) unittest
 {
+	import std.meta : AliasSeq;
+
+	foreach (C; AliasSeq!(shared char, shared const char))
+	{{
+		foreach (row; [
+			[`"ab\nxyz"tail`, "ab\nxyz"],
+			[`"ab\u00e9"tail`, "abé"],
+		])
+		{
+			auto input = cast(C[]) row[0].dup;
+			auto reader = JsonParser!C(input, 1);
+			auto result = reader.readWholeString();
+			assert(result.length == row[1].length);
+			foreach (i, unit; row[1])
+				assert(result[i] == unit);
+			auto end = input.length - "tail".length;
+			assert(reader.mark() == end);
+
+			auto skipper = JsonParser!C(input);
+			skipper.skipValue();
+			assert(skipper.mark() == end);
+		}
+	}}
+}
+
+debug(ae_unittest) unittest
+{
 	import core.memory : GC;
 
 	static struct S { string text; }
@@ -1754,18 +1714,24 @@ debug(ae_unittest) unittest
 
 debug(ae_unittest) unittest
 {
-	foreach (input; [`"text`, `"\u00`, `tru`, `[12`, `{"a":1`])
+	foreach (row; [
+		[`"text`, "Unterminated JSON string"],
+		[`"\u00`, "Unterminated JSON string"],
+		["tru", "Unexpected end of JSON input"],
+		["[12", "Unexpected end of JSON input"],
+		[`{"a":1`, "Unexpected end of JSON input"],
+	])
 	{
-		auto parser = JsonParser!()(input);
+		auto parser = JsonParser!()(row[0]);
 		assertThrown!Exception({
 			try
 				parser.skipValue();
 			catch (Exception e)
 			{
-				assert(e.msg == "Unexpected end of JSON input", e.msg);
+				assert(e.msg == row[1], e.msg);
 				throw e;
 			}
-		}(), input);
+		}(), row[0]);
 	}
 }
 
