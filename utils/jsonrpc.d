@@ -20,6 +20,7 @@ import std.conv : to;
 import std.typecons : Nullable;
 
 import ae.utils.serialization.json;
+import ae.utils.serialization.serialization : Exclude;
 import ae.utils.serialization.store : SerializedObject;
 
 alias SO = SerializedObject!(immutable(char));
@@ -145,6 +146,10 @@ struct JsonRpcRequest
 	@JSONOptional
 	SO id;
 
+	/// The JSON text this message was decoded from, as received; null for a message constructed locally.
+	@Exclude
+	string source;
+
 	/// Returns true if this is a notification (no response expected)
 	@property bool isNotification() const
 	{
@@ -191,6 +196,10 @@ struct JsonRpcResponse
 	/// Request ID this response corresponds to
 	@JSONOptional
 	SO id;
+
+	/// The JSON text this message was decoded from, as received; null for a message constructed locally.
+	@Exclude
+	string source;
 
 	/// Create a success response
 	static JsonRpcResponse success(T)(SO id, T result)
@@ -403,4 +412,21 @@ debug(ae_unittest) unittest
 	auto err = JsonRpcError.fromCode(JsonRpcErrorCode.invalidParams, "Missing required field", ["field": "name"]);
 	assert(err.code == JsonRpcErrorCode.invalidParams);
 	assert(err.data);
+}
+
+debug(ae_unittest) unittest
+{
+	auto request = jsonParse!JsonRpcRequest(`{"method":"m","source":"peer supplied"}`);
+	auto response = jsonParse!JsonRpcResponse(`{"id":1,"result":0,"source":"peer supplied"}`);
+	assert(request.source is null);
+	assert(response.source is null);
+}
+
+debug(ae_unittest) unittest
+{
+	auto request = JsonRpcRequest.notification("m");
+	auto response = JsonRpcResponse.success(SO(1), 0);
+	request.source = response.source = "received frame";
+	assert("source" !in jsonParse!SO(request.toJson()));
+	assert("source" !in jsonParse!SO(response.toJson()));
 }

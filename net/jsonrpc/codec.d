@@ -162,15 +162,15 @@ private:
 				return;
 
 			if (first.type == SO.Type.object && ("method" in *first))
-				processRequests(so, isBatch);
+				processRequests(so, isBatch, message);
 			else
-				processResponse(so, isBatch);
+				processResponse(so, message);
 		}
 		catch (Exception e)
 			return doDisconnect("Malformed message: " ~ e.msg);
 	}
 
-	void processRequests(ref SO so, bool isBatch) nothrow
+	void processRequests(ref SO so, bool isBatch, string message) nothrow
 	{
 		try
 		{
@@ -180,11 +180,20 @@ private:
 			JsonRpcRequest[] requests;
 			if (isBatch)
 			{
+				auto fragments = message.jsonParse!(JSONFragment[]);
 				foreach (i; 0 .. so.length)
-					requests ~= so[i].deserializeTo!JsonRpcRequest;
+				{
+					auto request = so[i].deserializeTo!JsonRpcRequest;
+					request.source = fragments[i].json;
+					requests ~= request;
+				}
 			}
 			else
-				requests ~= so.deserializeTo!JsonRpcRequest;
+			{
+				auto request = so.deserializeTo!JsonRpcRequest;
+				request.source = message;
+				requests ~= request;
+			}
 
 			// Dispatch all requests
 			Promise!JsonRpcResponse[] responsePromises;
@@ -217,9 +226,10 @@ private:
 			assert(false, "Unexpected exception in processRequests: " ~ e.msg);
 	}
 
-	void processResponse(ref SO so, bool isBatch)
+	void processResponse(ref SO so, string message)
 	{
 		auto response = so.deserializeTo!JsonRpcResponse;
+		response.source = message;
 
 		if (!response.id)
 		{
@@ -359,3 +369,47 @@ alias JsonRpcServerCodec = JsonRpcCodec;
 
 /// Convenience alias for client-only usage.
 alias JsonRpcClientCodec = JsonRpcCodec;
+
+debug(ae_unittest) unittest
+{
+	import ae.net.asockets : socketManager;
+	import ae.utils.promise : resolve;
+
+	auto conn = new MockConnection;
+	auto codec = new JsonRpcCodec(conn);
+	string[] sources;
+	codec.handleRequest = (JsonRpcRequest request) {
+		sources ~= request.source;
+		return resolve(JsonRpcResponse.success(request.id, 0));
+	};
+
+	enum line = `  { "method" : "peer/notify", "params" : {}, "emittedAtMs":1 }  `;
+	conn.readHandler(Data(line.asBytes));
+	socketManager.loop();
+	assert(sources == [line]);
+
+	sources = null;
+	enum first = `{ "method" : "a", "extra" : [1,  2] }`;
+	enum second = `{"method":"b","params":["\u0061"]}`;
+	enum batch = "[  " ~ first ~ "  ,  " ~ second ~ "  ]";
+	conn.readHandler(Data(batch.asBytes));
+	socketManager.loop();
+	assert(sources == [first, second]);
+}
+
+debug(ae_unittest) unittest
+{
+	import ae.net.asockets : socketManager;
+
+	auto conn = new MockConnection;
+	auto codec = new JsonRpcCodec(conn);
+	JsonRpcRequest request;
+	request.method = "m";
+	string source;
+	codec.sendRequest(request).then((JsonRpcResponse response) { source = response.source; });
+
+	enum line = `  { "jsonrpc" : "2.0", "id" : 1, "result" : [1,  2] }  `;
+	conn.readHandler(Data(line.asBytes));
+	socketManager.loop();
+	assert(source == line);
+}
