@@ -34,6 +34,21 @@ version (Windows)
 else version (Posix)
 	private import c_socks = core.sys.posix.sys.socket;
 
+/// Returns the calling thread's last socket error code
+/// (`WSAGetLastError` on Windows, `errno` elsewhere).
+/// Call this immediately after the failing call, before anything that
+/// allocates: a GC collection may run finalizers which overwrite the code.
+private int lastSocketErrorCode() nothrow @nogc
+{
+	version (Windows)
+		return c_socks.WSAGetLastError();
+	else
+	{
+		import core.stdc.errno : errno;
+		return errno;
+	}
+}
+
 debug(ASOCKETS) import std.stdio : stderr;
 debug(PRINTDATA) import std.stdio : stderr;
 debug(PRINTDATA) import ae.utils.text : hexDump;
@@ -1869,7 +1884,10 @@ static if (eventLoopMechanism == EventLoopMechanism.iocp)
 			if (c_socks.bind(cast(c_socks.SOCKET)sock.handle,
 					cast(const(c_socks.sockaddr)*)&addr,
 					cast(c_socks.socklen_t)addr.sizeof) != 0)
-				throw new SocketOSException("bind(INADDR_ANY) failed");
+			{
+				immutable error = lastSocketErrorCode();
+				throw new SocketOSException("bind(INADDR_ANY) failed", __FILE__, __LINE__, null, error);
+			}
 		}
 		else
 		if (family == AddressFamily.INET6)
@@ -1881,7 +1899,10 @@ static if (eventLoopMechanism == EventLoopMechanism.iocp)
 			if (c_socks.bind(cast(c_socks.SOCKET)sock.handle,
 					cast(const(c_socks.sockaddr)*)&addr,
 					cast(c_socks.socklen_t)addr.sizeof) != 0)
-				throw new SocketOSException("bind(in6addr_any) failed");
+			{
+				immutable error = lastSocketErrorCode();
+				throw new SocketOSException("bind(in6addr_any) failed", __FILE__, __LINE__, null, error);
+			}
 		}
 		else
 			throw new SocketException("ConnectEx requires AF_INET or AF_INET6, got "
@@ -4398,12 +4419,18 @@ public:
 
 				c_socks.socklen_t nameLen = 0;
 				if (getname(conn.handle, null, &nameLen) < 0)
-					throw new SocketOSException("Unable to obtain socket address");
+				{
+					immutable error = lastSocketErrorCode();
+					throw new SocketOSException("Unable to obtain socket address", __FILE__, __LINE__, null, error);
+				}
 
 				auto buf = new ubyte[nameLen];
 				auto sa = cast(c_socks.sockaddr*)buf.ptr;
 				if (getname(conn.handle, sa, &nameLen) < 0)
-					throw new SocketOSException("Unable to obtain socket address");
+				{
+					immutable error = lastSocketErrorCode();
+					throw new SocketOSException("Unable to obtain socket address", __FILE__, __LINE__, null, error);
+				}
 				a = new UnknownAddressReference(sa, nameLen);
 			}
 			else
@@ -5866,7 +5893,10 @@ protected:
 					cast(int)addressInfo.protocol,
 					null, 0, WSA_FLAG_OVERLAPPED);
 				if (sock == c_socks.INVALID_SOCKET)
-					throw new SocketOSException("WSASocketW failed");
+				{
+					immutable error = lastSocketErrorCode();
+					throw new SocketOSException("WSASocketW failed", __FILE__, __LINE__, null, error);
+				}
 				conn = new Socket(cast(socket_t)sock, addressInfo.family);
 				conn.blocking = false;
 				if (_noDelay && addressInfo.protocol == ProtocolType.TCP)
@@ -6095,7 +6125,10 @@ protected:
 			c_socks.socklen_t saLen = buf.length;
 			auto newsock = c_socks.accept(conn.handle, sa, &saLen);
 			if (newsock == cast(typeof(newsock))-1)
-				throw new SocketOSException("Unable to accept socket connection");
+			{
+				immutable error = lastSocketErrorCode();
+				throw new SocketOSException("Unable to accept socket connection", __FILE__, __LINE__, null, error);
+			}
 
 			auto peerAddress = new UnknownAddressReference(cast(const(c_socks.sockaddr)*)sa, saLen);
 			auto acceptSocket = new Socket(cast(socket_t)newsock, conn.addressFamily);
@@ -8953,4 +8986,23 @@ debug(ae_unittest) package(ae) void loopWithWatchdog(string timeoutMessage)
 	watchdog.daemon = true;
 	scope(exit) if (watchdog.isWaiting()) watchdog.cancel();
 	socketManager.loop();
+}
+
+/// Test: a failing accept() reports the OS error code of that failure
+/// as SocketOSException.errorCode.
+version (Posix)
+debug(ae_unittest) unittest
+{
+	import core.stdc.errno : EINVAL;
+
+	auto server = new TcpServer();
+	auto sock = new Socket(AddressFamily.INET, SocketType.STREAM);
+	sock.blocking = false;
+	auto listener = server.new Listener(sock);
+	scope(exit) listener.closeListener();
+
+	// A socket which is not listening cannot accept (EINVAL).
+	auto e = collectException!SocketOSException(listener.onReadable());
+	assert(e !is null);
+	assert(e.errorCode == EINVAL, "Unexpected error code: " ~ e.errorCode.to!string);
 }
