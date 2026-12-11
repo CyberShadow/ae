@@ -74,6 +74,9 @@ private string normalizeJsonId(ref SO id)
 /// due to a protocol error), all requests still awaiting a response are
 /// rejected.
 ///
+/// Received messages are parsed through a const view so retained text is copied.
+/// The request and response `.source` fields preserve the raw message text.
+///
 /// The codec takes over the connection's `handleReadData` and
 /// `handleDisconnect`. Owners that wish to be notified of disconnections
 /// must set `handleDisconnect` on the codec, not on the underlying connection.
@@ -150,7 +153,8 @@ private:
 	{
 		try
 		{
-			auto so = message.jsonParse!SO;
+			const(char)[] text = message;
+			auto so = text.jsonParse!SO;
 			bool isBatch = so.type == SO.Type.array;
 
 			// Peek at the first element to distinguish request from response
@@ -412,4 +416,65 @@ debug(ae_unittest) unittest
 	conn.readHandler(Data(line.asBytes));
 	socketManager.loop();
 	assert(source == line);
+}
+
+debug(ae_unittest) unittest
+{
+	import core.memory : GC;
+	import ae.net.asockets : socketManager;
+	import ae.utils.promise : resolve;
+
+	auto conn = new MockConnection;
+	auto codec = new JsonRpcCodec(conn);
+	auto message = `  {"method":"lookup","params":["hello"],"id":"request-1"}  `.idup;
+	auto messageBlock = GC.addrOf(message.ptr);
+	assert(messageBlock !is null);
+
+	bool dispatched;
+	codec.handleRequest = (JsonRpcRequest request) {
+		dispatched = true;
+		assert(request.source is message);
+		auto param = request.params[0].deserializeTo!string;
+		auto id = request.id.deserializeTo!string;
+		assert(param == "hello" && id == "request-1");
+		assert(GC.addrOf(request.method.ptr) !is messageBlock);
+		assert(GC.addrOf(param.ptr) !is messageBlock);
+		assert(GC.addrOf(id.ptr) !is messageBlock);
+		return resolve(JsonRpcResponse.success(request.id, 0));
+	};
+
+	codec.processMessage(message);
+	socketManager.loop();
+	assert(dispatched);
+	assert(!conn.disconnected, conn.disconnectReason);
+}
+
+debug(ae_unittest) unittest
+{
+	import core.memory : GC;
+	import ae.net.asockets : socketManager;
+
+	auto conn = new MockConnection;
+	auto codec = new JsonRpcCodec(conn);
+	auto message = `  {"jsonrpc":"2.0","id":"request-1","result":"hello"}  `.idup;
+	auto messageBlock = GC.addrOf(message.ptr);
+	assert(messageBlock !is null);
+
+	auto pending = new Promise!JsonRpcResponse;
+	codec.pendingRequests[`"request-1"`] = pending;
+	bool fulfilled;
+	pending.then((JsonRpcResponse response) {
+		fulfilled = true;
+		assert(response.source is message);
+		auto result = response.result.deserializeTo!string;
+		auto id = response.id.deserializeTo!string;
+		assert(result == "hello" && id == "request-1");
+		assert(GC.addrOf(result.ptr) !is messageBlock);
+		assert(GC.addrOf(id.ptr) !is messageBlock);
+	});
+
+	codec.processMessage(message);
+	socketManager.loop();
+	assert(fulfilled);
+	assert(!conn.disconnected, conn.disconnectReason);
 }
