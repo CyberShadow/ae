@@ -16,6 +16,7 @@ module ae.net.ietf.rfc2047;
 
 import std.algorithm;
 import std.array;
+import std.ascii;
 import std.base64;
 import std.conv;
 import std.string;
@@ -25,6 +26,67 @@ debug(RFC850) import std.stdio : stderr;
 
 import ae.utils.iconv;
 import ae.utils.text;
+
+/// Decodes one RFC 2047 encoded-word.
+/// Returns false, leaving `decoded` unset, if `word` is not a well-formed
+/// encoded-word. Unknown charsets are not malformed (see `decodeEncodedText`).
+private bool decodeEncodedWord(string word, out string decoded)
+{
+	if (word.length < 4 || !word.startsWith("=?") || !word.endsWith("?="))
+		return false;
+	auto parts = word[2..$-2].split("?");
+	if (parts.length != 3)
+		return false;
+	auto charset = parts[0];
+	auto encoding = parts[1];
+	auto text = parts[2];
+
+	// encoded-text is printable ASCII, without "?" (RFC 2047 section 2)
+	if (!charset.length || !text.length || !text.representation.all!(c => c > ' ' && c < 0x7F))
+		return false;
+
+	switch (encoding)
+	{
+		case "Q", "q":
+			if (!isValidQEncoding(text))
+				return false;
+			text = decodeQuotedPrintable(text, true);
+			break;
+		case "B", "b":
+			if (!isValidBase64(text))
+				return false;
+			text = cast(ascii)Base64.decode(text);
+			break;
+		default:
+			return false;
+	}
+
+	decoded = decodeEncodedText(text, charset);
+	return true;
+}
+
+/// Whether every "=" in `text` introduces a two-digit hexadecimal escape.
+private bool isValidQEncoding(string text)
+{
+	for (size_t i = 0; i < text.length; i++)
+		if (text[i] == '=')
+		{
+			if (text.length - i < 3 || !isHexDigit(text[i+1]) || !isHexDigit(text[i+2]))
+				return false;
+			i += 2;
+		}
+	return true;
+}
+
+/// Whether `text` is canonical padded base64.
+private bool isValidBase64(string text)
+{
+	if (text.length % 4)
+		return false;
+	auto data = text.stripRight('=');
+	return text.length - data.length <= 2 &&
+		data.representation.all!(c => isAlphaNum(c) || c == '+' || c == '/');
+}
 
 /// Decode headers with international characters in them.
 package(ae) string decodeRfc1522(string str)
@@ -50,35 +112,10 @@ package(ae) string decodeRfc1522(string str)
 		auto word = str[0..n];
 		str = str[n..$];
 
-		bool isEncoded = word.length > 6 && word.startsWith("=?") && word.endsWith("?=");
+		string decoded;
+		bool isEncoded = decodeEncodedWord(word, decoded);
 		if (isEncoded)
-		{
-			auto parts = split(word[2..$-2], "?");
-			if (parts.length != 3)
-				isEncoded = false;
-			else
-			{
-				auto charset = parts[0];
-				auto encoding = parts[1];
-				auto text = parts[2];
-
-				switch (toUpper(encoding))
-				{
-				case "Q":
-					text = decodeQuotedPrintable(text, true);
-					break;
-				case "B":
-					text = cast(ascii)Base64.decode(text);
-					break;
-				default:
-					isEncoded = false;
-					break;
-				}
-
-				if (isEncoded)
-					word = decodeEncodedText(text, charset);
-			}
-		}
+			word = decoded;
 
 		// RFC 2047 section 6.2: linear whitespace between adjacent encoded-words is ignored.
 		if (!(wasEncoded && isEncoded))
@@ -116,7 +153,7 @@ debug(ae_unittest) unittest
 package(ae) string decodeQuotedPrintable(string s, bool inHeaders)
 {
 	auto r = appender!string();
-	for (int i=0; i<s.length; )
+	for (size_t i=0; i<s.length; )
 		if (s[i]=='=')
 		{
 			if (i+1 >= s.length || s[i+1] == '\n')

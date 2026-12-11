@@ -591,6 +591,19 @@ debug(ae_unittest) unittest
 	assert(post.xref == [Xref("dmd-beta")]);
 }
 
+debug(ae_unittest) unittest
+{
+	foreach (word; ["=?UTF-8?B?!!!!?=", "=?UTF-8?Q?bad=GG?=", "=?UTF-8?Q?bad=A?=",
+		"=?UTF-8?Q?bad=?=", "=?UTF-8?B?Zg=A?=", "=?UTF-8?B?Zg==YWJj?=",
+		"=?UTF-8?B??=", "=?UTF-8?X?word?=", "=?UTF-8?Q?a\x01b?=", "=?UTF-8?Q?a\x7Fb?=",
+		"=?UTF-8?Q?a\xC3\xA9?=", "=?UTF-8?B?Zg\x01=?=", "=?=", "=?UTF-8?B?Zg=?="])
+	{
+		auto post = new Rfc850Message("Subject: =?UTF-8?Q?left?= " ~ word ~
+			" =?UTF-8?q?right=21?=\n\nText");
+		assert(post.rawSubject == "left " ~ word ~ " right!", word);
+	}
+}
+
 private:
 
 /// Encodes an UTF-8 string to be used in headers.
