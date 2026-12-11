@@ -1005,6 +1005,20 @@ template CustomDeserializer(alias Transform, alias anchor)
 
 	mixin template SinkHandlers(T)
 	{
+		void putRawJson(C)(C[] raw)
+		if (acceptsRawJson!(typeof(makeSink(cast(T*) null)), C))
+		{
+			T tv;
+			auto sink = makeSink(&tv);
+			sink.putRawJson(raw[0..$]);
+			handleValue(tv);
+		}
+
+		mixin EventHandlers!T;
+	}
+
+	mixin template EventHandlers(T)
+	{
 		// When T implements the sink protocol, forward all events to a
 		// temporary T instance, then pass it to handleValue.
 		static if (is(typeof(T.isSerializationSink)))
@@ -1420,7 +1434,7 @@ template CustomDeserializer(alias Transform, alias anchor)
 			}
 			else
 			{
-				// N >= 2: serialized as array, use TupleSink via handle in SinkHandlers
+				// N >= 2: serialized as array, use TupleSink
 				static struct MultiTupleSink
 				{
 					T* p;
@@ -1537,13 +1551,18 @@ template CustomDeserializer(alias Transform, alias anchor)
 					}
 				}
 
-				mixin SinkHandlers!T;
+				// The generic sink is the end of the factory lookup for raw hooks.
+				mixin EventHandlers!T;
 			}
 
 			return Sink(p);
 		}
 	}
 }
+
+package(ae) enum acceptsRawJson(Sink, C) = is(typeof((ref Sink sink, ref C[] raw) {
+	sink.putRawJson(raw[0..0]);
+}));
 
 /// Default Deserializer with no format-specific transforms.
 template Deserializer(alias anchor)
@@ -2313,4 +2332,118 @@ debug(ae_unittest) package struct StringMarkerProbe
 		else
 			assert(false, "Unexpected event in string marker test");
 	}
+}
+
+debug(ae_unittest) unittest
+{
+	import ae.utils.serialization.json : JSONFragment, jsonParse;
+
+	static struct Page { JSONFragment[] data; }
+
+	enum object = `{ "unknown" : [1,  2], "s":"\u0061" }`;
+	enum array = `[ 3,  4 ]`;
+	enum elements = "[  " ~ object ~ "  , " ~ array ~ "  ]";
+	string input = elements.idup;
+	auto fragments = jsonParse!(JSONFragment[])(input);
+	assert(fragments.length == 2);
+	assert(fragments[0].json == object);
+	assert(fragments[1].json == array);
+	assert(fragments[0].json.ptr == input.ptr + "[  ".length);
+	assert(fragments[1].json.ptr == input.ptr + ("[  " ~ object ~ "  , ").length);
+
+	auto page = jsonParse!Page(`{ "data": ` ~ elements ~ " }");
+	assert(page.data == fragments);
+}
+
+debug(ae_unittest) unittest
+{
+	import ae.utils.serialization.json : jsonParse;
+
+	static struct Element
+	{
+		enum isSerializationSink = true;
+		string raw;
+
+		void putRawJson(string value) { raw = value; }
+		void handle(V)(V value) { assert(false, "Expected raw JSON"); }
+	}
+
+	auto elements = jsonParse!(Element[])(`[  1e0 , "\u0061"  ]`);
+	assert(elements == [Element("1e0"), Element(`"\u0061"`)]);
+}
+
+debug(ae_unittest) unittest
+{
+	import ae.utils.serialization.json : jsonParse;
+
+	static struct Element
+	{
+		enum isSerializationSink = true;
+		string text;
+
+		void opDispatch(string name, Raw)(Raw raw)
+		if (name == "putRawJson" && is(Raw == string))
+		{
+			text = raw;
+		}
+
+		void handle(V)(V value) { assert(false, "Expected raw JSON"); }
+	}
+
+	enum raw = `"\u0061"`;
+	assert(jsonParse!Element(raw).text == raw);
+	assert(jsonParse!(Element[])("[ " ~ raw ~ " ]")[0].text == raw);
+}
+
+debug(ae_unittest) unittest
+{
+	import ae.utils.serialization.json : jsonParse;
+
+	static struct Element
+	{
+		enum isSerializationSink = true;
+		string text;
+
+		void putRawJson(ref string raw) { text = raw; }
+		void handle(V)(V value) { text = "events"; }
+	}
+
+	enum raw = `"\u0061"`;
+	auto scalar = jsonParse!Element(raw);
+	assert(jsonParse!(Element[])("[ " ~ raw ~ " ]")[0].text == scalar.text);
+}
+
+debug(ae_unittest) unittest
+{
+	import ae.utils.serialization.json : JSONFragment, jsonParse;
+
+	alias Element = Tuple!JSONFragment;
+	enum raw = `{ "s" : "\u0061" }`;
+	enum array = "[ " ~ raw ~ " ]";
+	assert(jsonParse!Element(raw)[0].json == raw);
+	assert(jsonParse!(Element[])(array)[0][0].json == raw);
+	assert(jsonParse!(Element[1])(array)[0][0].json == raw);
+	assert(jsonParse!(Tuple!Element)(raw)[0][0].json == raw);
+}
+
+debug(ae_unittest) unittest
+{
+	import ae.utils.serialization.json : JSONFragment, jsonParse;
+
+	auto input = `[  [ 1,  2 ]  ]`.dup;
+	auto fragments = jsonParse!(JSONFragment[])(input);
+	assert(fragments.length == 1);
+	input[5] = '9';
+	assert(fragments[0].json == `[ 1,  2 ]`);
+}
+
+debug(ae_unittest) unittest
+{
+	import ae.utils.serialization.json : JSONFragment, jsonParse;
+	import ae.utils.serialization.store : SerializedObject;
+
+	alias SO = SerializedObject!(immutable(char));
+	auto tree = jsonParse!SO(`[ { "a" : [1,  2] }, [ 3,  4 ] ]`);
+	auto fragments = tree.deserializeTo!(JSONFragment[]);
+	assert(fragments == [JSONFragment(`{"a":[1,2]}`), JSONFragment(`[3,4]`)]);
 }

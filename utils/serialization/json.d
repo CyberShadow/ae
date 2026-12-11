@@ -290,7 +290,7 @@ struct JsonParser(C = immutable(char), JsonOptions options = JsonOptions.init)
 	{
 		skipWhitespace();
 
-		static if (is(typeof(sink.putRawJson(s[0..0]))))
+		static if (acceptsRawJson!(Sink, C))
 		{
 			auto start = mark();
 			skipValue();
