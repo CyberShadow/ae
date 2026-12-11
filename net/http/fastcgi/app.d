@@ -335,7 +335,7 @@ class FastCGIProtoConnection : FastCGIConnection
 				sendRecord(
 					FCGI_RecordType.getValuesResult,
 					FCGI_NULL_REQUEST_ID,
-					Data(result.get),
+					Data(result.peek),
 				);
 				break;
 			}
@@ -490,7 +490,7 @@ class FastCGIResponderConnection : FastCGIProtoConnection
 				writeNPHHeaders(r, headers);
 			else
 				writeCGIHeaders(r, headers);
-			stdout(Data(headers.get().asBytes));
+			stdout(Data(headers.peek().asBytes));
 
 			foreach (datum; r.data)
 				stdout(datum);

@@ -568,10 +568,10 @@ public:
 		foreach (string header, string value; headers)
 			respMessage.put(header, ": ", value, "\r\n");
 
-		debug (HTTP) debugLog("Response headers:\n> %s", respMessage.get().chomp().replace("\r\n", "\n> "));
+		debug (HTTP) debugLog("Response headers:\n> %s", respMessage.peek().chomp().replace("\r\n", "\n> "));
 
 		respMessage.put("\r\n");
-		conn.send(Data(respMessage.get().asBytes));
+		conn.send(Data(respMessage.peek().asBytes));
 	}
 
 	/// ditto
