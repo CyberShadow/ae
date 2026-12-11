@@ -213,7 +213,7 @@ struct JsonParser(C = immutable(char), JsonOptions options = JsonOptions.init)
 
 	C next()
 	{
-		enforce(p < s.length);
+		enforce(p < s.length, "Unexpected end of JSON input");
 		return s[p++];
 	}
 
@@ -225,7 +225,7 @@ struct JsonParser(C = immutable(char), JsonOptions options = JsonOptions.init)
 	C[] readN(size_t n)
 	{
 		auto end = p + n;
-		enforce(end <= s.length);
+		enforce(end <= s.length, "Unexpected end of JSON input");
 		C[] result = s[p .. end];
 		p = end;
 		return result;
@@ -233,7 +233,7 @@ struct JsonParser(C = immutable(char), JsonOptions options = JsonOptions.init)
 
 	C peek()
 	{
-		enforce(p < s.length);
+		enforce(p < s.length, "Unexpected end of JSON input");
 		return s[p];
 	}
 
@@ -1424,6 +1424,23 @@ debug(ae_unittest) unittest
 	{
 		JsonParser!() parser = {s: input};
 		assertThrown!Exception(parser.skipValue(), input);
+	}
+}
+
+debug(ae_unittest) unittest
+{
+	foreach (input; [`"text`, `"\u00`, `tru`, `[12`, `{"a":1`])
+	{
+		auto parser = JsonParser!()(input);
+		assertThrown!Exception({
+			try
+				parser.skipValue();
+			catch (Exception e)
+			{
+				assert(e.msg == "Unexpected end of JSON input", e.msg);
+				throw e;
+			}
+		}(), input);
 	}
 }
 
