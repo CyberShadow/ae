@@ -131,20 +131,6 @@ public:
 		}
 	}
 
-	/// Start with a given buffer
-	this(T[] arr) @trusted
-	{
-		start = cursor = arr.ptr;
-		end = start + arr.length;
-	}
-
-	static if (!is(I == T))
-		this(I[] arr) @system
-		{
-			start = cursor = cast(T*)arr.ptr;
-			end = start + arr.length;
-		}
-
 	@disable this(this);
 
 	~this() @trusted
