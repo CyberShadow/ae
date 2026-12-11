@@ -201,6 +201,331 @@ package(ae) void enforceJsonNumber(C)(const(C)[] number)
 	enforce(pos == number.length, "Invalid JSON number");
 }
 
+/// Lazily decodes the body of a JSON string, starting after its opening quote.
+/// Yields decoded code units of Unqual!C, encoding Unicode escapes and surrogate
+/// pairs to that width. Throws on invalid escapes, unescaped control characters,
+/// or truncation. Unescaped code units are not checked for UTF validity.
+/// C is a char, wchar, or dchar code unit with optional const, immutable, or
+/// shared qualification.
+struct JsonStringDecoder(C)
+if (is(Unqual!C == char) || is(Unqual!C == wchar) || is(Unqual!C == dchar))
+{
+	private alias U = Unqual!C;
+
+	private const(C)[] s;
+	private size_t p;
+	private U[4 / U.sizeof] buf;
+	private ubyte bufPos, bufLen;
+
+	/// Decodes the first code unit eagerly, so construction can throw.
+	this(const(C)[] input)
+	{
+		s = input;
+		fetch();
+	}
+
+	@property bool empty() const { return bufPos == bufLen; } ///
+	@property U front() const { assert(!empty); return buf[bufPos]; } ///
+
+	/// Advances to the next decoded code unit.
+	void popFront()
+	{
+		assert(!empty);
+		if (++bufPos == bufLen)
+			fetch();
+	}
+
+	/// Offset in the input just past the closing quote. Requires that the range
+	/// is empty. Foreach drains a copy, so call popFront or skipRest on this
+	/// range before reading end.
+	@property size_t end() const { assert(empty); return p; }
+
+	pragma(inline, true) private U next()
+	{
+		enforce(p < s.length, "Unterminated JSON string");
+		return s[p++];
+	}
+
+	pragma(inline, true) private dchar hex4()
+	{
+		enforce(s.length - p >= 4, "Unterminated JSON string");
+		auto d = cast(dchar) fromHex!ushort(s[p .. p + 4]);
+		p += 4;
+		return d;
+	}
+
+	private void fetch()
+	{
+		bufPos = 0;
+		U c = next();
+		if (c == '"')
+		{
+			bufLen = 0;
+			return;
+		}
+		bufLen = 1;
+		if (c != '\\')
+		{
+			enforceJsonStringChar(c);
+			buf[0] = c;
+			return;
+		}
+		dchar d = escape();
+		static if (U.sizeof == 4)
+			buf[0] = d;
+		else if (d < 0x80)
+			buf[0] = cast(U) d;
+		else
+			bufLen = cast(ubyte) encode(buf, d);
+	}
+
+	private void decodeRestTo(B)(ref B buf)
+	{
+		if (empty)
+			return;
+		for (; bufPos < bufLen; bufPos++)
+			buf ~= this.buf[bufPos];
+		while (true)
+		{
+			U c = next();
+			if (c == '"')
+				break;
+			if (c != '\\')
+			{
+				enforceJsonStringChar(c);
+				buf ~= c;
+				continue;
+			}
+			dchar d = escape();
+			static if (U.sizeof == 4)
+				buf ~= d;
+			else if (d < 0x80)
+				buf ~= cast(U) d;
+			else
+			{
+				U[4 / U.sizeof] tmp;
+				buf ~= tmp[0 .. encode(tmp, d)];
+			}
+		}
+		bufPos = bufLen = 0;
+	}
+
+	/// Validates the rest of the string without producing output; afterwards `empty`.
+	void skipRest()
+	{
+		if (empty)
+			return;
+		while (true)
+		{
+			U c = next();
+			if (c == '"')
+				break;
+			if (c == '\\')
+				escape();
+			else
+				enforceJsonStringChar(c);
+		}
+		bufPos = bufLen = 0;
+	}
+
+	// After a backslash: validates one escape sequence, returns its code point.
+	pragma(inline, true) private dchar escape()
+	{
+		switch (next())
+		{
+		case '"':  return '"';
+		case '/':  return '/';
+		case '\\': return '\\';
+		case 'b':  return '\b';
+		case 'f':  return '\f';
+		case 'n':  return '\n';
+		case 'r':  return '\r';
+		case 't':  return '\t';
+		case 'u':
+		{
+			auto d = hex4();
+			if (d >= 0xD800 && d <= 0xDBFF)
+			{
+				auto b = next();
+				if (b != '\\')
+					throw new Exception("Expected \\, got %s".format(b));
+				auto u = next();
+				if (u != 'u')
+					throw new Exception("Expected u, got %s".format(u));
+				auto low = hex4();
+				enforce(low >= 0xDC00 && low <= 0xDFFF, "Expected low surrogate");
+				d = 0x10000 + ((d - 0xD800) << 10) + (low - 0xDC00);
+			}
+			else
+				enforce(d < 0xDC00 || d > 0xDFFF, "Unexpected low surrogate");
+			return d;
+		}
+		default:
+			throw new Exception("Unknown escape");
+		}
+	}
+}
+
+debug(ae_unittest) unittest
+{
+	import core.memory : GC;
+	import std.meta : AliasSeq;
+
+	enum Character : char { a = 'a' }
+	static assert(!__traits(compiles, JsonStringDecoder!Character.init));
+	static foreach (C; AliasSeq!(char, const char, immutable char, shared char, shared const char))
+		static assert(__traits(compiles, JsonStringDecoder!C("")));
+
+	foreach (C; AliasSeq!(char, wchar, dchar))
+	{{
+		alias S = immutable(C)[];
+		alias Decoder = JsonStringDecoder!C;
+		foreach (row; [
+			[`\"\/\\\b\f\n\r\t"`, "\"/\\\b\f\n\r\t"],
+			[`\u0041\u0000"`, "A\0"],
+			[`\u00e9"`, "é"],
+			[`\uD83D\uDE00"`, "😀"],
+			["é😀\x7F\"", "é😀\x7F"],
+			[`ab\"c"tail`, "ab\"c"],
+			[`"`, ""],
+			[`a\u00e9\uD83D\uDE00\"b"`, "aé😀\"b"],
+		])
+		{
+			auto body = row[0].to!S;
+			auto expected = row[1].to!S;
+			auto end = row[0] == `ab\"c"tail` ? 6 : body.length;
+			auto before = GC.stats().allocatedInCurrentThread;
+			auto decoder = Decoder(body);
+			assert(decoder.empty == (expected.length == 0));
+			size_t i;
+			for (; !decoder.empty; decoder.popFront(), i++)
+			{
+				assert(i < expected.length && decoder.front == expected[i]);
+				auto skipper = decoder;
+				skipper.skipRest();
+				assert(skipper.empty && skipper.end == end);
+			}
+			assert(i == expected.length && decoder.end == end);
+			decoder.skipRest();
+			assert(decoder.empty && decoder.end == end);
+			assert(GC.stats().allocatedInCurrentThread == before);
+		}
+
+		static if (!is(C == dchar))
+		{
+			enum invalid = cast(C) (is(C == char) ? 0xFF : 0xD800);
+			const(C)[] opaque = [invalid, '"'];
+			auto decoder = Decoder(opaque);
+			assert(decoder.front == invalid);
+			decoder.popFront();
+			assert(decoder.empty && decoder.end == 2);
+		}
+	}}
+}
+
+debug(ae_unittest) unittest
+{
+	import std.meta : AliasSeq;
+
+	const string[2][] errors = [
+		[`\q"`, "Unknown escape"],
+		[`\u12zz"`, null], [`\u+123"`, null],
+		[`\uD800"`, null], [`\uD800x"`, null], [`\uD800\n"`, null],
+		[`\uDC00"`, "Unexpected low surrogate"],
+		[`\uD800\u0041"`, "Expected low surrogate"],
+	];
+	string[] corpus = [
+		`"`, `\"\/\\\b\f\n\r\t"`, `\u0041\u0000\u00e9"`,
+		`line\n\"quote\" \uD83E\uDD40"`,
+		"é\x7F" ~ `a\u00e9\uD83D\uDE00\"b"tail`,
+	];
+	foreach (ref row; errors)
+		corpus ~= row[0];
+	foreach (unit; 0 .. 0x20)
+		corpus ~= "x" ~ cast(char) unit ~ "\"";
+
+	foreach (C; AliasSeq!(char, wchar, dchar))
+	{{
+		alias S = immutable(C)[];
+		alias Decoder = JsonStringDecoder!C;
+
+		static void rejects(const(C)[] body, string message)
+		{
+			assertThrown!Exception({
+				try
+				{
+					auto decoder = Decoder(body);
+					while (!decoder.empty)
+						decoder.popFront();
+				}
+				catch (Exception e)
+				{
+					assert(message is null || e.msg == message, e.msg);
+					throw e;
+				}
+			}());
+		}
+
+		foreach (ref row; errors)
+			rejects(row[0].to!S, row[1]);
+		foreach (unit; 0 .. 0x20)
+			rejects([cast(C) unit, '"'], "Unescaped control character in JSON string");
+
+		auto valid = `a\u00e9\uD83D\uDE00\"b"`.to!S;
+		foreach (end; 0 .. valid.length)
+			rejects(valid[0 .. end], "Unterminated JSON string");
+
+		auto deferred = Decoder(`x\q"`.to!S);
+		assert(deferred.front == 'x');
+		assertThrown!Exception(deferred.popFront());
+		deferred = Decoder(`x\q"`.to!S);
+		assertThrown!Exception(deferred.skipRest());
+
+		foreach (body; corpus)
+		{
+			auto full = ("\"" ~ body).to!S;
+			foreach (end; 1 .. full.length + 1)
+			{
+				auto input = full[0 .. end];
+				auto parser = JsonParser!(immutable C)(input[1 .. $]);
+				S expected;
+				bool parsed;
+				try
+				{
+					expected = parser.readWholeString();
+					parsed = true;
+				}
+				catch (Exception) {}
+
+				C[] result;
+				size_t offset;
+				bool decoded;
+				try
+				{
+					auto decoder = Decoder(input[1 .. $]);
+					for (; !decoder.empty; decoder.popFront())
+						result ~= decoder.front;
+					offset = decoder.end;
+					decoded = true;
+				}
+				catch (Exception) {}
+				assert(decoded == parsed, body);
+				if (decoded)
+				{
+					assert(result == expected, body);
+					assert(offset == parser.p, body);
+				}
+
+				auto skipper = JsonParser!(immutable C)(input);
+				if (decoded)
+					skipper.skipValue();
+				else
+					assertThrown!Exception(skipper.skipValue(), body);
+			}
+		}
+	}}
+}
+
 // ---------------------------------------------------------------------------
 // JsonParser -- source that parses JSON text
 // ---------------------------------------------------------------------------
