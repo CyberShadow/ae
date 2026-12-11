@@ -13,8 +13,8 @@
 
 module ae.utils.appender;
 
+import core.exception : onOutOfMemoryError;
 import std.algorithm.comparison : max;
-import std.experimental.allocator : makeArray, stateSize;
 import std.experimental.allocator.common : stateSize;
 import std.experimental.allocator.gc_allocator : GCAllocator;
 import std.traits;
@@ -43,7 +43,11 @@ void putEx(R, U...)(auto ref R r, U items)
 
 @safe:
 
-/// Optimized appender. Not copyable.
+/// Noncopyable appender. Elements must support bitwise relocation.
+/// Storage growth moves elements without
+/// calling postblits, constructors, destructors, or move hooks.
+/// This leaves pointers into an element pointing at its old address.
+/// Element types with opPostMove, directly or in a field, are rejected.
 struct FastAppender(I, Allocator = GCAllocator)
 {
 private:
@@ -57,6 +61,10 @@ private:
 
 	void reserve(size_t len) @trusted
 	{
+		// In a function body, so that T may contain a FastAppender!T.
+		static assert(!hasElaborateMove!T, "FastAppender relocates elements bitwise, but "
+			~ T.stringof ~ " has opPostMove (directly or in a field)");
+
 		immutable size = cursor-start;
 		immutable newSize = size + len;
 		immutable capacity = end-start;
@@ -85,6 +93,7 @@ private:
 			}
 			if (extended)
 			{
+				initializeFresh(start[capacity..extended]);
 				end = start + extended;
 				return;
 			}
@@ -93,26 +102,42 @@ private:
 		enum minSize = max(1, MIN_SIZE / T.sizeof);
 		auto newCapacity = newSize < minSize ? minSize : newSize * 2;
 
-		version(none)
-		{
-			auto bi = GC.qalloc(newCapacity * T.sizeof, (typeid(T[]).next.flags & 1) ? 0 : GC.BlkAttr.NO_SCAN);
-			auto newStart = cast(T*)bi.base;
-			newCapacity = bi.size;
-		}
-		else
-		{
-			auto buf = allocator.makeArray!T(newCapacity);
-			assert(buf.length == newCapacity);
-			auto newStart = buf.ptr;
-		}
+		auto buffer = allocator.allocate(newCapacity * T.sizeof);
+		if (!buffer.ptr)
+			onOutOfMemoryError();
+		scope(failure) allocator.deallocate(buffer);
+		auto newStart = cast(T*)buffer.ptr;
+		initializeFresh(newStart[size..newCapacity]);
 
-		newStart[0..size] = start[0..size];
+		import core.stdc.string : memcpy;
+		if (size)
+			memcpy(newStart, start, size * T.sizeof);
 		if (unique)
 			allocator.deallocate(start[0..capacity]);
 		start = newStart;
 		cursor = start + size;
 		end = start + newCapacity;
 		unique = true;
+	}
+
+	void initializeFresh(T[] elements) @trusted
+	{
+		import core.stdc.string : memset;
+
+		static if (__traits(isZeroInit, T))
+			memset(elements.ptr, 0, elements.length * T.sizeof);
+		else
+		{
+			// A union initializer is a mutable rvalue of T.init's bytes,
+			// so T need not be immutable-convertible or constructible.
+			static union Initial
+			{
+				T value = T.init;
+				void[T.sizeof] bytes;
+			}
+			foreach (ref element; elements)
+				*cast(void[T.sizeof]*)&element = Initial.init.bytes;
+		}
 	}
 
 public:
@@ -351,4 +376,190 @@ debug(ae_unittest) @system unittest
 
 	UnsafeSink s;
 	s.putEx("hello");
+}
+
+debug(ae_unittest) private struct RelocationProbe
+{
+	int* live;
+	size_t id;
+
+	this(int* counter, size_t id)
+	{
+		live = counter;
+		this.id = id;
+		++*live;
+	}
+
+	this(this)
+	{
+		if (live)
+			++*live;
+	}
+
+	~this()
+	{
+		if (live)
+			--*live;
+	}
+}
+
+debug(ae_unittest) private __gshared int backing;
+
+debug(ae_unittest) private struct GlobalPointer
+{
+	int* p = &backing;
+	uint marker = 123;
+}
+
+debug(ae_unittest) @system unittest
+{
+	import std.experimental.allocator.mallocator : Mallocator;
+	import std.meta : AliasSeq;
+
+	static struct NoDefault
+	{
+		int* p;
+		uint marker = 123;
+		@disable this();
+		this(int* p) { this.p = p; }
+	}
+
+	static struct NoAssign
+	{
+		int* p;
+		uint marker = 123;
+		@disable void opAssign(NoAssign);
+	}
+
+	foreach (A; AliasSeq!(GCAllocator, Mallocator))
+		foreach (E; AliasSeq!(GlobalPointer, GlobalPointer[2], NoDefault, NoAssign))
+		{
+			FastAppender!(E, A) appender;
+			foreach (_; 0 .. 3000)
+			{
+				auto slot = appender.allocate(1);
+				static if (is(E == GlobalPointer[2]))
+					foreach (ref element; slot[0])
+						assert(element.p is &backing && element.marker == 123);
+				else
+					assert(slot[0].p is E.init.p && slot[0].marker == 123);
+			}
+
+			static if (is(E == NoDefault))
+			{
+				appender.put(NoDefault(new int(42)));
+				assert(*appender.peek()[$ - 1].p == 42);
+			}
+		}
+}
+
+debug(ae_unittest) @system unittest
+{
+	import core.lifetime : emplace;
+	import std.experimental.allocator.mallocator : Mallocator;
+	import std.meta : AliasSeq;
+
+	foreach (A; AliasSeq!(GCAllocator, Mallocator))
+	{
+		int live;
+		FastAppender!(RelocationProbe, A) appender;
+		foreach (i; 0 .. 3000)
+		{
+			emplace(appender.allocate(1).ptr, &live, i);
+			assert(live == i + 1);
+		}
+
+		auto elements = appender.peek();
+		foreach (i, ref element; elements)
+			assert(element.id == i && element.live is &live);
+		foreach (ref element; elements)
+			destroy(element);
+		assert(live == 0);
+	}
+}
+
+debug(ae_unittest) private struct Node
+{
+	int x;
+	FastAppender!Node children;
+}
+
+debug(ae_unittest) unittest
+{
+	import std.experimental.allocator.mallocator : Mallocator;
+	import std.meta : AliasSeq;
+
+	static struct PostMove
+	{
+		void opPostMove(const ref PostMove old) {}
+	}
+
+	static struct HasPostMove
+	{
+		PostMove[1] inner;
+	}
+
+	foreach (A; AliasSeq!(GCAllocator, Mallocator))
+	{
+		static assert(!__traits(compiles, { FastAppender!(PostMove, A) a; a.preallocate(1); }));
+		static assert(!__traits(compiles, { FastAppender!(HasPostMove, A) a; a.preallocate(1); }));
+	}
+
+	Node node;
+	node.children.length = 3;
+	assert(node.children.length == 3);
+}
+
+debug(ae_unittest) unittest
+{
+	static void putPure() pure
+	{
+		static struct Element
+		{
+			int* p;
+			uint marker = 123;
+		}
+
+		FastAppender!Element appender;
+		appender.put(Element(null));
+		assert(appender.peek()[0].marker == 123);
+	}
+
+	putPure();
+}
+
+debug(ae_unittest) @system unittest
+{
+	import std.experimental.allocator.mallocator : Mallocator;
+
+	struct ZeroedAllocator
+	{
+		static ZeroedAllocator instance;
+		enum alignment = Mallocator.alignment;
+
+		static void[] allocate(size_t bytes)
+		{
+			auto buffer = Mallocator.instance.allocate(bytes);
+			(cast(ubyte[])buffer)[] = 0;
+			return buffer;
+		}
+
+		static bool deallocate(void[] buffer)
+		{
+			return Mallocator.instance.deallocate(buffer);
+		}
+	}
+
+	static struct Accumulator
+	{
+		uint value = 123;
+		void opAssign(int n) { value += n; }
+	}
+
+	static assert(!hasIndirections!Accumulator && !hasElaborateAssign!Accumulator);
+	FastAppender!(Accumulator, ZeroedAllocator) appender;
+	appender.put(1);
+	assert(appender.peek()[0].value == 124);
+	appender.uncheckedPut(2);
+	assert(appender.peek()[1].value == 125);
 }
