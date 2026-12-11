@@ -15,7 +15,7 @@ module ae.utils.appender;
 
 import core.exception : onOutOfMemoryError;
 import std.algorithm.comparison : max;
-import std.experimental.allocator.common : stateSize;
+import std.experimental.allocator.common : goodAllocSize, stateSize;
 import std.experimental.allocator.gc_allocator : GCAllocator;
 import std.traits;
 
@@ -51,13 +51,27 @@ void putEx(R, U...)(auto ref R r, U items)
 struct FastAppender(I, Allocator = GCAllocator)
 {
 private:
-	enum PAGE_SIZE = 4096;
-	enum MIN_SIZE  = PAGE_SIZE / 2 + 1; // smallest size that can expand
-
 	alias T = Unqual!I;
+	// Druntime's conservative GC uses 4 KiB pages (conservative/gc.d).
+	enum gcPageSize = 4096;
+	// Only built-in scalar assignments can write a fresh slot without
+	// consulting its previous value, including assignments to their arrays.
+	enum initializeStorage = !plainAssignment!T;
 
-	T* cursor, start, end;
+	template plainAssignment(E)
+	{
+		static if (is(E == A[n], A, size_t n))
+			enum plainAssignment = plainAssignment!A;
+		else
+			enum plainAssignment = isScalarType!E;
+	}
+
+	void[] storage;
+	T* cursor;
 	bool unique; // Holding a unique reference to the buffer?
+
+	T* start() @trusted { return cast(T*)storage.ptr; }
+	T* end() @trusted { return start + capacity; }
 
 	void reserve(size_t len) @trusted
 	{
@@ -65,58 +79,65 @@ private:
 		static assert(!hasElaborateMove!T, "FastAppender relocates elements bitwise, but "
 			~ T.stringof ~ " has opPostMove (directly or in a field)");
 
-		immutable size = cursor-start;
-		immutable newSize = size + len;
-		immutable capacity = end-start;
+		immutable size = length;
+		immutable required = (size + len) * T.sizeof;
+		if (required <= storage.length)
+			return;
+
+		enum minBytes = 64;
+		immutable target = max(required, 2 * storage.length, minBytes);
 
 		if (start)
 		{
-			size_t extended = 0;
+			immutable oldCapacity = capacity;
 			static if (is(Allocator == GCAllocator))
 			{
-				// std.allocator does not have opportunistic extend
 				import core.memory : GC;
-				extended = GC.extend(start, (newSize - capacity) * T.sizeof,
-					(newSize * 2 - capacity) * T.sizeof) / T.sizeof;
-			}
-			else
-			{
-				static if (hasMember!(Allocator, "expand"))
+				// GC.extend rejects small-object pools in extendNoSync.
+				if (storage.length >= gcPageSize)
 				{
-					void[] buf = start[0..capacity];
-					if (allocator.expand(buf, newSize * T.sizeof))
-					{
-						assert(buf.ptr == start);
-						extended = buf.length / T.sizeof;
-					}
+					auto extended = GC.extend(start, required - storage.length, target - storage.length);
+					if (extended)
+						storage = storage.ptr[0..extended];
 				}
 			}
-			if (extended)
+			else
+			static if (hasMember!(Allocator, "expand"))
 			{
-				initializeFresh(start[capacity..extended]);
-				end = start + extended;
+				auto buffer = storage;
+				if (allocator.expand(buffer, required - storage.length))
+				{
+					assert(buffer.ptr == storage.ptr);
+					storage = buffer;
+				}
+			}
+			if (storage.length >= required)
+			{
+				static if (initializeStorage)
+					initializeFresh(start[oldCapacity..capacity]);
 				return;
 			}
 		}
 
-		enum minSize = max(1, MIN_SIZE / T.sizeof);
-		auto newCapacity = newSize < minSize ? minSize : newSize * 2;
+		void[] newStorage;
+		static if (is(Allocator == GCAllocator))
+		{
+			import core.memory : GC;
+			enum attrs = hasIndirections!T ? 0 : GC.BlkAttr.NO_SCAN;
+			auto block = GC.qalloc(target, attrs);
+			newStorage = block.base[0..block.size];
+		}
+		else
+			newStorage = allocator.allocate(allocator.goodAllocSize(target));
 
-		auto buffer = allocator.allocate(newCapacity * T.sizeof);
-		if (!buffer.ptr)
+		if (!newStorage.ptr)
 			onOutOfMemoryError();
-		scope(failure) allocator.deallocate(buffer);
-		auto newStart = cast(T*)buffer.ptr;
-		initializeFresh(newStart[size..newCapacity]);
-
-		import core.stdc.string : memcpy;
-		if (size)
-			memcpy(newStart, start, size * T.sizeof);
+		scope(failure) allocator.deallocate(newStorage);
+		relocateTo(newStorage);
 		if (unique)
-			allocator.deallocate(start[0..capacity]);
-		start = newStart;
+			allocator.deallocate(storage);
+		storage = newStorage;
 		cursor = start + size;
-		end = start + newCapacity;
 		unique = true;
 	}
 
@@ -140,6 +161,17 @@ private:
 		}
 	}
 
+	void relocateTo(void[] buffer) @trusted
+	{
+		import core.stdc.string : memcpy;
+
+		immutable size = length;
+		static if (initializeStorage)
+			initializeFresh((cast(T*)buffer.ptr)[size..buffer.length / T.sizeof]);
+		if (size)
+			memcpy(buffer.ptr, storage.ptr, size * T.sizeof);
+	}
+
 public:
 	/// The allocator.
 	static if (stateSize!Allocator)
@@ -161,7 +193,7 @@ public:
 	~this() @trusted
 	{
 		if (cursor && unique)
-			allocator.deallocate(start[0..end-start]);
+			allocator.deallocate(storage);
 	}
 
 	/// Put elements.
@@ -298,13 +330,13 @@ public:
 	/// How many items can be appended without a reallocation.
 	@property size_t capacity()
 	{
-		return end-start;
+		return storage.length / T.sizeof;
 	}
 
 	/// Resize backing buffer to the given capacity.
 	@property void capacity(size_t value)
 	{
-		immutable current = end - start;
+		immutable current = capacity;
 		assert(value >= current, "Cannot shrink capacity");
 		reserve(value - length);
 	}
@@ -317,13 +349,17 @@ public:
 
 	static if (is(I == T)) // mutable types only
 	{
-		/// Set the length (up to the current capacity).
+		/// Set the length, allocating more space if needed.
 		@property void length(size_t value) @trusted
 		{
-			if (start + value > end)
-				preallocate(start + value - end);
+			immutable oldLength = length;
+			if (value > oldLength)
+			{
+				preallocate(value - oldLength);
+				static if (!initializeStorage)
+					start[oldLength..value] = T.init;
+			}
 			cursor = start + value;
-			assert(cursor <= end);
 		}
 
 		/// Effectively empties the data, but preserves the storage for reuse.
@@ -376,6 +412,80 @@ debug(ae_unittest) @system unittest
 
 	UnsafeSink s;
 	s.putEx("hello");
+}
+
+debug(ae_unittest) @system unittest
+{
+	import core.memory : GC;
+
+	pragma(inline, false)
+	static void appendPointer(ref FastAppender!(int*) appender)
+	{
+		appender.put(new int(42));
+	}
+
+	FastAppender!(int*) appender;
+	appendPointer(appender);
+	assert(!(GC.getAttr(GC.addrOf(appender.peek().ptr)) & GC.BlkAttr.NO_SCAN));
+	GC.collect();
+	assert(*appender.peek()[0] == 42);
+}
+
+debug(ae_unittest) @safe unittest
+{
+	import std.meta : AliasSeq;
+
+	foreach (T; AliasSeq!(char, ubyte))
+	{
+		FastAppender!T appender;
+		enum written = cast(T) 'x';
+		appender.put(written);
+		appender.length = appender.capacity + 1;
+		assert(appender.peek()[0] == written);
+		foreach (value; appender.peek()[1..$])
+			assert(value == T.init);
+	}
+}
+
+debug(ae_unittest) @safe unittest
+{
+	import std.meta : AliasSeq;
+
+	foreach (T; AliasSeq!(char, ubyte))
+	{
+		FastAppender!T appender;
+		appender.put(cast(T) 'x');
+		appender.clear();
+		appender.length = 1;
+		assert(appender.peek()[0] == T.init);
+	}
+}
+
+debug(ae_unittest) @system unittest
+{
+	import core.memory : GC;
+
+	auto appender = FastAppender!ubyte(8192);
+	appender.put(ubyte(42));
+	auto original = appender.peek().ptr;
+	auto bytes = GC.sizeOf(original);
+	assert(appender.capacity == bytes);
+
+	// Only require in-place growth when this block has free pages after it.
+	// Restore its original size before exercising the appender's growth.
+	if (GC.extend(original, bytes, bytes))
+	{
+		auto restored = GC.realloc(original, bytes);
+		assert(restored == original);
+		assert(GC.sizeOf(original) == bytes);
+
+		appender.length = bytes;
+		appender.put(ubyte(43));
+		assert(appender.peek().ptr == original);
+		assert(appender.capacity == 2 * bytes);
+		assert(appender.peek()[0] == 42);
+		assert(appender.peek()[$ - 1] == 43);
+	}
 }
 
 debug(ae_unittest) private struct RelocationProbe
