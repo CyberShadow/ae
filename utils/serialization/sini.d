@@ -454,7 +454,7 @@ debug(ae_unittest) unittest
 
 	SiniWriter!StringBuilder writer;
 	Serializer.Impl!Object.read(&writer, cfg);
-	auto iniOut = writer.output.get();
+	auto iniOut = writer.output.finish();
 
 	auto result = parseSiniString!Config(iniOut);
 	assert(result.server.host == "localhost");
@@ -488,7 +488,7 @@ debug(ae_unittest) unittest
 
 	SiniWriter!StringBuilder writer;
 	Serializer.Impl!Object.read(&writer, cfg);
-	auto iniOut = writer.output.get();
+	auto iniOut = writer.output.finish();
 
 	auto result = parseSiniString!Config(iniOut);
 	assert(result.server.host == "example.com");
@@ -514,7 +514,7 @@ debug(ae_unittest) unittest
 	{
 		SiniWriter!StringBuilder writer;
 		Serializer.Impl!Object.read(&writer, Fields(Nested("a"), Nested("b"), "v", "k", "a"));
-		auto lines = writer.output.get().splitLines();
+		auto lines = writer.output.finish().splitLines();
 		SiniParser.read(lines, sink);
 	}
 

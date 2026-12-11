@@ -574,7 +574,7 @@ string tokensToString(const(JsonToken)[] tokens)
 	StringBuilder output;
 	foreach (ref tok; tokens)
 		output.put(tok.rawValue);
-	return output.get();
+	return output.finish();
 }
 
 // ===========================================================================
@@ -1039,7 +1039,8 @@ debug(ae_unittest) unittest
 
 	JsonWriter!StringBuilder writer;
 	converter.read(&writer);
-	assert(writer.get() == json, writer.get());
+	auto result = writer.finish();
+	assert(result == json, result);
 }
 
 // Pretty-printed JSON round-trip through tokens
@@ -1208,7 +1209,7 @@ debug(ae_unittest) unittest
 
 	JsonWriter!StringBuilder writer;
 	converter.readValue(&writer, pos);
-	assert(writer.get() == "42");
+	assert(writer.finish() == "42");
 	assert(pos == converter.tokens.length);
 }
 

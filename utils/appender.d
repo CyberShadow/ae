@@ -44,7 +44,7 @@ void putEx(R, U...)(auto ref R r, U items)
 @safe:
 
 /// Noncopyable appender. Elements must support bitwise relocation.
-/// Storage growth moves elements without
+/// Storage growth or compaction by `finish()` moves elements without
 /// calling postblits, constructors, destructors, or move hooks.
 /// This leaves pointers into an element pointing at its old address.
 /// Element types with opPostMove, directly or in a field, are rejected.
@@ -68,7 +68,6 @@ private:
 
 	void[] storage;
 	T* cursor;
-	bool unique; // Holding a unique reference to the buffer?
 
 	T* start() @trusted { return cast(T*)storage.ptr; }
 	T* end() @trusted { return start + capacity; }
@@ -134,11 +133,10 @@ private:
 			onOutOfMemoryError();
 		scope(failure) allocator.deallocate(newStorage);
 		relocateTo(newStorage);
-		if (unique)
+		if (storage.ptr)
 			allocator.deallocate(storage);
 		storage = newStorage;
 		cursor = start + size;
-		unique = true;
 	}
 
 	void initializeFresh(T[] elements) @trusted
@@ -192,7 +190,7 @@ public:
 
 	~this() @trusted
 	{
-		if (cursor && unique)
+		if (storage.ptr)
 			allocator.deallocate(storage);
 	}
 
@@ -310,19 +308,47 @@ public:
 		put(item);
 	}
 
-	/// Get a reference to the buffer.
-	/// Ownership of the buffer is passed to the caller
-	/// (Appender will not deallocate it after this call).
-	I[] get()
+	/// Transfer the contents to the caller, compacting the allocation to
+	/// the result length. Release it with the same allocator if needed.
+	/// The appender becomes empty and keeps its allocator. Returns null
+	/// if there were no contents.
+	I[] finish() @trusted
 	{
-		unique = false;
-		return peek();
+		immutable size = length;
+		immutable bytes = size * T.sizeof;
+		auto result = storage;
+
+		if (bytes == 0)
+		{
+			if (storage.ptr)
+				allocator.deallocate(storage);
+			result = null;
+		}
+		else if (bytes < storage.length)
+		{
+			static if (hasMember!(Allocator, "reallocate"))
+			{
+				if (!allocator.reallocate(result, bytes))
+					onOutOfMemoryError();
+			}
+			else
+			{
+				result = allocator.allocate(bytes);
+				if (!result.ptr)
+					onOutOfMemoryError();
+				scope(failure) allocator.deallocate(result);
+				relocateTo(result);
+				allocator.deallocate(storage);
+			}
+		}
+
+		storage = null;
+		cursor = null;
+		return (cast(I*)result.ptr)[0..size];
 	}
 
-	/// As with `get`, but ownership is preserved.
-	/// The return value is valid until the next allocation,
-	/// or until Appender is destroyed.
-	I[] peek() @trusted
+	/// Borrow the contents until the next mutation or destruction of the appender.
+	I[] peek() return @trusted
 	{
 		return cast(I[])start[0..cursor-start];
 	}
@@ -380,12 +406,12 @@ debug(ae_unittest) @safe unittest
 		foreach (C; AliasSeq!(char, wchar, dchar))
 		{
 			FastAppender!(C, Allocator) a;
-			assert(a.get == "");
+			assert(a.peek == "");
 			immutable C[] s = "bcd";
 			a.put(C('a'), s, C('e'));
-			assert(a.get == "abcde");
+			assert(a.peek == "abcde");
 			a.clear();
-			assert(a.get == "");
+			assert(a.peek == "");
 		}
 }
 
@@ -399,7 +425,7 @@ debug(ae_unittest) @system unittest
 		{
 			FastAppender!(C, Allocator) a;
 			a.allocate(3)[] = 'x';
-			assert(a.get == "xxx");
+			assert(a.peek == "xxx");
 		}
 }
 
@@ -486,6 +512,112 @@ debug(ae_unittest) @system unittest
 		assert(appender.peek()[0] == 42);
 		assert(appender.peek()[$ - 1] == 43);
 	}
+}
+
+debug(ae_unittest) @safe unittest
+{
+	FastAppender!char appender;
+	assert(appender.finish() is null);
+	appender.put("first");
+	auto first = appender.finish();
+	assert(appender.length == 0);
+	assert(appender.capacity == 0);
+	assert(appender.finish() is null);
+
+	appender.put("other");
+	auto second = appender.finish();
+	assert(first == "first");
+	assert(second == "other");
+}
+
+debug(ae_unittest) @system unittest
+{
+	import std.experimental.allocator.mallocator : Mallocator;
+
+	char[] result;
+	{
+		auto appender = FastAppender!(char, Mallocator)(128);
+		appender.put("malloc");
+		result = appender.finish();
+	}
+	assert(result == "malloc");
+	Mallocator.instance.deallocate(result);
+}
+
+debug(ae_unittest) @system unittest
+{
+	import std.experimental.allocator.mallocator : Mallocator;
+
+	struct Calls
+	{
+		size_t[4] allocated, deallocated;
+		size_t allocations, deallocations;
+	}
+
+	struct RecordingAllocator
+	{
+		Calls* calls;
+
+		static size_t goodAllocSize(size_t bytes) { return bytes; }
+
+		void[] allocate(size_t bytes)
+		{
+			calls.allocated[calls.allocations++] = bytes;
+			return Mallocator.instance.allocate(bytes);
+		}
+
+		bool deallocate(void[] buffer)
+		{
+			calls.deallocated[calls.deallocations++] = buffer.length;
+			return Mallocator.instance.deallocate(buffer);
+		}
+	}
+
+	Calls calls;
+	ushort[] result;
+	size_t reservedBytes;
+	{
+		FastAppender!(ushort, RecordingAllocator) appender;
+		appender.allocator = RecordingAllocator(&calls);
+		appender.preallocate(128);
+		reservedBytes = appender.capacity * ushort.sizeof;
+		appender.put(ushort(42), ushort(43));
+		assert(calls.allocations == 1);
+		assert(calls.allocated[0] == reservedBytes);
+
+		result = appender.finish();
+		assert(calls.allocations == 2);
+		assert(calls.allocated[1] == 2 * ushort.sizeof);
+		assert(calls.deallocations == 1);
+		assert(calls.deallocated[0] == reservedBytes);
+
+		appender.put(ushort(44));
+		assert(calls.allocations == 3);
+		assert(appender.peek()[0] == 44);
+	}
+	assert(calls.deallocations == 2);
+	assert(calls.deallocated[1] == calls.allocated[2]);
+	assert(result == [ushort(42), ushort(43)]);
+	RecordingAllocator allocator = RecordingAllocator(&calls);
+	allocator.deallocate(result);
+	assert(calls.deallocations == 3);
+	assert(calls.deallocated[2] == calls.allocated[1]);
+
+	int live;
+	Calls relocationCalls;
+	FastAppender!(RelocationProbe, RecordingAllocator) relocated;
+	relocated.allocator = RecordingAllocator(&relocationCalls);
+	relocated.preallocate(128);
+	import core.lifetime : emplace;
+	emplace(relocated.allocate(1).ptr, &live, 7);
+	assert(live == 1);
+
+	auto compacted = relocated.finish();
+	assert(relocationCalls.allocations == 2);
+	assert(live == 1 && compacted[0].id == 7);
+	destroy(compacted[0]);
+	assert(live == 0);
+	relocated.allocator.deallocate(compacted);
 }
 
 debug(ae_unittest) private struct RelocationProbe
@@ -672,4 +804,33 @@ debug(ae_unittest) @system unittest
 	assert(appender.peek()[0].value == 124);
 	appender.uncheckedPut(2);
 	assert(appender.peek()[1].value == 125);
+}
+
+debug(ae_unittest) @system unittest
+{
+	import core.lifetime : emplace;
+	import std.experimental.allocator.mallocator : Mallocator;
+	import std.meta : AliasSeq;
+
+	foreach (A; AliasSeq!(GCAllocator, Mallocator))
+		foreach (count; [1, 3000])
+		{
+			int live;
+			FastAppender!(RelocationProbe, A) appender;
+			if (count == 1)
+				appender.preallocate(1000);
+			foreach (i; 0 .. count)
+				emplace(appender.allocate(1).ptr, &live, i + 7);
+
+			auto elements = appender.finish();
+			assert(live == count && elements.length == count);
+			foreach (i, ref element; elements)
+				assert(element.id == i + 7 && element.live is &live);
+			foreach (ref element; elements)
+				destroy(element);
+			assert(live == 0);
+
+			static if (is(A == Mallocator))
+				Mallocator.instance.deallocate(elements);
+		}
 }

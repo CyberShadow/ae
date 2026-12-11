@@ -311,7 +311,7 @@ import ae.utils.textout;
 			sb.preallocate(str.length * 11 / 10);
 			sb.put(str[0..o]);
 			sb._putEncodedEntitiesImpl!(unicode, pred)(str[o..$]);
-			return sb.get();
+			return sb.finish();
 		}
 	}
 	return str;

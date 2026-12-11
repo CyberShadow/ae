@@ -847,5 +847,5 @@ debug(ae_unittest) unittest
 	auto parser = CborParser(data);
 	JsonWriter!(StringBuilder, JsonOptions(JsonOptions.NonStringKeys.stringify)) writer;
 	parser.read(&writer);
-	assert(writer.get() == `"nan"`);
+	assert(writer.finish() == `"nan"`);
 }

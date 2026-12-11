@@ -539,7 +539,8 @@ debug(ae_unittest) unittest
 	parser.feed(`{"name":"hello","value":42}`);
 	parser.endInput();
 
-	assert(writer.get() == `{"name":"hello","value":42}`, writer.get());
+	auto result = writer.finish();
+	assert(result == `{"name":"hello","value":42}`, result);
 }
 
 // Fiber parser -> SerializedObject
@@ -597,7 +598,8 @@ debug(ae_unittest) unittest
 		parser.feed([c]);
 	parser.endInput();
 
-	assert(writer.get() == json, writer.get());
+	auto result = writer.finish();
+	assert(result == json, result);
 }
 
 // String escapes
@@ -774,7 +776,8 @@ debug(ae_unittest) unittest
 		parser.start(&writer);
 		parser.feed(`{}`);
 		parser.endInput();
-		assert(writer.get() == `{}`, writer.get());
+		auto result = writer.finish();
+		assert(result == `{}`, result);
 	}
 	{
 		JsonWriter!StringBuilder writer;
@@ -782,7 +785,8 @@ debug(ae_unittest) unittest
 		parser.start(&writer);
 		parser.feed(`[]`);
 		parser.endInput();
-		assert(writer.get() == `[]`, writer.get());
+		auto result = writer.finish();
+		assert(result == `[]`, result);
 	}
 }
 

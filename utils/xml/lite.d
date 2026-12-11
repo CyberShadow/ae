@@ -109,7 +109,7 @@ class XmlNode
 	{
 		XmlWriter writer;
 		writeTo(writer);
-		return writer.output.get();
+		return writer.output.finish();
 	}
 
 	/// Return pretty-printed XML string (with indentation).
@@ -117,7 +117,7 @@ class XmlNode
 	{
 		PrettyXmlWriter writer;
 		writeTo(writer);
-		return writer.output.get();
+		return writer.output.finish();
 	}
 
 	/// Write to an `XmlWriter`.

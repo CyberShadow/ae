@@ -131,7 +131,7 @@ T[] fastReplace(T)(T[] what, T[] from, T[] to)
 			while (p);
 
 			sb.put(what);
-			return sb.get();
+			return sb.finish();
 		}
 	}
 
@@ -196,7 +196,7 @@ T[] fastReplace(T)(T[] what, T[] from, T[] to)
 
 				//sb.put(what);
 				sb.put(RAM[cast(size_t)start..cast(size_t)(what.ptr+what.length)]);
-				return sb.get();
+				return sb.finish();
 			}
 
 			assert(0);

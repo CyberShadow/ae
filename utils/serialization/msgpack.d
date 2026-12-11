@@ -920,7 +920,7 @@ debug(ae_unittest) unittest
 	auto parser = MsgpackParser(data);
 	JsonWriter!(StringBuilder, JsonOptions(JsonOptions.NonStringKeys.stringify)) writer;
 	parser.read(&writer);
-	assert(writer.get() == `"nan"`);
+	assert(writer.finish() == `"nan"`);
 }
 
 debug(ae_unittest) unittest

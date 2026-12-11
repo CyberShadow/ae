@@ -47,5 +47,5 @@ string encodeHtmlEntities(bool inAttribute = true)(string s)
 		return s;
 
 	result.put(s[start..$]);
-	return result.get();
+	return result.finish();
 }

@@ -453,8 +453,8 @@ debug(ae_unittest) unittest
 
 	JsonSerializer serializer;
 	serializer.put(value);
-	assert(serializer.writer.output.get() == toJson(value));
-	assert(serializer.writer.output.get() ==
+	assert(serializer.writer.output.peek() == toJson(value));
+	assert(serializer.writer.output.peek() ==
 		`{"integer":17,"text":"text","boolean":true,"doubleValue":1.5,"array":[1,2],"map":{"entry":3},"nested":{"value":4},"pointer":5,"nullPointer":null,"fragment":{"raw":[6]}}`);
 
 	CustomJsonSerializer!(PrettyJsonWriter!StringBuilder) prettySerializer;
@@ -462,7 +462,7 @@ debug(ae_unittest) unittest
 	// CustomJsonSerializer preserves JSONFragment bytes through putRawJson,
 	// while toPrettyJson reparses and formats fragments because its pretty sink
 	// does not expose raw passthrough.
-	assert(prettySerializer.writer.output.get() ==
+	assert(prettySerializer.writer.output.peek() ==
 `{
 	"integer" : 17,
 	"text" : "text",
@@ -489,7 +489,7 @@ debug(ae_unittest) unittest
 		JsonOptions(JsonOptions.NonStringKeys.stringify));
 	StringifySerializer stringifySerializer;
 	stringifySerializer.put(numericKeys);
-	assert(stringifySerializer.writer.output.get() == `{"7":9}`);
+	assert(stringifySerializer.writer.output.peek() == `{"7":9}`);
 
 	struct LegacyWriter
 	{
@@ -520,7 +520,7 @@ debug(ae_unittest) unittest
 
 	CustomJsonSerializer!LegacyWriter legacySerializer;
 	legacySerializer.put(LegacyValue(7, JSONFragment(`{"raw":[8]}`)));
-	assert(legacySerializer.writer.output.get() ==
+	assert(legacySerializer.writer.output.peek() ==
 		`{"number":7,"fragment":{"raw":[8]}}`);
 }
 
@@ -560,7 +560,7 @@ debug(ae_unittest) unittest
 
 	JsonWriter!StringBuilder stringBuilderWriter;
 	stringBuilderWriter.beginArray();
-	assert(stringBuilderWriter.output.get() == "[");
+	assert(stringBuilderWriter.output.peek() == "[");
 }
 
 private struct Escapes

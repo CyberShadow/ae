@@ -218,7 +218,7 @@ public:
 			data = data[endpos+2 .. $];
 		}
 		sb.put(data);
-		return sb.get();
+		return sb.finish();
 	}
 
 	/// Load a template from the given file name,

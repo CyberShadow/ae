@@ -69,14 +69,14 @@ final class XmlBuildNode
 	{
 		XmlWriter writer;
 		writeTo(writer);
-		return writer.output.get();
+		return writer.output.finish();
 	} ///
 
 	string toPrettyString() const
 	{
 		PrettyXmlWriter writer;
 		writeTo(writer);
-		return writer.output.get();
+		return writer.output.finish();
 	} ///
 
 	/// Write to an `XmlWriter`.

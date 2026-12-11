@@ -385,7 +385,7 @@ if (isFormattableTime!Time)
 	enum maxSize = timeFormatSize(fmt);
 	auto result = StringBuilder(maxSize);
 	putTime!fmt(result, t);
-	return result.get();
+	return result.finish();
 }
 
 /// ditto
@@ -402,7 +402,7 @@ if (isFormattableTime!Time)
 {
 	auto result = StringBuilder(timeFormatSize(fmt));
 	putTime(result, t, fmt);
-	return result.get();
+	return result.finish();
 }
 
 /// ditto
@@ -410,7 +410,7 @@ deprecated string formatTime(string fmt, SysTime t = Clock.currTime()) @safe
 {
 	auto result = StringBuilder(48);
 	putTime(result, fmt, t);
-	return result.get();
+	return result.finish();
 }
 
 /// ditto

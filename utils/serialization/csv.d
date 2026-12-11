@@ -473,7 +473,7 @@ string toCsv(CsvOptions csvOptions = CsvOptions.init, T)(auto ref T value)
 	import ae.utils.textout : StringBuilder;
 	CsvWriter!(StringBuilder, csvOptions) writer;
 	Serializer.Impl!Object.read(&writer, value);
-	return writer.output.get();
+	return writer.output.finish();
 }
 
 // ---------------------------------------------------------------------------

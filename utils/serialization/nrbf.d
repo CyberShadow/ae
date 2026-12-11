@@ -1063,7 +1063,7 @@ debug(ae_unittest) unittest
 	auto parser = NrbfParser(data);
 	JsonWriter!() writer;
 	parser.read(&writer);
-	assert(writer.get() == `{"value":"nan"}`);
+	assert(writer.finish() == `{"value":"nan"}`);
 }
 
 // Char fields: multibyte UTF-8, followed by another field to check the cursor

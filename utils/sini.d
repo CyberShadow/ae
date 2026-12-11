@@ -775,7 +775,7 @@ S formatIni(S = string, T)(
 	}
 
 	visitWithPath!(visitor, S)(null, value);
-	return writer.writer.get().prettifyIni;
+	return writer.writer.finish().prettifyIni;
 }
 
 debug(ae_unittest) unittest

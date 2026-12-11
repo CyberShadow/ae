@@ -27,7 +27,7 @@ deprecated alias IsStringSink = isStringSink;
 // **************************************************************************
 
 /// Appender instantiations for building strings.
-alias FastAppender!(immutable(char)) StringBuilder; /// Immutable (single-use) variant.
+alias FastAppender!(immutable(char)) StringBuilder; /// Immutable output variant.
 alias FastAppender!           char   StringBuffer ; /// Reusable variant.
 
 static assert(isStringSink!StringBuilder);
@@ -37,7 +37,7 @@ debug(ae_unittest) unittest
 {
 	StringBuilder sb;
 	sb.put("Hello", ' ', "world!");
-	assert(sb.get() == "Hello world!");
+	assert(sb.peek() == "Hello world!");
 }
 
 debug(ae_unittest) unittest
@@ -48,7 +48,7 @@ debug(ae_unittest) unittest
 	string s;
 	foreach (n; 0..4096)
 		s ~= "Hello world!";
-	assert(sb.get() == s);
+	assert(sb.peek() == s);
 }
 
 // **************************************************************************
@@ -168,7 +168,7 @@ debug(ae_unittest) unittest
 {
 	StringBuilder sb;
 	put(sb, 'Я');
-	assert(sb.get() == "Я");
+	assert(sb.peek() == "Я");
 }
 
 import std.traits;
@@ -195,7 +195,7 @@ debug(ae_unittest) @safe unittest
 		import std.conv;
 		StringBuilder sb;
 		put(sb, n);
-		assert(sb.get() == text(n), sb.get() ~ "!=" ~ text(n));
+		assert(sb.peek() == text(n), sb.peek() ~ "!=" ~ text(n));
 	}
 
 	test(0);

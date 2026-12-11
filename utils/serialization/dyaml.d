@@ -407,7 +407,7 @@ debug(ae_unittest) unittest
 	JsonWriter!StringBuilder writer;
 	YamlParser.read(node, &writer);
 
-	auto json = writer.get();
+	auto json = writer.finish();
 	// Should contain both fields (order may vary due to YAML mapping)
 	import std.algorithm.searching : canFind;
 	assert(json.canFind(`"name"`), json);

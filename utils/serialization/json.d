@@ -78,7 +78,7 @@ struct JSONFragment
 		temp.handle(v);
 		JsonWriter!StringBuilder writer;
 		temp.read(&writer);
-		json = writer.get();
+		json = writer.finish();
 	}
 }
 
@@ -1114,10 +1114,10 @@ struct JsonWriter(Output = StringBuilder, JsonOptions options = JsonOptions.init
 		}
 	}
 
-	/// Get the JSON string output.
-	auto get()
+	/// Finish and return the JSON output.
+	auto finish()
 	{
-		return output.get();
+		return output.finish();
 	}
 
 	/// Write a pre-rendered JSON value verbatim (zero-copy raw-text path).
@@ -1276,9 +1276,9 @@ struct PrettyJsonWriter(Output = StringBuilder, char indent = '\t', string newLi
 		}
 	}
 
-	auto get()
+	auto finish()
 	{
-		return output.get();
+		return output.finish();
 	}
 }
 
@@ -1287,7 +1287,7 @@ string toPrettyJson(T)(auto ref T v)
 {
 	PrettyJsonWriter!StringBuilder writer;
 	JsonCustomSerializer.Impl!Object.read(&writer, v);
-	return writer.get();
+	return writer.finish();
 }
 
 // ---------------------------------------------------------------------------
@@ -1399,7 +1399,7 @@ template JsonDeserializeTransform(T)
 					temp.handle(v);
 					JsonWriter!StringBuilder writer;
 					temp.read(&writer);
-					target.json = writer.get();
+					target.json = writer.finish();
 				}
 			}
 
@@ -1493,7 +1493,7 @@ string toJson(JsonOptions options = JsonOptions.init, SerializerOptions serOptio
 {
 	JsonWriter!(StringBuilder, options) writer;
 	CustomSerializer!(JsonSerializeTransform, serOptions).Impl!Object.read(&writer, v);
-	return writer.get();
+	return writer.finish();
 }
 
 // ---------------------------------------------------------------------------
@@ -1786,7 +1786,7 @@ debug(ae_unittest) unittest
 	// Path 4: SerializedObject -> JSON string
 	JsonWriter!StringBuilder writer;
 	store.read(&writer);
-	auto jsonOut = writer.get();
+	auto jsonOut = writer.finish();
 	auto reparsed = jsonParse!TestStruct(jsonOut);
 	assert(reparsed.a == 42);
 	assert(reparsed.name == "hello");
@@ -1850,7 +1850,7 @@ debug(ae_unittest) unittest
 
 	JsonWriter!StringBuilder writer;
 	store.read(&writer);
-	auto jsonOut = writer.get();
+	auto jsonOut = writer.finish();
 
 	auto result = jsonParse!TestStruct(jsonOut);
 	assert(result.a == 42);
@@ -1868,7 +1868,8 @@ debug(ae_unittest) unittest
 	auto parser = JsonParser!(immutable(char))(input, 0);
 	JsonWriter!StringBuilder writer;
 	parser.read(&writer);
-	assert(writer.get() == input, writer.get());
+	auto result = writer.finish();
+	assert(result == input, result);
 }
 
 // Float handling
@@ -2121,7 +2122,8 @@ debug(ae_unittest) unittest
 	// Plain Serializer serializes the struct fields, ignoring toJSON
 	JsonWriter!StringBuilder writer;
 	Serializer.Impl!Object.read(&writer, Wrapper(42));
-	assert(writer.get() == `{"value":42}`, writer.get());
+	auto result = writer.finish();
+	assert(result == `{"value":42}`, result);
 }
 
 // JSONFragment support
@@ -2296,7 +2298,7 @@ debug(ae_unittest) unittest
 		enum opts = JsonOptions(JsonOptions.NonStringKeys.asIs);
 		JsonWriter!(StringBuilder, opts) writer;
 		JsonCustomSerializer.Impl!Object.read(&writer, [3: 4]);
-		auto json = writer.get();
+		auto json = writer.finish();
 		// Non-standard JSON: {3:4}
 		assert(json == `{3:4}`, json);
 	}
@@ -2723,4 +2725,48 @@ debug(ae_unittest) unittest
 	auto rawKeys = jsonParse!(int[JSONFragment], asIs)(input);
 	assert(rawKeys[JSONFragment(`"\u0061"`)] == 1);
 	assert(rawKeys.keys[0].json.ptr == input.ptr + 1);
+}
+
+debug(ae_unittest) @system unittest
+{
+	import core.memory : GC;
+
+	auto json = toJson("small!");
+	assert(json == `"small!"`);
+	auto block = GC.addrOf(json.ptr);
+	assert(block == json.ptr);
+	assert(GC.getAttr(block) & GC.BlkAttr.NO_SCAN);
+	auto bytes = GC.sizeOf(block);
+	assert(bytes >= json.length && bytes <= 2 * json.length);
+}
+
+debug(ae_unittest) @system unittest
+{
+	import core.memory : GC;
+
+	auto input = new char[9000];
+	input[] = 'x';
+	auto json = toJson(input);
+	assert(json.length == input.length + 2);
+	assert(json[0] == '"' && json[$ - 1] == '"');
+	assert(json[1..$ - 1] == input);
+	auto block = GC.addrOf(json.ptr);
+	assert(block == json.ptr);
+	assert(GC.getAttr(block) & GC.BlkAttr.NO_SCAN);
+	auto bytes = GC.sizeOf(block);
+	assert(bytes >= json.length && bytes < json.length + 4096);
+
+	JsonWriter!StringBuilder writer;
+	writer.output.preallocate(16384);
+	JsonCustomSerializer.Impl!Object.read(&writer, input);
+	const before = GC.sizeOf(writer.output.peek().ptr);
+	assert(before >= json.length + 4096);
+
+	auto compacted = writer.finish();
+	assert(compacted == json);
+	auto compactedBlock = GC.addrOf(compacted.ptr);
+	assert(GC.getAttr(compactedBlock) & GC.BlkAttr.NO_SCAN);
+	const after = GC.sizeOf(compactedBlock);
+	assert(after == bytes);
+	assert(before - after >= 4096);
 }

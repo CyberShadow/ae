@@ -525,7 +525,7 @@ string toXml(T)(auto ref T value, string rootTag = "root")
 	XmlWriter!StringBuilder writer;
 	writer.currentTag = rootTag;
 	Serializer.Impl!Object.read(&writer, value);
-	return writer.output.get();
+	return writer.output.finish();
 }
 
 // ---------------------------------------------------------------------------

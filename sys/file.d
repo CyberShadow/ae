@@ -2919,7 +2919,7 @@ string safeReadln(File f)
 		if (result[0] == '\x0A')
 			break;
 	}
-	return buf.get();
+	return buf.finish();
 }
 
 // ****************************************************************************

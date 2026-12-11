@@ -1689,7 +1689,7 @@ debug(ae_unittest) unittest
 	JsonWriter!StringBuilder writer;
 	auto filter = envelopeUnwrapFilter(&writer, "type", ["image", "text"]);
 	Serializer.Impl!Object.read(&filter, original);
-	auto json = writer.get();
+	auto json = writer.finish();
 
 	auto parsed = jsonParse!(SerializedObject!()[string])(json);
 	assert(parsed["type"].deserializeTo!string == "image");
@@ -1719,7 +1719,7 @@ debug(ae_unittest) unittest
 	JsonWriter!StringBuilder writer;
 	auto writeFilter = envelopeUnwrapFilter(&writer, "type", ["image", "text"]);
 	Serializer.Impl!Object.read(&writeFilter, result);
-	auto jsonOut = writer.get();
+	auto jsonOut = writer.finish();
 
 	auto parsed = jsonParse!(string[string])(jsonOut);
 	assert(parsed["type"] == "text");
@@ -1747,7 +1747,7 @@ debug(ae_unittest) unittest
 	JsonWriter!StringBuilder writer;
 	auto writeFilter = envelopeUnwrapFilter(&writer, "type", ["image", "text"]);
 	Serializer.Impl!Object.read(&writeFilter, result);
-	auto jsonOut = writer.get();
+	auto jsonOut = writer.finish();
 
 	// Re-deserialize
 	auto parser2 = JsonParser!(immutable(char))(jsonOut, 0);

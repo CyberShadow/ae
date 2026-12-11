@@ -140,7 +140,7 @@ string toDlang(T)(auto ref T value)
 	import ae.utils.textout : StringBuilder;
 	DlangWriter!StringBuilder writer;
 	Serializer.Impl!Object.read(&writer, value);
-	return writer.output.get();
+	return writer.output.finish();
 }
 
 // ---------------------------------------------------------------------------

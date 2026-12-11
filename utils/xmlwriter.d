@@ -339,7 +339,7 @@ debug(ae_unittest) unittest
 	}
 	xml.endTag!"quotes"();
 
-	auto str = xml.output.get();
+	auto str = xml.output.finish();
 	assert(str ==
 		`<?xml version="1.0" encoding="UTF-8"?>` ~
 		`<quotes>` ~

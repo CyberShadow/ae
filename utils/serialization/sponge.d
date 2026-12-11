@@ -537,7 +537,7 @@ debug(ae_unittest) unittest
 	enum options = JsonOptions(JsonOptions.NonStringKeys.stringify);
 	JsonWriter!(StringBuilder, options) writer;
 	sponge.readAt(&writer, pos);
-	assert(writer.get() == "true");
+	assert(writer.finish() == "true");
 	assert(pos == sponge.buffer.length);
 }
 

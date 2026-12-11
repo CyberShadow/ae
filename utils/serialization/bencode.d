@@ -334,7 +334,7 @@ debug(ae_unittest) unittest
 
 	BencodeWriter!StringBuilder writer;
 	Serializer.Impl!Object.read(&writer, 42);
-	assert(writer.output.get() == "i42e");
+	assert(writer.output.finish() == "i42e");
 }
 
 debug(ae_unittest) unittest
@@ -343,7 +343,7 @@ debug(ae_unittest) unittest
 
 	BencodeWriter!StringBuilder writer;
 	Serializer.Impl!Object.read(&writer, "spam");
-	assert(writer.output.get() == "4:spam");
+	assert(writer.output.finish() == "4:spam");
 }
 
 debug(ae_unittest) unittest
@@ -352,7 +352,7 @@ debug(ae_unittest) unittest
 
 	BencodeWriter!StringBuilder writer;
 	Serializer.Impl!Object.read(&writer, [1, 2, 3]);
-	assert(writer.output.get() == "li1ei2ei3ee");
+	assert(writer.output.finish() == "li1ei2ei3ee");
 }
 
 debug(ae_unittest) unittest
@@ -365,7 +365,7 @@ debug(ae_unittest) unittest
 
 	BencodeWriter!StringBuilder writer;
 	Serializer.Impl!Object.read(&writer, original);
-	auto encoded = writer.output.get();
+	auto encoded = writer.output.finish();
 
 	auto parser = BencodeParser!(immutable(char))(encoded, 0);
 	S result;
@@ -393,7 +393,7 @@ debug(ae_unittest) unittest
 	{
 		BencodeWriter!StringBuilder writer;
 		Serializer.Impl!Object.read(&writer, Fields([1], ["nested": 2], "v", "k", "a"));
-		auto data = writer.output.get();
+		auto data = writer.output.finish();
 		auto parser = BencodeParser!()(data);
 		parser.read(sink);
 		assert(parser.p == data.length);
@@ -411,7 +411,7 @@ debug(ae_unittest) unittest
 	{
 		BencodeWriter!StringBuilder writer;
 		Serializer.Impl!Object.read(&writer, tuple([1], ["nested": 2], "s"));
-		auto data = writer.output.get();
+		auto data = writer.output.finish();
 		auto parser = BencodeParser!()(data);
 		parser.read(sink);
 		assert(parser.p == data.length);

@@ -1163,7 +1163,7 @@ debug(ae_unittest) unittest
 	auto parser = BsonParser(data);
 	JsonWriter!() writer;
 	parser.read(&writer);
-	assert(writer.get() == `{"x":"nan"}`);
+	assert(writer.finish() == `{"x":"nan"}`);
 }
 
 // Declared lengths that exceed the input must be rejected cleanly
