@@ -225,7 +225,7 @@ protected:
 		bodyDecoder = createBodyDecoder(&onBodyFinished);
 		auto rest = move(headerBuffer);
 		if (!bodyDecoder)
-			return onDone(rest[], null, false);
+			return onDone(rest[]);
 
 		bodyDecoder.handleReadData = &onBodyData;
 		bodyDecoder.handleDisconnect = &onDisconnect;
@@ -272,42 +272,31 @@ protected:
 
 	private void onBodyFinished(scope Data[] rest)
 	{
-		onDone(rest, null, false);
+		onDone(rest);
 	}
 
-	/// Called when we've read the entirety of the response.
-	/// Any left-over data is in `rest`.
-	/// `disconnectReason` is `null` if there was no disconnect.
-	void onDone(scope Data[] rest, string disconnectReason, bool error)
+	/// Called when body framing has delimited the current response.
+	/// `rest` holds any bytes that followed it in the same read.
+	void onDone(scope Data[] rest)
 	{
 		auto response = finalizeResponse();
-		if (error)
-			response = null; // Discard partial response
-
-		if (disconnectReason)
+		if (keepAlive)
 		{
-			assert(rest is null);
+			if (isIdle())
+				onIdle();
+			else
+				expectResponse();
 		}
 		else
 		{
-			if (keepAlive)
-			{
-				if (isIdle())
-					onIdle();
-				else
-					expectResponse();
-			}
-			else
-			{
-				enforce(rest.bytes.length == 0, "Left-over data after non-keepalive response");
-				conn.disconnect("All data read");
-			}
+			enforce(rest.bytes.length == 0, "Left-over data after non-keepalive response");
+			conn.disconnect("All data read");
 		}
 
 		// Dispatch this response before parsing the next one. If the
 		// handler closes the connection, onDisconnect clears these bytes.
 		headerBuffer ~= rest;
-		submitResponse(response, disconnectReason);
+		submitResponse(response, null);
 		if (headerBuffer.bytes.length)
 			onHeaderData(null);
 	}
@@ -344,20 +333,33 @@ protected:
 	{
 		headerBuffer = DataVec.init;
 
-		// If an error occurred, drain the entire queue, otherwise we
-		// will retry indefinitely.  Retrying is not our responsibility.
+		// Retire the dead connection's requests before a callback can queue
+		// work for a new connection.
+		auto pending = inFlight.length;
+		HttpResponse response;
+		if (pending)
+		{
+			bool complete = type != DisconnectType.error;
+			response = finalizeResponse();
+			if (!complete)
+				response = null;
+			inFlight = null;
+		}
+
+		// On error, fail the requests that were queued at disconnect too.
 		if (type == DisconnectType.error)
-			while (requestQueue.length)
-				cast(void) getNextRequest();
+		{
+			pending += requestQueue.length;
+			requestQueue = null;
+		}
 
-		// If we were expecting any more responses, we're not getting them.
-		while (inFlight.length > 0)
-			onDone(null, reason.nonNull, type == DisconnectType.error);
-
-		// If there are more requests queued (keepAlive == false),
-		// reconnect and keep going.
+		// Start any surviving queued work before dispatching callbacks.
+		// request() can then start a connection only if none is underway.
 		if (requestQueue.length)
 			connect(requestQueue[0]);
+
+		foreach (index; 0 .. pending)
+			submitResponse(index == 0 ? response : null, reason.nonNull);
 
 		// Call the user disconnect handler, if one bas been set.
 		if (handleDisconnect)
@@ -1089,6 +1091,33 @@ debug(ae_unittest) unittest // Repeated Content-Length is ambiguous
 	client.request(new HttpRequest("http://127.0.0.1:" ~ to!string(port)));
 	socketManager.loop();
 	assert(responses == 1);
+}
+
+debug(ae_unittest) unittest // A close-delimited response callback can start a new request
+{
+	auto server = new TcpServer;
+	int connections;
+	server.handleAccept = (TcpConnection peer) {
+		auto body = ++connections == 1 ? "one" : "two";
+		peer.handleReadData = (Data data) {
+			peer.send(Data(("HTTP/1.0 200 OK\r\n\r\n" ~ body).asBytes));
+			peer.disconnect();
+			if (connections == 2)
+				server.close();
+		};
+	};
+	auto url = "http://127.0.0.1:" ~ to!string(server.listen(0, "127.0.0.1"));
+	auto client = new HttpClient(5.seconds);
+	string[] bodies;
+	client.handleResponse = (HttpResponse response, string reason) {
+		assert(response, reason);
+		bodies ~= cast(string) response.getContent().toGC();
+		if (bodies.length == 1)
+			client.request(new HttpRequest(url));
+	};
+	client.request(new HttpRequest(url));
+	socketManager.loop();
+	assert(connections == 2 && bodies == ["one", "two"]);
 }
 
 debug(ae_unittest) unittest // An unsolicited second response is a protocol error
