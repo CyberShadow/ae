@@ -25,7 +25,7 @@ import ae.sys.data : Data;
 import ae.utils.array : asBytes;
 
 /// An SSE (Server-Sent Events) connection that formats and sends events
-/// over an underlying connection (typically a `ChunkedEncodingAdapter`).
+/// over an underlying connection.
 ///
 /// SSE is a unidirectional protocol — this class only sends events, it does
 /// not read from the connection. Each method sends a complete SSE message
@@ -136,9 +136,9 @@ import ae.net.http.server : BaseHttpServerConnection;
 /// Start an SSE response on the given HTTP server connection.
 ///
 /// Sends response headers with `Content-Type: text/event-stream`,
-/// `Cache-Control: no-cache`, and `Transfer-Encoding: chunked`, then returns
-/// an `SseConnection`. Events sent to the returned connection are formatted
-/// as SSE and chunked-encoded.
+/// and `Cache-Control: no-cache`, then returns an `SseConnection`. The body
+/// uses chunked encoding for HTTP/1.1 and later and is delimited by closing
+/// the connection for HTTP/1.0.
 ///
 /// Usage:
 /// ---

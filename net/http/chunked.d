@@ -282,11 +282,13 @@ private:
 import ae.net.http.common : HttpResponse, HttpStatusCode;
 import ae.net.http.server : BaseHttpServerConnection;
 
-/// Start a chunked transfer-encoded response on the given HTTP server connection.
+/// Start a streamed response on the given HTTP server connection.
 ///
-/// Sends the response headers with `Transfer-Encoding: chunked` and returns
-/// an `IConnection`. Data sent to the returned connection is chunked-encoded.
-/// Disconnecting it sends the terminal chunk and closes the connection.
+/// Returns an `IConnection` that sends a chunked body for HTTP/1.1 and later.
+/// Disconnecting sends the terminal chunk for HTTP/1.1 and later and closes
+/// the connection. For HTTP/1.0, closing the connection delimits the body.
+/// The response must have neither a Content-Length nor a Transfer-Encoding
+/// header when passed to this function.
 ///
 /// This uses `upgrade` internally, so the HTTP connection is fully detached
 /// and will not accept further requests (no keep-alive).
@@ -302,19 +304,55 @@ import ae.net.http.server : BaseHttpServerConnection;
 ///     // stream is now an IConnection
 ///     stream.send(Data("hello".asBytes));
 ///     // ...
-///     stream.disconnect(); // sends terminal chunk
+///     stream.disconnect(); // finishes the body and closes the connection
 /// };
 /// ---
 ///
 /// See_Also: The WebSockets implementation in `ae.net.http.websocket`
 /// which uses the same `upgrade` pattern.
-ChunkedEncodingAdapter startChunkedResponse(BaseHttpServerConnection conn, HttpResponse response)
+IConnection startChunkedResponse(BaseHttpServerConnection conn, HttpResponse response)
 {
-	response.headers["Transfer-Encoding"] = "chunked";
+	assert("Content-Length" !in response.headers && "Transfer-Encoding" !in response.headers,
+		"startChunkedResponse owns response framing");
+	bool chunked = conn.currentRequest.protocolVersion != "1.0";
+	if (chunked)
+		response.headers["Transfer-Encoding"] = "chunked";
 	conn.persistent = false;
 	conn.sendHeaders(response);
 	auto upgrade = conn.upgrade();
-	return new ChunkedEncodingAdapter(upgrade.conn);
+	return chunked ? new ChunkedEncodingAdapter(upgrade.conn) : upgrade.conn;
+}
+
+debug(ae_unittest) unittest
+{
+	import core.exception : AssertError;
+	import std.exception : assertThrown;
+	import ae.net.asockets : TcpConnection, socketManager;
+	import ae.net.http.common : HttpRequest;
+	import ae.net.http.server : HttpServer, HttpServerConnection;
+
+	auto server = new HttpServer;
+	server.handleRequest = (HttpRequest request, HttpServerConnection conn) {
+		foreach (name; ["Content-Length", "Transfer-Encoding"])
+		{
+			auto response = new HttpResponse;
+			response.status = HttpStatusCode.OK;
+			response.headers[name] = "0";
+			assertThrown!AssertError(startChunkedResponse(conn, response));
+		}
+		auto response = new HttpResponse;
+		response.status = HttpStatusCode.OK;
+		startChunkedResponse(conn, response).disconnect();
+		server.close();
+	};
+	auto port = server.listen(0, "127.0.0.1");
+	auto client = new TcpConnection;
+	client.handleConnect = {
+		client.send(Data("GET / HTTP/1.0\r\nHost: localhost\r\n\r\n".asBytes));
+	};
+	client.handleReadData = (Data data) {};
+	client.connect("127.0.0.1", port);
+	socketManager.loop();
 }
 
 debug(ae_unittest) unittest
@@ -448,3 +486,54 @@ debug(ae_unittest) unittest
 	assert(restStr == "GET / HTTP", restStr);
 }
 
+
+debug(ae_unittest) unittest
+{
+	import std.algorithm.searching : canFind, startsWith;
+	import std.string : indexOf;
+
+	import ae.net.asockets : TcpConnection, socketManager;
+	import ae.net.http.common : HttpRequest;
+	import ae.net.http.server : HttpServer, HttpServerConnection;
+	import ae.net.http.sse : startSseResponse;
+
+	foreach (versionString; ["1.1", "1.0"])
+	{
+		auto server = new HttpServer;
+		server.handleRequest = (HttpRequest request, HttpServerConnection conn) {
+			auto sse = startSseResponse(conn);
+			sse.sendEvent("hello");
+			sse.disconnect();
+			server.close();
+		};
+		auto port = server.listen(0, "127.0.0.1");
+
+		string response;
+		auto client = new TcpConnection;
+		client.handleConnect = {
+			client.send(Data(("GET / HTTP/" ~ versionString ~ "\r\nHost: x\r\n\r\n").asBytes));
+		};
+		client.handleReadData = (Data data) {
+			data.enter((contents) { response ~= contents.as!(const(char)[]); });
+		};
+		client.connect("127.0.0.1", port);
+
+		socketManager.loop();
+
+		assert(response.startsWith("HTTP/" ~ versionString ~ " 200"), response);
+		auto headerEnd = response.indexOf("\r\n\r\n");
+		assert(headerEnd >= 0, response);
+		auto headers = response[0 .. headerEnd];
+		auto body = response[headerEnd + 4 .. $];
+		if (versionString == "1.0")
+		{
+			assert(!headers.canFind("\r\nTransfer-Encoding:"), response);
+			assert(body == "data: hello\n\n", response);
+		}
+		else
+		{
+			assert(headers.canFind("\r\nTransfer-Encoding: chunked"), response);
+			assert(body == "D\r\ndata: hello\n\n\r\n0\r\n\r\n", response);
+		}
+	}
+}
