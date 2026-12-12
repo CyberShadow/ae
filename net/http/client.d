@@ -32,7 +32,7 @@ import ae.sys.timing : mainTimer, Timer, TimerTask;
 import ae.net.ietf.headerparse;
 import ae.net.ietf.url;
 import ae.net.ssl;
-import ae.sys.dataset : DataVec, bytes, joinToGC;
+import ae.sys.dataset : DataVec, bytes, joinData, joinToGC;
 import ae.utils.array : as, asBytes, asSlice, nonNull, shift;
 import ae.utils.exception : CaughtException;
 import ae.sys.data;
@@ -43,6 +43,7 @@ debug(HTTP) import std.stdio : stderr;
 public import ae.net.http.common;
 
 /// Implements a HTTP client connection to a single server.
+/// Responses with repeated Content-Length fields are rejected.
 class HttpClient
 {
 protected:
@@ -56,7 +57,7 @@ protected:
 	HttpRequest[] inFlight; // Sent requests awaiting responses.
 
 	DataVec headerBuffer; // Received but un-parsed headers
-	size_t expect;    // How much data do we expect to receive in the current request (size_t.max if until disconnect)
+	ConnectionAdapter bodyDecoder;
 
 	/// Connect to a request's destination.
 	void connect(HttpRequest request)
@@ -161,16 +162,12 @@ protected:
 		if (inFlight.length > 0)
 		{
 			conn.handleReadData = &onNewResponse;
-			expect = 0;
 		}
 	}
 
 	/// Received data handler used while we are receiving headers.
 	void onNewResponse(Data data)
 	{
-		if (timer)
-			timer.markNonIdle();
-
 		onHeaderData(data.asSlice);
 	}
 
@@ -188,6 +185,7 @@ protected:
 
 			if (!parseHeaders(headerBuffer, statusLine, headers))
 				return;
+			enforce(inFlight.length, "HTTP response has no matching request");
 
 			debug(HTTP)
 			{
@@ -223,43 +221,46 @@ protected:
 			return onHeaderData(null);
 		}
 
-		expect = size_t.max;
-		// TODO: HEAD responses have Content-Length but no data!
-		// We need to save a copy of the request (or at least the method) for that...
-		if ("Content-Length" in currentResponse.headers)
-			expect = currentResponse.headers["Content-Length"].strip().to!size_t();
-
-		conn.handleReadData = &onContinuation;
-
-		// Any remaining data in headerBuffer is now part of the response body
-		// (and maybe even the headers of the next pipelined response).
+		bodyDecoder = createBodyDecoder(&onBodyFinished);
 		auto rest = move(headerBuffer);
-		onData(rest[]);
+		if (!bodyDecoder)
+			return onDone(rest[], null, false);
+
+		bodyDecoder.handleReadData = &onBodyData;
+		bodyDecoder.handleDisconnect = &onDisconnect;
+		if (rest.bytes.length)
+			bodyDecoder.onReadData(rest.joinData());
 	}
 
-	/// Received data handler used while we are receiving the response body.
-	void onContinuation(Data data)
+	private ConnectionAdapter createBodyDecoder(void delegate(scope Data[]) onFinished)
 	{
-		if (timer)
-			timer.markNonIdle();
-		onData(data.asSlice);
-	}
+		auto status = currentResponse.status;
+		if (inFlight[0].method == "HEAD" || status.among(HttpStatusCode.NoContent, HttpStatusCode.NotModified))
+			return null;
 
-	/// Called when we've received some data from the response body.
-	void onData(scope Data[] data)
-	{
-		assert(!headerBuffer.length);
-
-		currentResponse.data ~= data;
-
-		auto received = currentResponse.data.bytes.length;
-		if (expect != size_t.max && received >= expect)
+		if (auto lengths = currentResponse.headers.getAll("Content-Length"))
 		{
-			// Any data past expect is part of the next response
-			auto rest = currentResponse.data.bytes[expect .. received];
-			currentResponse.data = currentResponse.data.bytes[0 .. expect];
-			onDone(rest[], null, false);
+			// Reject duplicate field lines, including identical values.
+			enforce(lengths.length == 1, "Multiple Content-Length fields");
+			auto length = lengths[0].strip().to!size_t();
+			if (length == 0)
+				return null;
+			auto decoder = new ContentLengthAdapter(conn, length);
+			decoder.handleFinished = onFinished;
+			return decoder;
 		}
+
+		return new ConnectionAdapter(conn);
+	}
+
+	private void onBodyData(Data data)
+	{
+		currentResponse.data ~= data;
+	}
+
+	private void onBodyFinished(scope Data[] rest)
+	{
+		onDone(rest, null, false);
 	}
 
 	/// Called when we've read the entirety of the response.
@@ -291,16 +292,12 @@ protected:
 			}
 		}
 
-		// This is done as the (almost) last step, so that we don't
-		// have to worry about the user response handler changing our
-		// state while we are in the middle of a function.
+		// Dispatch this response before parsing the next one. If the
+		// handler closes the connection, onDisconnect clears these bytes.
+		headerBuffer ~= rest;
 		submitResponse(response, disconnectReason);
-
-		// We still have to handle any left-over data as the last
-		// step, because otherwise recursion will cause us to call the
-		// handleResponse functions in the wrong order.
-		if (rest.bytes.length)
-			onHeaderData(rest);
+		if (headerBuffer.bytes.length)
+			onHeaderData(null);
 	}
 
 	/// Wrap up and return the current response,
@@ -309,10 +306,13 @@ protected:
 	{
 		auto response = currentResponse;
 		currentResponse = null;
-		expect = -1;
 
 		inFlight.shift();
 
+		conn.handleConnect = &onConnect;
+		conn.handleDisconnect = &onDisconnect;
+		conn.handleBufferFlushed = null;
+		bodyDecoder = null;
 		conn.handleReadData = null;
 
 		return response;
@@ -330,6 +330,8 @@ protected:
 	/// Disconnect handler
 	void onDisconnect(string reason, DisconnectType type)
 	{
+		headerBuffer = DataVec.init;
+
 		// If an error occurred, drain the entire queue, otherwise we
 		// will retry indefinitely.  Retrying is not our responsibility.
 		if (type == DisconnectType.error)
@@ -399,7 +401,9 @@ public:
 			request.headers["Connection"] = keepAlive ? "keep-alive" : "close";
 	}
 
-	/// Send a HTTP request.
+	/// Send an HTTP request.
+	/// Do not modify `request` after passing it in. The client may send it
+	/// later if queued and uses its method to determine response framing.
 	void request(HttpRequest request, bool normalize = true)
 	{
 		if (normalize)
@@ -887,7 +891,8 @@ debug (ae_unittest)
 	static import ae.net.http.responseex;
 }
 
-/// Send one canned response per request header block. Requests have no bodies.
+/// Send each nonempty canned response after its corresponding request header block.
+/// Requests have no bodies.
 debug(ae_unittest) ushort serveCanned(string[] responses, bool closeAfterLast)
 {
 	assert(responses.length);
@@ -904,7 +909,9 @@ debug(ae_unittest) ushort serveCanned(string[] responses, bool closeAfterLast)
 			while ((end = pending.indexOf(separator)) >= 0)
 			{
 				pending = pending[end + separator.length .. $];
-				conn.send(Data(responses[nextResponse++].asBytes));
+				auto response = responses[nextResponse++];
+				if (response.length)
+					conn.send(Data(response.asBytes));
 				if (nextResponse == responses.length)
 				{
 					server.close();
@@ -937,6 +944,185 @@ debug(ae_unittest) unittest
 	client.request(new HttpRequest("http://127.0.0.1:" ~ to!string(port)));
 	socketManager.loop();
 	assert(count == 1);
+}
+
+debug(ae_unittest) unittest // HEAD keep-alive
+{
+	import ae.net.http.server : HttpServer, HttpServerConnection;
+	import ae.net.http.responseex : HttpResponseEx;
+
+	auto server = new HttpServer;
+	server.handleRequest = (HttpRequest request, HttpServerConnection conn)
+	{
+		conn.sendResponse((new HttpResponseEx).serveText("Hello!"));
+	};
+	auto port = server.listen(0, "127.0.0.1");
+	auto url = "http://127.0.0.1:" ~ to!string(port);
+	auto client = new HttpClient(5.seconds);
+	client.keepAlive = true;
+	int count;
+	string headLength;
+	string[] headEncodings;
+	client.handleResponse = (HttpResponse response, string disconnectReason)
+	{
+		assert(response, "Expected a HEAD or GET response: " ~ disconnectReason);
+		assert(response.status == HttpStatusCode.OK);
+		switch (++count)
+		{
+			case 1:
+				headLength = response.headers["Content-Length"];
+				headEncodings = response.headers.getAll("Content-Encoding");
+				assert(response.data.bytes.length == 0);
+				client.request(new HttpRequest(url));
+				break;
+			case 2:
+				assert(headLength == response.headers["Content-Length"]);
+				assert(headEncodings == response.headers.getAll("Content-Encoding"));
+				assert(response.getContent().toGC() == "Hello!");
+				server.close();
+				client.disconnect();
+				break;
+			default:
+				assert(0, "Unexpected response");
+		}
+	};
+	auto head = new HttpRequest(url);
+	head.method = "HEAD";
+	client.request(head);
+	socketManager.loop();
+	assert(count == 2);
+}
+
+debug(ae_unittest) unittest // 304 keep-alive
+{
+	auto port = serveCanned([
+		"HTTP/1.1 304 Not Modified\r\nContent-Length: 10\r\n\r\n",
+		"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK",
+	], false);
+	auto url = "http://127.0.0.1:" ~ to!string(port);
+	auto client = new HttpClient(5.seconds);
+	client.keepAlive = true;
+	int count;
+	client.handleResponse = (HttpResponse response, string disconnectReason)
+	{
+		assert(response, "Expected HTTP 304 or 200: " ~ disconnectReason);
+		switch (++count)
+		{
+			case 1:
+				assert(response.status == HttpStatusCode.NotModified);
+				assert(response.getContent().length == 0);
+				client.request(new HttpRequest(url));
+				break;
+			case 2:
+				assert(response.status == HttpStatusCode.OK);
+				assert(response.getContent().toGC() == "OK");
+				client.disconnect();
+				break;
+			default:
+				assert(0, "Unexpected response");
+		}
+	};
+	client.request(new HttpRequest(url));
+	socketManager.loop();
+	assert(count == 2);
+}
+
+debug(ae_unittest) unittest // Truncated Content-Length
+{
+	auto port = serveCanned(["HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc"], true);
+	auto client = new HttpClient(5.seconds);
+	client.keepAlive = false;
+	int count;
+	client.handleResponse = (HttpResponse response, string disconnectReason)
+	{
+		++count;
+		assert(!response, "Truncated Content-Length response was delivered as success");
+		assert(disconnectReason.indexOf("before end of message body") >= 0, disconnectReason);
+	};
+	client.request(new HttpRequest("http://127.0.0.1:" ~ to!string(port)));
+	socketManager.loop();
+	assert(count == 1);
+}
+
+debug(ae_unittest) unittest // HTTP/1.0 close-delimited body
+{
+	auto port = serveCanned(["HTTP/1.0 200 OK\r\n\r\nhello"], true);
+	auto client = new HttpClient(5.seconds);
+	client.keepAlive = false;
+	int count;
+	client.handleResponse = (HttpResponse response, string disconnectReason)
+	{
+		++count;
+		assert(response, disconnectReason);
+		assert(response.status == HttpStatusCode.OK);
+		assert(response.getContent().toGC() == "hello");
+	};
+	client.request(new HttpRequest("http://127.0.0.1:" ~ to!string(port)));
+	socketManager.loop();
+	assert(count == 1);
+}
+
+debug(ae_unittest) unittest // Repeated Content-Length is ambiguous
+{
+	auto port = serveCanned([
+		"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nContent-Length: 4\r\n\r\nabc",
+	], true);
+	auto client = new HttpClient(5.seconds);
+	int responses;
+	client.handleResponse = (HttpResponse response, string reason) {
+		++responses;
+		assert(response is null, "Accepted repeated Content-Length");
+		assert(reason.indexOf("Multiple Content-Length") >= 0, reason);
+	};
+	client.request(new HttpRequest("http://127.0.0.1:" ~ to!string(port)));
+	socketManager.loop();
+	assert(responses == 1);
+}
+
+debug(ae_unittest) unittest // An unsolicited second response is a protocol error
+{
+	enum wire = "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\na";
+	auto port = serveCanned([wire ~ wire], true);
+	auto client = new HttpClient(5.seconds);
+	client.keepAlive = true;
+	int responses, disconnects;
+	client.handleResponse = (HttpResponse response, string reason) {
+		assert(response, reason);
+		assert(response.getContent().toGC() == "a");
+		++responses;
+	};
+	client.handleDisconnect = (string reason, DisconnectType type) {
+		assert(type == DisconnectType.error, reason);
+		assert(reason.indexOf("no matching request") >= 0, reason);
+		++disconnects;
+	};
+	client.request(new HttpRequest("http://127.0.0.1:" ~ to!string(port)));
+	socketManager.loop();
+	assert(responses == 1 && disconnects == 1);
+}
+
+debug(ae_unittest) unittest // Closing from handleResponse discards further pipelined bytes
+{
+	enum response = "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\na";
+	auto port = serveCanned([null, response ~ response], false);
+	auto url = "http://127.0.0.1:" ~ to!string(port);
+	auto client = new HttpClient(5.seconds);
+	client.keepAlive = true;
+	client.pipelining = true;
+	int completed, cancelled;
+	client.handleResponse = (HttpResponse message, string reason) {
+		if (message is null)
+			++cancelled;
+		else
+		{
+			++completed;
+			client.disconnect();
+		}
+	};
+	client.request(new HttpRequest(url));
+	client.request(new HttpRequest(url));
+	socketManager.loop();
+	assert(completed == 1 && cancelled == 1);
 }
 
 debug(ae_unittest) unittest
