@@ -7022,6 +7022,7 @@ class TimeoutAdapter : ConnectionAdapter
 	}
 
 	/// Stop the idle timer.
+	/// Applies to the current connection only; connecting again re-arms it.
 	void cancelIdleTimeout()
 	{
 		debug (ASOCKETS) stderr.writefln("TimeoutAdapter.cancelIdleTimeout @ %s", cast(void*)this);
@@ -7061,6 +7062,8 @@ protected:
 	override void onConnect()
 	{
 		debug (ASOCKETS) stderr.writefln("TimeoutAdapter.onConnect @ %s", cast(void*)this);
+		if (idleTask !is null && !idleTask.isWaiting())
+			resumeIdleTimeout();
 		markNonIdle();
 		super.onConnect();
 	}
@@ -7101,6 +7104,45 @@ private:
 		else
 			disconnect("Time-out", DisconnectType.error);
 	}
+}
+
+// ***************************************************************************
+
+debug(ae_unittest) unittest
+{
+	auto server = new TcpServer;
+	server.handleAccept = (TcpConnection peer) {
+		peer.handleReadData = (Data) {};
+	};
+	auto port = server.listen(0, "127.0.0.1");
+
+	auto client = new TcpConnection;
+	auto adapter = new TimeoutAdapter(client);
+	adapter.setIdleTimeout(100.msecs);
+	adapter.handleReadData = (Data) {};
+
+	size_t connects, timeouts;
+	adapter.handleConnect = { connects++; };
+	auto watchdog = setTimeout({
+		server.close();
+		adapter.handleDisconnect = null;
+		adapter.disconnect();
+	}, 2.seconds);
+	adapter.handleDisconnect = (string reason, DisconnectType type) {
+		assert(type == DisconnectType.error);
+		assert(reason == "Time-out", reason);
+		if (++timeouts == 1)
+			client.connect("127.0.0.1", port);
+		else
+		{
+			watchdog.cancel();
+			server.close();
+		}
+	};
+	client.connect("127.0.0.1", port);
+	socketManager.loop();
+	assert(connects == 2, "Expected two successful connections");
+	assert(timeouts == 2, "Reconnected TimeoutAdapter did not time out");
 }
 
 // ***************************************************************************
