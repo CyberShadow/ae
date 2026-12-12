@@ -27,7 +27,7 @@ import std.exception;
 import std.datetime;
 import std.typecons : tuple;
 
-import ae.net.asockets : ConnectionAdapter;
+import ae.net.asockets : ConnectionAdapter, IConnection;
 import ae.net.ietf.headers;
 import ae.sys.data;
 import ae.sys.dataset;
@@ -1302,35 +1302,52 @@ debug(ae_unittest) unittest
 	}
 }
 
+/// Adapter for a body with an explicit end.
+abstract class BodyFramingAdapter : ConnectionAdapter
+{
+	this(IConnection next)
+	{
+		super(next);
+	}
+
+	/// Required callback at the end of the body, receiving any remaining data.
+	void delegate(scope Data[] rest) handleFinished;
+
+protected:
+	bool finished;
+
+	final void finish(scope Data[] rest)
+	{
+		assert(!finished);
+		finished = true;
+		assert(handleFinished);
+		handleFinished(rest);
+	}
+}
+
 /// Adapter which frames incoming data by Content-Length.
 ///
 /// Passes through exactly `expected` bytes to `readDataHandler`,
 /// then fires `handleFinished` with any remaining data.
-class ContentLengthAdapter : ConnectionAdapter
+class ContentLengthAdapter : BodyFramingAdapter
 {
-	import ae.net.asockets : IConnection;
-
 	this(IConnection next, size_t expected)
 	{
 		super(next);
+		assert(expected > 0);
 		this.remaining = expected;
 	}
 
-	/// Called when `expected` bytes have been received.
-	/// The parameter contains any data remaining after the body
-	/// (e.g. a pipelined request).
-	void delegate(scope Data[] rest) handleFinished;
-
 	public override void onReadData(Data data)
 	{
-		assert(remaining > 0, "ContentLengthAdapter received data after body was complete");
+		assert(!finished, "ContentLengthAdapter received data after body was complete");
 
 		if (data.length <= remaining)
 		{
 			remaining -= data.length;
 			super.onReadData(data);
-			if (remaining == 0 && handleFinished)
-				handleFinished(null);
+			if (remaining == 0)
+				finish(null);
 		}
 		else
 		{
@@ -1339,8 +1356,7 @@ class ContentLengthAdapter : ConnectionAdapter
 			auto rest = data[remaining .. data.length];
 			remaining = 0;
 			super.onReadData(bodyPart);
-			if (handleFinished)
-				handleFinished(rest.asSlice);
+			finish(rest.asSlice);
 		}
 	}
 

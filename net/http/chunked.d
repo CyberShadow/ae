@@ -78,22 +78,16 @@ class ChunkedEncodingAdapter : ConnectionAdapter
 /// `handleFinished` with any remaining data after the chunked body.
 ///
 /// Chunk extensions and trailers are parsed and discarded.
-class ChunkedDecodingAdapter : ConnectionAdapter
+class ChunkedDecodingAdapter : BodyFramingAdapter
 {
 	this(IConnection next)
 	{
 		super(next);
 	}
 
-	/// Called when the terminal chunk has been received and all
-	/// body data has been delivered via `handleReadData`.
-	/// The parameter contains any data remaining after the chunked
-	/// body (e.g. a pipelined request).
-	void delegate(scope Data[] rest) handleFinished;
-
 	public override void onReadData(Data data)
 	{
-		assert(state != State.finished, "ChunkedDecodingAdapter received data after body was complete");
+		assert(!finished, "ChunkedDecodingAdapter received data after body was complete");
 		buffer ~= data;
 		decodeChunks();
 	}
@@ -102,14 +96,14 @@ private:
 	DataVec buffer;
 
 	/// Current parser state.
-	enum State { chunkSize, chunkData, chunkDataCRLF, chunkTrailer, finished }
+	enum State { chunkSize, chunkData, chunkDataCRLF, chunkTrailer }
 	State state;
 
 	size_t currentChunkRemaining; // bytes remaining in the current chunk body
 
 	void decodeChunks()
 	{
-		while (buffer.bytes.length > 0 && state != State.finished)
+		while (buffer.bytes.length > 0 && !finished)
 		{
 			final switch (state)
 			{
@@ -132,9 +126,6 @@ private:
 					if (!skipTrailers())
 						return; // need more data
 					break;
-
-				case State.finished:
-					return;
 			}
 		}
 	}
@@ -244,9 +235,7 @@ private:
 			{
 				// Empty line — end of trailers (and end of chunked message)
 				buffer = buffer.bytes[2 .. buffer.bytes.length];
-				state = State.finished;
-				if (handleFinished)
-					handleFinished(buffer[]);
+				finish(buffer[]);
 				return true;
 			}
 
@@ -279,7 +268,7 @@ private:
 	}
 }
 
-import ae.net.http.common : HttpResponse, HttpStatusCode;
+import ae.net.http.common : BodyFramingAdapter, HttpResponse, HttpStatusCode;
 import ae.net.http.server : BaseHttpServerConnection;
 
 /// Start a streamed response on the given HTTP server connection.

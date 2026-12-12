@@ -289,9 +289,6 @@ protected:
 			{
 				debug (HTTP) debugLog("Request uses chunked transfer encoding");
 				auto decoder = new ChunkedDecodingAdapter(conn);
-				decoder.handleReadData = &onBodyData;
-				decoder.handleDisconnect = &onDisconnect;
-				decoder.handleFinished = &onBodyFinished;
 				setupBodyDecoder(decoder);
 			}
 			else
@@ -301,9 +298,6 @@ protected:
 				if (contentLength > 0)
 				{
 					auto decoder = new ContentLengthAdapter(conn, contentLength);
-					decoder.handleReadData = &onBodyData;
-					decoder.handleDisconnect = &onDisconnect;
-					decoder.handleFinished = &onBodyFinished;
 					setupBodyDecoder(decoder);
 				}
 				else
@@ -343,8 +337,11 @@ protected:
 
 	/// Set up a body framing adapter and feed it any data already
 	/// buffered after the headers.
-	final void setupBodyDecoder(ConnectionAdapter decoder)
+	final void setupBodyDecoder(BodyFramingAdapter decoder)
 	{
+		decoder.handleReadData = &onBodyData;
+		decoder.handleDisconnect = &onDisconnect;
+		decoder.handleFinished = &onBodyFinished;
 		bodyData = DataVec.init;
 		// Feed any body data already buffered after the headers.
 		// Use joinData to produce a single Data so that if the adapter
