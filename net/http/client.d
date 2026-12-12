@@ -215,6 +215,14 @@ protected:
 	/// Called when we've read all headers (currentResponse.headers is populated).
 	void onHeadersReceived()
 	{
+		if (currentResponse.status / 100 == 1)
+		{
+			enforce(currentResponse.status != HttpStatusCode.SwitchingProtocols,
+				"Unexpected 101 Switching Protocols response");
+			currentResponse = null;
+			return onHeaderData(null);
+		}
+
 		expect = size_t.max;
 		// TODO: HEAD responses have Content-Length but no data!
 		// We need to save a copy of the request (or at least the method) for that...
@@ -303,8 +311,7 @@ protected:
 		currentResponse = null;
 		expect = -1;
 
-		if (!response || response.status != HttpStatusCode.Continue)
-			inFlight.shift();
+		inFlight.shift();
 
 		conn.handleReadData = null;
 
@@ -878,6 +885,58 @@ debug (ae_unittest)
 {
 	static import ae.net.http.server;
 	static import ae.net.http.responseex;
+}
+
+/// Send one canned response per request header block. Requests have no bodies.
+debug(ae_unittest) ushort serveCanned(string[] responses, bool closeAfterLast)
+{
+	assert(responses.length);
+	auto server = new TcpServer;
+	size_t nextResponse;
+	server.handleAccept = (TcpConnection conn)
+	{
+		string pending;
+		conn.handleReadData = (Data data)
+		{
+			pending ~= cast(string)data.toGC();
+			enum separator = "\r\n\r\n";
+			ptrdiff_t end;
+			while ((end = pending.indexOf(separator)) >= 0)
+			{
+				pending = pending[end + separator.length .. $];
+				conn.send(Data(responses[nextResponse++].asBytes));
+				if (nextResponse == responses.length)
+				{
+					server.close();
+					if (closeAfterLast)
+						conn.disconnect();
+					return;
+				}
+			}
+		};
+	};
+	return server.listen(0, "127.0.0.1");
+}
+
+debug(ae_unittest) unittest
+{
+	auto port = serveCanned(
+		["HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK"],
+		true);
+	auto client = new HttpClient(5.seconds);
+	client.keepAlive = false;
+	int count;
+	client.handleResponse = (HttpResponse response, string disconnectReason)
+	{
+		++count;
+		assert(response, disconnectReason);
+		assert(response.status == HttpStatusCode.OK,
+			"Expected final HTTP 200 response, got HTTP " ~ to!string(cast(ushort)response.status));
+		assert(response.getContent().toGC() == "OK");
+	};
+	client.request(new HttpRequest("http://127.0.0.1:" ~ to!string(port)));
+	socketManager.loop();
+	assert(count == 1);
 }
 
 debug(ae_unittest) unittest
