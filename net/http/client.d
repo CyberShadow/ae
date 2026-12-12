@@ -206,10 +206,13 @@ protected:
 		}
 		catch (CaughtException e)
 		{
-			if (conn.state == ConnectionState.connected)
+			if (conn !is null && conn.state == ConnectionState.connected)
 				conn.disconnect(e.msg.length ? e.msg : e.classinfo.name, DisconnectType.error);
 			else
-				throw new Exception("Unhandled exception after connection was closed: " ~ e.msg, e);
+			{
+				auto context = conn is null ? "after the connection was handed off" : "after the connection was closed";
+				throw new Exception("Unhandled exception " ~ context ~ ": " ~ e.msg, e);
+			}
 		}
 	}
 
@@ -224,13 +227,32 @@ protected:
 			return onHeaderData(null);
 		}
 
-		bodyDecoder = createBodyDecoder(&onBodyFinished);
-		auto rest = move(headerBuffer);
-		if (!bodyDecoder)
-			return onDone(rest[]);
+		if (handleResponseHeaders)
+			handleResponseHeaders(currentResponse);
 
-		bodyDecoder.handleReadData = &onBodyData;
-		bodyDecoder.handleDisconnect = &onDisconnect;
+		auto rest = move(headerBuffer);
+		if (conn is null)
+		{
+			auto decoder = bodyDecoder;
+			bodyDecoder = null;
+			if (decoder.state == ConnectionState.connected &&
+				(rest.bytes.length || cast(EmptyBodyStream) decoder))
+				decoder.onReadData(rest.joinData());
+			return;
+		}
+		if (currentResponse is null)
+			return;
+
+		if (!bodyDecoder)
+		{
+			bodyDecoder = createBodyDecoder(&onBodyFinished);
+			if (!bodyDecoder)
+				return onDone(rest[]);
+
+			bodyDecoder.handleReadData = &onBodyData;
+			bodyDecoder.handleDisconnect = &onDisconnect;
+		}
+
 		if (rest.bytes.length)
 			bodyDecoder.onReadData(rest.joinData());
 	}
@@ -354,7 +376,10 @@ protected:
 		HttpResponse response;
 		if (pending)
 		{
-			bool complete = type != DisconnectType.error;
+			// Only a graceful EOF on a close-delimited body completes
+			// a response that has not already been finalized.
+			bool complete = type == DisconnectType.graceful && bodyDecoder !is null &&
+				(cast(BodyFramingAdapter) bodyDecoder) is null;
 			response = finalizeResponse();
 			if (!complete)
 				response = null;
@@ -435,6 +460,7 @@ public:
 	/// later if queued and uses its method to determine response framing.
 	void request(HttpRequest request, bool normalize = true)
 	{
+		assert(conn, "HTTP client connection was handed off");
 		if (normalize)
 			normalizeRequest(request);
 
@@ -504,6 +530,7 @@ public:
 	/// (whether due to an in-flight request or due to keep-alive).
 	bool connected()
 	{
+		assert(conn, "HTTP client connection was handed off");
 		if (inFlight.length > 0)
 			return true;
 		if (keepAlive && conn.state == ConnectionState.connected)
@@ -514,7 +541,66 @@ public:
 	/// Close the connection to the HTTP server.
 	void disconnect(string reason = IConnection.defaultDisconnectReason)
 	{
+		assert(conn, "HTTP client connection was handed off");
 		conn.disconnect(reason);
+	}
+
+	/// Optional callback for a final response's status and headers. Call
+	/// `streamBody` here to take over the body. Otherwise it is buffered
+	/// and delivered to `handleResponse`.
+	void delegate(HttpResponse response) handleResponseHeaders;
+
+	/// Take over the current response body during `handleResponseHeaders`.
+	/// Requires exactly one in-flight request and no queued requests.
+	/// Set the returned connection's read and disconnect handlers before
+	/// returning from the headers callback.
+	///
+	/// Removes transfer framing and leaves content codings intact. The
+	/// connection closes when the body ends. A complete body ends with
+	/// a graceful disconnect, framing or transport failures with an error,
+	/// and a caller-initiated disconnect with requested.
+	///
+	/// The HTTP client cannot be reused after hand-off and receives no
+	/// response or disconnect callback for the stream. Its idle timeout
+	/// is cancelled. A connector-level timeout still applies.
+	IConnection streamBody()
+	{
+		assert(currentResponse !is null && bodyDecoder is null);
+		assert(inFlight.length == 1 && requestQueue.length == 0);
+
+		ConnectionAdapter decoder;
+		auto onFinished = (scope Data[] rest) {
+			if (rest.bytes.length)
+				decoder.disconnect("Unexpected data after response body", DisconnectType.error);
+			else
+				decoder.disconnect("End of response body", DisconnectType.graceful);
+		};
+		decoder = createBodyDecoder(onFinished);
+		if (decoder is null)
+		{
+			auto empty = new EmptyBodyStream(conn);
+			empty.handleFinished = onFinished;
+			decoder = empty;
+		}
+		bodyDecoder = decoder;
+
+		if (timer)
+			timer.cancelIdleTimeout();
+
+		inFlight = null;
+		currentResponse = null;
+		conn = null;
+		return decoder;
+	}
+
+	private static final class EmptyBodyStream : BodyFramingAdapter
+	{
+		this(IConnection conn) { super(conn); }
+
+		override void onReadData(Data data)
+		{
+			finish(data.asSlice);
+		}
 	}
 
 	/// User-supplied callback for handling the response.
@@ -1347,6 +1433,348 @@ debug(ae_unittest) unittest // Transfer-Encoding with Content-Length
 {
 	expectResponseFramingError("Transfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n0\r\n\r\n",
 		"Content-Length");
+}
+
+debug(ae_unittest) private ushort serveChunkedStream(void delegate(IConnection) start)
+{
+	import ae.net.http.chunked : startChunkedResponse;
+	import ae.net.http.server : HttpServer, HttpServerConnection;
+
+	auto server = new HttpServer;
+	server.handleRequest = (HttpRequest request, HttpServerConnection conn)
+	{
+		auto response = new HttpResponse;
+		response.status = HttpStatusCode.OK;
+		auto stream = startChunkedResponse(conn, response);
+		server.close();
+		start(stream);
+	};
+	return server.listen(0, "127.0.0.1");
+}
+
+debug(ae_unittest) private void runStreamingTest()
+{
+	import ae.sys.timing : setTimeout;
+
+	auto watchdog = setTimeout({ assert(0, "HTTP streaming test stalled"); }, 5.seconds);
+	watchdog.daemon = true;
+	scope (exit)
+		if (watchdog.isWaiting())
+			watchdog.cancel();
+	socketManager.loop();
+}
+
+debug(ae_unittest) unittest // Incremental chunked stream
+{
+	IConnection serverBody;
+	auto port = serveChunkedStream((IConnection stream)
+	{
+		serverBody = stream;
+		stream.send(Data("A".asBytes));
+	});
+	auto client = new HttpClient(5.seconds);
+	string[] reads;
+	int disconnects;
+	client.handleResponse = (HttpResponse response, string reason) { assert(0, reason); };
+	client.handleResponseHeaders = (HttpResponse response)
+	{
+		assert(response.status == HttpStatusCode.OK);
+		auto body = client.streamBody();
+		body.handleReadData = (Data data)
+		{
+			reads ~= cast(string)data.toGC();
+			if (reads.length == 1)
+			{
+				assert(reads[0] == "A");
+				serverBody.send(Data("B".asBytes));
+			}
+			else
+			{
+				assert(reads == ["A", "B"]);
+				serverBody.disconnect();
+			}
+		};
+		body.handleDisconnect = (string reason, DisconnectType type)
+		{
+			assert(type == DisconnectType.graceful, reason);
+			assert(reads == ["A", "B"]);
+			++disconnects;
+		};
+	};
+	client.request(new HttpRequest("http://127.0.0.1:" ~ to!string(port)));
+	runStreamingTest();
+	assert(disconnects == 1);
+}
+
+debug(ae_unittest) unittest // Client closes the streamed body
+{
+	int serverDisconnects;
+	auto port = serveChunkedStream((IConnection stream)
+	{
+		// Read interest is required to observe the client's EOF.
+		stream.handleReadData = (Data data) { assert(0, "Unexpected data from the streaming client"); };
+		stream.handleDisconnect = (string reason, DisconnectType type)
+		{
+			assert(type == DisconnectType.graceful, reason);
+			++serverDisconnects;
+		};
+		stream.send(Data("A".asBytes));
+	});
+	auto client = new HttpClient(5.seconds);
+	int disconnects;
+	client.handleResponse = (HttpResponse response, string reason) { assert(0, reason); };
+	client.handleResponseHeaders = (HttpResponse response)
+	{
+		auto body = client.streamBody();
+		body.handleReadData = (Data data)
+		{
+			assert(data.toGC() == "A");
+			body.disconnect();
+		};
+		body.handleDisconnect = (string reason, DisconnectType type)
+		{
+			assert(type == DisconnectType.requested, reason);
+			++disconnects;
+		};
+	};
+	client.request(new HttpRequest("http://127.0.0.1:" ~ to!string(port)));
+	runStreamingTest();
+	assert(disconnects == 1);
+	assert(serverDisconnects == 1);
+}
+
+debug(ae_unittest) unittest // Server closes before the terminal chunk
+{
+	auto port = serveChunkedStream((IConnection stream)
+	{
+		stream.send(Data("A".asBytes));
+		(cast(ConnectionAdapter)stream).next.disconnect();
+	});
+	auto client = new HttpClient(5.seconds);
+	string received;
+	int disconnects;
+	client.handleResponse = (HttpResponse response, string reason) { assert(0, reason); };
+	client.handleResponseHeaders = (HttpResponse response)
+	{
+		auto body = client.streamBody();
+		body.handleReadData = (Data data) { received ~= cast(string)data.toGC(); };
+		body.handleDisconnect = (string reason, DisconnectType type)
+		{
+			assert(type == DisconnectType.error, reason);
+			assert(received == "A");
+			++disconnects;
+		};
+	};
+	client.request(new HttpRequest("http://127.0.0.1:" ~ to!string(port)));
+	runStreamingTest();
+	assert(disconnects == 1);
+}
+
+debug(ae_unittest) private void expectGracefulStream(string wireResponse, bool closeAfterWrite)
+{
+	auto port = serveCanned([wireResponse], closeAfterWrite);
+	auto client = new HttpClient(5.seconds);
+	bool headersHandled;
+	string received;
+	int disconnects;
+	client.handleResponse = (HttpResponse response, string reason) { assert(0, reason); };
+	client.handleResponseHeaders = (HttpResponse response)
+	{
+		auto body = client.streamBody();
+		body.handleReadData = (Data data)
+		{
+			assert(headersHandled);
+			received ~= cast(string)data.toGC();
+		};
+		body.handleDisconnect = (string reason, DisconnectType type)
+		{
+			assert(headersHandled);
+			assert(type == DisconnectType.graceful, reason);
+			assert(received == "xyz");
+			++disconnects;
+		};
+		scope (exit) headersHandled = true;
+	};
+	client.request(new HttpRequest("http://127.0.0.1:" ~ to!string(port)));
+	runStreamingTest();
+	assert(disconnects == 1);
+}
+
+debug(ae_unittest) unittest // Close-delimited stream
+{
+	expectGracefulStream("HTTP/1.0 200 OK\r\n\r\nxyz", true);
+}
+
+debug(ae_unittest) unittest // Headers, body and terminal chunk in one write
+{
+	expectGracefulStream(
+		"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nxyz\r\n0\r\n\r\n", false);
+}
+
+debug(ae_unittest) unittest // Bodyless final responses can be streamed
+{
+	foreach (wire; [
+		"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+		"HTTP/1.1 204 No Content\r\n\r\n",
+		"HTTP/1.1 304 Not Modified\r\nContent-Length: 9\r\n\r\n",
+		"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n",
+		"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\nx",
+	])
+	{
+		bool head = wire.indexOf("200 OK\r\nContent-Length: 9") >= 0;
+		bool unexpectedData = wire[$ - 1] == 'x';
+		auto port = serveCanned([wire], true);
+		auto client = new HttpClient(5.seconds);
+		bool returned;
+		int disconnects;
+		client.handleResponseHeaders = (HttpResponse response) {
+			auto body = client.streamBody();
+			body.handleReadData = (Data data) { assert(false, "Bodyless response delivered data"); };
+			body.handleDisconnect = (string reason, DisconnectType type) {
+				assert(returned, "Stream ended inside the headers callback");
+				if (unexpectedData)
+					assert(type == DisconnectType.error && reason == "Unexpected data after response body", reason);
+				else
+					assert(type == DisconnectType.graceful && reason == "End of response body", reason);
+				++disconnects;
+			};
+			scope (exit) returned = true;
+		};
+		client.handleResponse = (HttpResponse response, string reason) { assert(false, reason); };
+		auto request = new HttpRequest("http://127.0.0.1:" ~ to!string(port));
+		if (head)
+			request.method = "HEAD";
+		client.request(request);
+		runStreamingTest();
+		assert(disconnects == 1);
+	}
+}
+
+debug(ae_unittest) unittest // The last fixed-length read can close the stream
+{
+	auto port = serveCanned(["HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nxyz"], false);
+	auto client = new HttpClient(5.seconds);
+	int reads, disconnects;
+	client.handleResponseHeaders = (HttpResponse response) {
+		auto body = client.streamBody();
+		body.handleReadData = (Data data) {
+			reads += cast(int)data.length;
+			if (reads == 3)
+				body.disconnect();
+		};
+		body.handleDisconnect = (string reason, DisconnectType type) {
+			assert(type == DisconnectType.requested, reason);
+			++disconnects;
+		};
+	};
+	client.request(new HttpRequest("http://127.0.0.1:" ~ to!string(port)));
+	runStreamingTest();
+	assert(reads == 3 && disconnects == 1);
+}
+
+debug(ae_unittest) unittest // Closing a hand-off in the headers callback drops buffered bytes
+{
+	foreach (wire; [
+		"HTTP/1.0 200 OK\r\n\r\nxyz",
+		"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nxyz",
+		"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nxyz\r\n0\r\n\r\n",
+	])
+	{
+		auto port = serveCanned([wire], true);
+		auto client = new HttpClient(5.seconds);
+		int disconnects;
+		client.handleResponse = (HttpResponse response, string reason) { assert(0, reason); };
+		client.handleResponseHeaders = (HttpResponse response) {
+			auto body = client.streamBody();
+			body.handleReadData = (Data data) { assert(0, "Read data after closing the body"); };
+			body.handleDisconnect = (string reason, DisconnectType type) {
+				assert(type == DisconnectType.requested, reason);
+				++disconnects;
+			};
+			body.disconnect();
+		};
+		client.request(new HttpRequest("http://127.0.0.1:" ~ to!string(port)));
+		runStreamingTest();
+		assert(disconnects == 1);
+	}
+}
+
+debug(ae_unittest) unittest // Closing the HTTP client in the headers callback cancels body reception
+{
+	auto port = serveCanned(["HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nxyz"], true);
+	auto client = new HttpClient(5.seconds);
+	int responses, disconnects;
+	client.handleResponseHeaders = (HttpResponse response) { client.disconnect(); };
+	client.handleResponse = (HttpResponse response, string reason) {
+		assert(response is null, "Cancelling in the headers callback must discard the response");
+		++responses;
+	};
+	client.handleDisconnect = (string reason, DisconnectType type) {
+		assert(type == DisconnectType.requested, reason);
+		++disconnects;
+	};
+	client.request(new HttpRequest("http://127.0.0.1:" ~ to!string(port)));
+	runStreamingTest();
+	assert(responses == 1 && disconnects == 1);
+}
+
+debug(ae_unittest) unittest // Observing response headers preserves buffering
+{
+	auto port = serveCanned(["HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nxyz"], true);
+	auto client = new HttpClient(5.seconds);
+	client.keepAlive = false;
+	int headerCalls, responseCalls;
+	client.handleResponseHeaders = (HttpResponse response)
+	{
+		assert(response.status == HttpStatusCode.OK);
+		++headerCalls;
+	};
+	client.handleResponse = (HttpResponse response, string reason)
+	{
+		assert(headerCalls == 1);
+		assert(response, reason);
+		assert(response.getContent().toGC() == "xyz");
+		++responseCalls;
+	};
+	client.request(new HttpRequest("http://127.0.0.1:" ~ to!string(port)));
+	runStreamingTest();
+	assert(headerCalls == 1 && responseCalls == 1);
+}
+
+debug(ae_unittest) unittest // Stream a response after reconnecting the client
+{
+	auto bufferedPort = serveCanned(["HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nA"], true);
+	auto client = new HttpClient(5.seconds);
+	client.keepAlive = false;
+	bool buffered;
+	client.handleResponse = (HttpResponse response, string reason)
+	{
+		assert(response, reason);
+		assert(response.getContent().toGC() == "A");
+		buffered = true;
+	};
+	client.request(new HttpRequest("http://127.0.0.1:" ~ to!string(bufferedPort)));
+	runStreamingTest();
+	assert(buffered);
+
+	auto streamedPort = serveCanned(["HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nB"], true);
+	string received;
+	int disconnects;
+	client.handleResponse = (HttpResponse response, string reason) { assert(0, reason); };
+	client.handleResponseHeaders = (HttpResponse response)
+	{
+		auto body = client.streamBody();
+		body.handleReadData = (Data data) { received ~= cast(string)data.toGC(); };
+		body.handleDisconnect = (string reason, DisconnectType type)
+		{
+			assert(type == DisconnectType.graceful, reason);
+			assert(received == "B");
+			++disconnects;
+		};
+	};
+	client.request(new HttpRequest("http://127.0.0.1:" ~ to!string(streamedPort)));
+	runStreamingTest();
+	assert(disconnects == 1);
 }
 
 debug(ae_unittest) unittest
