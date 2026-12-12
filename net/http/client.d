@@ -53,8 +53,7 @@ protected:
 	HttpRequest[] requestQueue; // Requests that have been enqueued to send after the connection is established.
 
 	HttpResponse currentResponse; // Response to the currently-processed request.
-	ulong sentRequests, receivedResponses; // Used to know when we're still waiting for something.
-										   // sentRequests is incremented when requestQueue is shifted.
+	HttpRequest[] inFlight; // Sent requests awaiting responses.
 
 	DataVec headerBuffer; // Received but un-parsed headers
 	size_t expect;    // How much data do we expect to receive in the current request (size_t.max if until disconnect)
@@ -76,12 +75,13 @@ protected:
 		assert(conn.state.among(ConnectionState.resolving, ConnectionState.connecting, ConnectionState.connected, ConnectionState.disconnected));
 	}
 
-	/// Pop off a request from the queue and return it, while incrementing `sentRequests`.
+	/// Move the next queued request into the in-flight queue.
 	final HttpRequest getNextRequest()
 	{
 		assert(requestQueue.length);
-		sentRequests++;
-		return requestQueue.shift();
+		auto request = requestQueue.shift();
+		inFlight ~= request;
+		return request;
 	}
 
 	/// Called when the underlying connection (TCP, TLS...) is established.
@@ -116,7 +116,7 @@ protected:
 	/// Requests can always be sent immediately when this is true.
 	bool isIdle()
 	{
-		if (conn.state == ConnectionState.connected && sentRequests == receivedResponses)
+		if (conn.state == ConnectionState.connected && inFlight.length == 0)
 		{
 			assert(!currentResponse);
 			return true;
@@ -158,7 +158,7 @@ protected:
 	void expectResponse()
 	{
 		//assert(conn.handleReadData is null);
-		if (receivedResponses < sentRequests)
+		if (inFlight.length > 0)
 		{
 			conn.handleReadData = &onNewResponse;
 			expect = 0;
@@ -304,7 +304,7 @@ protected:
 		expect = -1;
 
 		if (!response || response.status != HttpStatusCode.Continue)
-			receivedResponses++;
+			inFlight.shift();
 
 		conn.handleReadData = null;
 
@@ -330,7 +330,7 @@ protected:
 				cast(void) getNextRequest();
 
 		// If we were expecting any more responses, we're not getting them.
-		while (receivedResponses < sentRequests)
+		while (inFlight.length > 0)
 			onDone(null, reason.nonNull, type == DisconnectType.error);
 
 		// If there are more requests queued (keepAlive == false),
@@ -464,7 +464,7 @@ public:
 	/// (whether due to an in-flight request or due to keep-alive).
 	bool connected()
 	{
-		if (receivedResponses < sentRequests)
+		if (inFlight.length > 0)
 			return true;
 		if (keepAlive && conn.state == ConnectionState.connected)
 			return true;

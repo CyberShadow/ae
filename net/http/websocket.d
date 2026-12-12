@@ -922,7 +922,8 @@ protected:
 		auto response = currentResponse;
 		auto rest = move(headerBuffer);
 
-		receivedResponses = sentRequests;
+		assert(inFlight.length == 1);
+		inFlight = null;
 		currentResponse = null;
 
 		IConnection baseConn;
