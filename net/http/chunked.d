@@ -13,9 +13,11 @@
 
 module ae.net.http.chunked;
 
+import std.algorithm.mutation : move;
+
 import ae.net.asockets : ConnectionAdapter, IConnection, DisconnectType, ConnectionState;
 import ae.sys.data : Data;
-import ae.sys.dataset : bytes, DataVec, joinToGC;
+import ae.sys.dataset : bytes, DataVec, joinData, joinToGC;
 import ae.utils.array : as, asBytes, asSlice;
 
 /// Adapter which encodes outgoing data as HTTP chunked transfer encoding.
@@ -92,6 +94,12 @@ class ChunkedDecodingAdapter : BodyFramingAdapter
 		decodeChunks();
 	}
 
+	override void onDisconnect(string reason, DisconnectType type)
+	{
+		buffer = DataVec.init;
+		super.onDisconnect(reason, type);
+	}
+
 private:
 	DataVec buffer;
 
@@ -144,7 +152,19 @@ private:
 
 		// Strip chunk extensions (everything after ';')
 		auto semiPos = indexOf(line, ';');
-		auto sizeStr = semiPos >= 0 ? line[0 .. semiPos] : line;
+		auto sizeStr = line;
+		if (semiPos >= 0)
+		{
+			sizeStr = line[0 .. semiPos];
+			while (sizeStr.length && (sizeStr[$ - 1] == ' ' || sizeStr[$ - 1] == '\t'))
+				sizeStr = sizeStr[0 .. $ - 1];
+		}
+
+		if (sizeStr.length == 0)
+		{
+			disconnect("Invalid chunk size: empty", DisconnectType.error);
+			return false;
+		}
 
 		// Parse hex size
 		currentChunkRemaining = 0;
@@ -158,7 +178,15 @@ private:
 			else if (c >= 'A' && c <= 'F')
 				digit = 10 + c - 'A';
 			else
-				throw new Exception("Invalid character in chunk size: " ~ sizeStr);
+			{
+				disconnect("Invalid chunk size: " ~ sizeStr, DisconnectType.error);
+				return false;
+			}
+			if (currentChunkRemaining > size_t.max / 16)
+			{
+				disconnect("Invalid chunk size: " ~ sizeStr, DisconnectType.error);
+				return false;
+			}
 			currentChunkRemaining = currentChunkRemaining * 16 + digit;
 		}
 
@@ -187,22 +215,16 @@ private:
 			auto partial = buffer.bytes[0 .. available];
 			buffer = DataVec.init;
 			currentChunkRemaining -= available;
-			foreach (ref d; partial[])
-				super.onReadData(d);
+			super.onReadData(partial.joinData());
 			return false;
 		}
 
-		// We have the full chunk body (or the remaining portion)
-		if (currentChunkRemaining > 0)
-		{
-			auto chunk = buffer.bytes[0 .. currentChunkRemaining];
-			buffer = buffer.bytes[currentChunkRemaining .. buffer.bytes.length];
-			foreach (ref d; chunk[])
-				super.onReadData(d);
-			currentChunkRemaining = 0;
-		}
-
+		// We have the full chunk body (or the remaining portion).
+		auto chunk = buffer.bytes[0 .. currentChunkRemaining];
+		buffer = buffer.bytes[currentChunkRemaining .. buffer.bytes.length];
+		currentChunkRemaining = 0;
 		state = State.chunkDataCRLF;
+		super.onReadData(chunk.joinData());
 		return true;
 	}
 
@@ -212,6 +234,12 @@ private:
 	{
 		if (buffer.bytes.length < 2)
 			return false;
+
+		if (buffer.bytes[0 .. 2].joinData().unsafeContents != "\r\n".asBytes)
+		{
+			disconnect("Missing CRLF after chunk data", DisconnectType.error);
+			return false;
+		}
 
 		buffer = buffer.bytes[2 .. buffer.bytes.length];
 		state = State.chunkSize;
@@ -235,7 +263,8 @@ private:
 			{
 				// Empty line — end of trailers (and end of chunked message)
 				buffer = buffer.bytes[2 .. buffer.bytes.length];
-				finish(buffer[]);
+				auto rest = move(buffer);
+				finish(rest[]);
 				return true;
 			}
 
@@ -473,6 +502,90 @@ debug(ae_unittest) unittest
 	assert(finished);
 	auto restStr = remaining.bytes[].joinToGC().as!string;
 	assert(restStr == "GET / HTTP", restStr);
+}
+
+debug(ae_unittest) private final class ChunkedDecoderTestConnection : IConnection
+{
+	ReadDataHandler readData;
+	DisconnectHandler notifyDisconnect;
+	DisconnectType[] disconnects;
+
+	@property ConnectionState state()
+	{
+		return disconnects.length ? ConnectionState.disconnected : ConnectionState.connected;
+	}
+	void send(scope Data[] data, int priority) {}
+	void disconnect(string reason, DisconnectType type)
+	{
+		disconnects ~= type;
+		notifyDisconnect(reason, type);
+	}
+	@property void handleConnect(ConnectHandler value) {}
+	@property void handleReadData(ReadDataHandler value) { readData = value; }
+	@property void handleDisconnect(DisconnectHandler value) { notifyDisconnect = value; }
+	@property void handleBufferFlushed(BufferFlushedHandler value) {}
+}
+
+debug(ae_unittest) unittest // Space and tab before a chunk extension are allowed
+{
+	auto inner = new ChunkedDecoderTestConnection;
+	auto adapter = new ChunkedDecodingAdapter(inner);
+	Data[] received;
+	bool finished;
+	adapter.handleReadData = (Data data) { received ~= data; };
+	adapter.handleFinished = (scope Data[] rest) { finished = true; };
+	inner.readData(Data("5 \t;ext=value\r\nHello\r\n0\r\n\r\n".asBytes));
+	assert(finished && received.bytes[].joinToGC().as!string == "Hello",
+		"Chunk size rejected BWS before an extension");
+}
+
+debug(ae_unittest) unittest // Invalid chunk size
+{
+	auto inner = new ChunkedDecoderTestConnection;
+	auto adapter = new ChunkedDecodingAdapter(inner);
+	adapter.handleReadData = (Data data) { assert(false, "Unexpected body data"); };
+	adapter.handleFinished = (scope Data[] rest) { assert(false, "Unexpected body completion"); };
+
+	inner.readData(Data("Z\r\n".asBytes));
+
+	assert(inner.disconnects == [DisconnectType.error], "Invalid chunk size did not cause an error disconnect");
+}
+
+debug(ae_unittest) unittest // Missing chunk data terminator
+{
+	auto inner = new ChunkedDecoderTestConnection;
+	auto adapter = new ChunkedDecodingAdapter(inner);
+	Data[] received;
+	bool finished;
+	adapter.handleReadData = (Data data) { received ~= data; };
+	adapter.handleFinished = (scope Data[] rest) { finished = true; };
+
+	inner.readData(Data("3\r\nabcXX0\r\n\r\n".asBytes));
+
+	assert(inner.disconnects == [DisconnectType.error], "Missing chunk data terminator did not cause an error disconnect");
+	assert(received.bytes[].joinToGC().as!string == "abc");
+	assert(!finished);
+}
+
+debug(ae_unittest) unittest // Disconnect from the first chunk's read handler
+{
+	auto inner = new ChunkedDecoderTestConnection;
+	auto adapter = new ChunkedDecodingAdapter(inner);
+	Data[] received;
+	bool finished;
+	adapter.handleReadData = (Data data) {
+		received ~= data;
+		if (received.length == 1)
+			adapter.disconnect();
+	};
+	adapter.handleFinished = (scope Data[] rest) { finished = true; };
+
+	inner.readData(Data("1\r\na\r\n1\r\nb\r\n0\r\n\r\n".asBytes));
+
+	assert(inner.disconnects == [DisconnectType.requested]);
+	auto result = received.bytes[].joinToGC().as!string;
+	assert(result == "a", "Body data delivered after disconnect: " ~ result);
+	assert(!finished);
 }
 
 
