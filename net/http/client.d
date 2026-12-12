@@ -27,6 +27,7 @@ import std.uri;
 import std.utf;
 
 import ae.net.asockets;
+import ae.net.http.chunked : ChunkedDecodingAdapter;
 import ae.net.ietf.headers;
 import ae.sys.timing : mainTimer, Timer, TimerTask;
 import ae.net.ietf.headerparse;
@@ -237,6 +238,17 @@ protected:
 		auto status = currentResponse.status;
 		if (inFlight[0].method == "HEAD" || status.among(HttpStatusCode.NoContent, HttpStatusCode.NotModified))
 			return null;
+
+		if (auto encodings = currentResponse.headers.getAll("Transfer-Encoding"))
+		{
+			enforce(encodings.length == 1 && icmp(encodings[0], "chunked") == 0,
+				"Unsupported Transfer-Encoding: " ~ encodings.join(", "));
+			enforce("Content-Length" !in currentResponse.headers,
+				"Response contains both Transfer-Encoding and Content-Length");
+			auto decoder = new ChunkedDecodingAdapter(conn);
+			decoder.handleFinished = onFinished;
+			return decoder;
+		}
 
 		if (auto lengths = currentResponse.headers.getAll("Content-Length"))
 		{
@@ -1123,6 +1135,98 @@ debug(ae_unittest) unittest // Closing from handleResponse discards further pipe
 	client.request(new HttpRequest(url));
 	socketManager.loop();
 	assert(completed == 1 && cancelled == 1);
+}
+
+debug(ae_unittest) unittest // Chunked response
+{
+	auto port = serveCanned([
+		"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" ~
+		"5\r\nHello\r\n7\r\n World!\r\n0\r\n\r\n",
+	], true);
+	auto client = new HttpClient(5.seconds);
+	client.keepAlive = false;
+	int count;
+	client.handleResponse = (HttpResponse response, string disconnectReason)
+	{
+		++count;
+		assert(response, disconnectReason);
+		assert(response.status == HttpStatusCode.OK);
+		assert(response.getContent().toGC() == "Hello World!",
+			"Expected decoded chunked response body");
+	};
+	client.request(new HttpRequest("http://127.0.0.1:" ~ to!string(port)));
+	socketManager.loop();
+	assert(count == 1);
+}
+
+debug(ae_unittest) unittest // Pipelined chunked responses in one write
+{
+	enum headers = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+	auto port = serveCanned([
+		null, // Wait for the second request before sending both responses.
+		headers ~ "5\r\nfirst\r\n0\r\n\r\n" ~
+		headers ~ "6\r\nsecond\r\n0\r\n\r\n",
+	], false);
+	auto url = "http://127.0.0.1:" ~ to!string(port);
+	auto client = new HttpClient(5.seconds);
+	client.keepAlive = true;
+	client.pipelining = true;
+	immutable expected = ["first", "second"];
+	size_t count;
+	client.handleResponse = (HttpResponse response, string disconnectReason)
+	{
+		assert(response, disconnectReason);
+		assert(response.status == HttpStatusCode.OK);
+		assert(count < expected.length, "Unexpected pipelined response");
+		assert(response.getContent().toGC() == expected[count],
+			"Expected pipelined chunked bodies in request order");
+		if (++count == expected.length)
+			client.disconnect();
+	};
+	client.request(new HttpRequest(url));
+	client.request(new HttpRequest(url));
+	socketManager.loop();
+	assert(count == expected.length);
+}
+
+debug(ae_unittest) private void expectResponseFramingError(string headersAndBody, string expectedReason)
+{
+	auto port = serveCanned(["HTTP/1.1 200 OK\r\n" ~ headersAndBody], true);
+	auto client = new HttpClient(5.seconds);
+	client.keepAlive = false;
+	int count;
+	client.handleResponse = (HttpResponse response, string disconnectReason)
+	{
+		++count;
+		assert(!response, "Expected response failure: " ~ expectedReason);
+		assert(disconnectReason.indexOf(expectedReason) >= 0, disconnectReason);
+	};
+	client.request(new HttpRequest("http://127.0.0.1:" ~ to!string(port)));
+	socketManager.loop();
+	assert(count == 1);
+}
+
+debug(ae_unittest) unittest // Truncated chunked response
+{
+	expectResponseFramingError("Transfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n",
+		"before end of message body");
+}
+
+debug(ae_unittest) unittest // Unsupported Transfer-Encoding
+{
+	expectResponseFramingError("Transfer-Encoding: gzip\r\n\r\n", "Unsupported Transfer-Encoding");
+}
+
+debug(ae_unittest) unittest // A repeated Transfer-Encoding must not mask another coding
+{
+	expectResponseFramingError("Transfer-Encoding: chunked\r\nTransfer-Encoding: gzip\r\n\r\n0\r\n\r\n",
+		"Unsupported Transfer-Encoding");
+}
+
+debug(ae_unittest) unittest // Transfer-Encoding with Content-Length
+{
+	expectResponseFramingError("Transfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n0\r\n\r\n",
+		"Content-Length");
 }
 
 debug(ae_unittest) unittest
