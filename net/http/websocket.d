@@ -862,25 +862,7 @@ protected:
 	{
 		// RFC 6455 §4.1: the response may only use extensions the request offered.
 		offeredDeflate_ = DeflateParameters.offered(request.headers.getAll("Sec-WebSocket-Extensions"));
-
-		// WebSocket requires HTTP/1.1 (HttpClient defaults to HTTP/1.0)
-		string reqMessage = request.method ~ " ";
-		if (request.proxy !is null)
-		{
-			reqMessage ~= "http://" ~ request.host;
-			if (request.port != 80)
-				reqMessage ~= ":" ~ request.port.to!string;
-		}
-		reqMessage ~= request.resource ~ " HTTP/1.1\r\n";
-
-		foreach (string header, string value; request.headers)
-			if (value !is null)
-				reqMessage ~= header ~ ": " ~ value ~ "\r\n";
-
-		reqMessage ~= "\r\n";
-
-		conn.send(Data(reqMessage.asBytes));
-		conn.send(request.data[]);
+		super.sendRequest(request);
 	}
 
 	override void onHeadersReceived()

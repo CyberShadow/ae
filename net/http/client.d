@@ -43,7 +43,7 @@ debug(HTTP) import std.stdio : stderr;
 
 public import ae.net.http.common;
 
-/// Implements a HTTP client connection to a single server.
+/// Implements an HTTP/1.1 client connection to a single server.
 /// Responses with repeated Content-Length fields are rejected.
 class HttpClient
 {
@@ -136,7 +136,7 @@ protected:
 			if (request.port != 80)
 				reqMessage ~= format(":%d", request.port);
 		}
-		reqMessage ~= request.resource ~ " HTTP/1.0\r\n";
+		reqMessage ~= request.resource ~ " HTTP/1.1\r\n";
 
 		foreach (string header, string value; request.headers)
 			if (value !is null)
@@ -958,6 +958,35 @@ debug(ae_unittest) unittest
 	client.request(new HttpRequest("http://127.0.0.1:" ~ to!string(port)));
 	socketManager.loop();
 	assert(count == 1);
+}
+
+debug(ae_unittest) unittest // HTTP/1.1 request
+{
+	import ae.net.http.server : HttpServer, HttpServerConnection;
+	import ae.net.http.responseex : HttpResponseEx;
+
+	auto server = new HttpServer;
+	string protocolVersion;
+	server.handleRequest = (HttpRequest request, HttpServerConnection conn)
+	{
+		protocolVersion = request.protocolVersion;
+		conn.sendResponse((new HttpResponseEx).serveText("OK"));
+	};
+	auto port = server.listen(0, "127.0.0.1");
+	auto client = new HttpClient(5.seconds);
+	client.keepAlive = false;
+	bool receivedResponse;
+	client.handleResponse = (HttpResponse response, string disconnectReason)
+	{
+		assert(response, disconnectReason);
+		assert(response.status == HttpStatusCode.OK);
+		receivedResponse = true;
+		server.close();
+	};
+	client.request(new HttpRequest("http://127.0.0.1:" ~ to!string(port)));
+	socketManager.loop();
+	assert(receivedResponse);
+	assert(protocolVersion == "1.1", "Expected an HTTP/1.1 request, got HTTP/" ~ protocolVersion);
 }
 
 debug(ae_unittest) unittest // HEAD keep-alive
