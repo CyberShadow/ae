@@ -16,6 +16,8 @@
 
 module ae.net.http.client;
 
+import std.algorithm.iteration : splitter;
+import std.algorithm.searching : any;
 import std.algorithm.comparison : among;
 import std.array : join;
 import std.algorithm.mutation : move, swap;
@@ -280,7 +282,7 @@ protected:
 	void onDone(scope Data[] rest)
 	{
 		auto response = finalizeResponse();
-		if (keepAlive)
+		if (keepAlive && responsePersistent(response))
 		{
 			if (isIdle())
 				onIdle();
@@ -289,8 +291,10 @@ protected:
 		}
 		else
 		{
-			enforce(rest.bytes.length == 0, "Left-over data after non-keepalive response");
+			if (!keepAlive)
+				enforce(rest.bytes.length == 0, "Left-over data after non-keepalive response");
 			conn.disconnect("All data read");
+			return submitResponse(response, null);
 		}
 
 		// Dispatch this response before parsing the next one. If the
@@ -299,6 +303,17 @@ protected:
 		submitResponse(response, null);
 		if (headerBuffer.bytes.length)
 			onHeaderData(null);
+	}
+
+	private bool responsePersistent(HttpResponse response)
+	{
+		auto fields = response.headers.getAll("Connection");
+		bool hasToken(string token)
+		{
+			return fields.any!(field => field.splitter(',').any!(part => icmp(part.strip(), token) == 0));
+		}
+		return !hasToken("close") &&
+			(response.protocolVersion != "HTTP/1.0" || hasToken("keep-alive"));
 	}
 
 	/// Wrap up and return the current response,
@@ -1147,6 +1162,53 @@ debug(ae_unittest) unittest // A close-delimited response callback can start a n
 	client.request(new HttpRequest(url));
 	socketManager.loop();
 	assert(connections == 2 && bodies == ["one", "two"]);
+}
+
+debug(ae_unittest) unittest // Response Connection tokens and protocol version control reuse
+{
+	foreach (headers; [
+		"HTTP/1.1 200 OK\r\nConnection: upgrade\r\nConnection: other, cLoSe\r\n",
+		"HTTP/1.0 200 OK\r\nConnection: upgrade\r\n",
+	])
+	{
+		auto server = new TcpServer;
+		int connections;
+		server.handleAccept = (TcpConnection peer) {
+			bool first = ++connections == 1;
+			string pending;
+			bool responded;
+			peer.handleReadData = (Data data) {
+				pending ~= cast(string) data.toGC();
+				if (pending.indexOf("\r\n\r\n") < 0)
+					return;
+				if (first)
+				{
+					assert(!responded, "Sent another request on a nonpersistent connection");
+					responded = true;
+					pending = null;
+					peer.send(Data((headers ~ "Content-Length: 1\r\n\r\na").asBytes));
+				}
+				else
+				{
+					peer.send(Data("HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nb".asBytes));
+					peer.disconnect();
+					server.close();
+				}
+			};
+		};
+		auto url = "http://127.0.0.1:" ~ to!string(server.listen(0, "127.0.0.1"));
+		auto client = new HttpClient(5.seconds);
+		client.keepAlive = true;
+		string[] bodies;
+		client.handleResponse = (HttpResponse response, string reason) {
+			assert(response, reason);
+			bodies ~= cast(string) response.getContent().toGC();
+		};
+		client.request(new HttpRequest(url));
+		client.request(new HttpRequest(url));
+		socketManager.loop();
+		assert(connections == 2 && bodies == ["a", "b"]);
+	}
 }
 
 debug(ae_unittest) unittest // An unsolicited second response is a protocol error
