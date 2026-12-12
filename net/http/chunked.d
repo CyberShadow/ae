@@ -526,6 +526,32 @@ debug(ae_unittest) private final class ChunkedDecoderTestConnection : IConnectio
 	@property void handleBufferFlushed(BufferFlushedHandler value) {}
 }
 
+debug(ae_unittest) unittest // Graceful transport close before or after the terminal chunk
+{
+	void testDisconnect(string body, DisconnectType expectedType, string expectedReason)
+	{
+		auto inner = new ChunkedDecoderTestConnection;
+		auto adapter = new ChunkedDecodingAdapter(inner);
+		DisconnectType[] types;
+		string[] reasons;
+		adapter.handleReadData = (Data data) {};
+		adapter.handleFinished = (scope Data[] rest) {};
+		adapter.handleDisconnect = (string reason, DisconnectType type) {
+			types ~= type;
+			reasons ~= reason;
+		};
+
+		inner.readData(Data(body.asBytes));
+		inner.disconnect("Peer closed", DisconnectType.graceful);
+		assert(types == [expectedType], "Unexpected disconnect type for chunked body: " ~ body);
+		assert(reasons == [expectedReason]);
+	}
+
+	testDisconnect("5\r\nHello\r\n0\r\n\r\n", DisconnectType.graceful, "Peer closed");
+	testDisconnect("5\r\nHel", DisconnectType.error,
+		"Connection closed before end of message body (Peer closed)");
+}
+
 debug(ae_unittest) unittest // Space and tab before a chunk extension are allowed
 {
 	auto inner = new ChunkedDecoderTestConnection;

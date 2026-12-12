@@ -27,7 +27,7 @@ import std.exception;
 import std.datetime;
 import std.typecons : tuple;
 
-import ae.net.asockets : ConnectionAdapter, ConnectionState, IConnection;
+import ae.net.asockets : ConnectionAdapter, ConnectionState, DisconnectType, IConnection;
 import ae.net.ietf.headers;
 import ae.sys.data;
 import ae.sys.dataset;
@@ -1316,6 +1316,16 @@ abstract class BodyFramingAdapter : ConnectionAdapter
 protected:
 	bool finished;
 
+	override void onDisconnect(string reason, DisconnectType type)
+	{
+		if (!finished && type == DisconnectType.graceful)
+		{
+			reason = "Connection closed before end of message body (" ~ reason ~ ")";
+			type = DisconnectType.error;
+		}
+		super.onDisconnect(reason, type);
+	}
+
 	final void finish(scope Data[] rest)
 	{
 		assert(!finished);
@@ -1461,6 +1471,26 @@ debug(ae_unittest) unittest
 	result = received.bytes[].joinToGC().as!string;
 	assert(result == "abc", result);
 	assert(finished);
+
+	void testDisconnect(string body, DisconnectType sentType, DisconnectType expectedType, string expectedReason)
+	{
+		auto adapter = setupCL(5);
+		DisconnectType[] types;
+		string[] reasons;
+		adapter.handleDisconnect = (string reason, DisconnectType type) {
+			types ~= type;
+			reasons ~= reason;
+		};
+		inner.rdh(Data(body.asBytes));
+		inner.notifyDisconnect("Peer closed", sentType);
+		assert(types == [expectedType], "Unexpected disconnect type for Content-Length body: " ~ body);
+		assert(reasons == [expectedReason]);
+	}
+
+	testDisconnect("Hello", DisconnectType.graceful, DisconnectType.graceful, "Peer closed");
+	testDisconnect("Hel", DisconnectType.requested, DisconnectType.requested, "Peer closed");
+	testDisconnect("Hel", DisconnectType.graceful, DisconnectType.error,
+		"Connection closed before end of message body (Peer closed)");
 }
 
 private bool asciiStartsWith(string s, string prefix) pure nothrow @nogc
