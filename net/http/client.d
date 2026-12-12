@@ -58,6 +58,7 @@ protected:
 
 	HttpResponse currentResponse; // Response to the currently-processed request.
 	HttpRequest[] inFlight; // Sent requests awaiting responses.
+	size_t answerable; // Leading `inFlight` requests sent before the data being processed was received.
 
 	DataVec headerBuffer; // Received but un-parsed headers
 	ConnectionAdapter bodyDecoder;
@@ -171,12 +172,14 @@ protected:
 	/// Received data handler used while we are receiving headers.
 	void onNewResponse(Data data)
 	{
+		answerable = inFlight.length;
 		onHeaderData(data.asSlice);
 	}
 
 	/// Called when we've received some data from the response headers.
 	void onHeaderData(scope Data[] data)
 	{
+		assert(answerable);
 		try
 		{
 			headerBuffer ~= data;
@@ -188,7 +191,6 @@ protected:
 
 			if (!parseHeaders(headerBuffer, statusLine, headers))
 				return;
-			enforce(inFlight.length, "HTTP response has no matching request");
 
 			debug(HTTP)
 			{
@@ -251,6 +253,7 @@ protected:
 
 			bodyDecoder.handleReadData = &onBodyData;
 			bodyDecoder.handleDisconnect = &onDisconnect;
+			conn.handleReadData = &onBodyRead;
 		}
 
 		if (rest.bytes.length)
@@ -289,6 +292,13 @@ protected:
 		return new ConnectionAdapter(conn);
 	}
 
+	/// Received data handler used while we are receiving the response body.
+	private void onBodyRead(Data data)
+	{
+		answerable = inFlight.length;
+		bodyDecoder.onReadData(data);
+	}
+
 	private void onBodyData(Data data)
 	{
 		currentResponse.data ~= data;
@@ -304,6 +314,16 @@ protected:
 	void onDone(scope Data[] rest)
 	{
 		auto response = finalizeResponse();
+		assert(answerable);
+		answerable--;
+
+		// No request sent before these bytes arrived remains to be answered.
+		if (rest.bytes.length && !answerable)
+		{
+			conn.disconnect("Unexpected data with no matching request", DisconnectType.error);
+			return submitResponse(response, null);
+		}
+
 		if (keepAlive && responsePersistent(response))
 		{
 			if (isIdle())
@@ -313,8 +333,6 @@ protected:
 		}
 		else
 		{
-			if (!keepAlive)
-				enforce(rest.bytes.length == 0, "Left-over data after non-keepalive response");
 			conn.disconnect("All data read");
 			return submitResponse(response, null);
 		}
@@ -369,6 +387,7 @@ protected:
 	void onDisconnect(string reason, DisconnectType type)
 	{
 		headerBuffer = DataVec.init;
+		answerable = 0;
 
 		// Retire the dead connection's requests before a callback can queue
 		// work for a new connection.
@@ -1018,6 +1037,8 @@ debug(ae_unittest) ushort serveCanned(string[] responses, bool closeAfterLast)
 		string pending;
 		conn.handleReadData = (Data data)
 		{
+			if (nextResponse == responses.length)
+				return; // Ignore requests after the last canned response.
 			pending ~= cast(string)data.toGC();
 			enum separator = "\r\n\r\n";
 			ptrdiff_t end;
@@ -1849,4 +1870,212 @@ debug(ae_unittest) unittest
 
 		assert(count == 5);
 	}
+}
+
+debug(ae_unittest) private string wire(string body)
+{
+	return "HTTP/1.1 200 OK\r\nContent-Length: " ~ to!string(body.length) ~ "\r\n\r\n" ~ body;
+}
+
+debug(ae_unittest) unittest // T2: Leftover data is not matched to a queued request sent afterwards
+{
+	auto port = serveCanned([wire("a") ~ wire("x")], false);
+	auto url = "http://127.0.0.1:" ~ to!string(port);
+	auto client = new HttpClient(5.seconds);
+	client.keepAlive = true;
+	int responses, disconnects;
+	client.handleResponse = (HttpResponse response, string reason) {
+		switch (++responses)
+		{
+			case 1:
+				assert(!response, "Unsolicited data was matched to a later request");
+				assert(reason.indexOf("no matching request") >= 0, reason);
+				break;
+			case 2:
+				assert(response, reason);
+				assert(response.getContent().toGC() == "a");
+				break;
+			default:
+				assert(false);
+		}
+	};
+	client.handleDisconnect = (string reason, DisconnectType type) {
+		assert(type == DisconnectType.error, reason);
+		++disconnects;
+	};
+	client.request(new HttpRequest(url));
+	client.request(new HttpRequest(url));
+	socketManager.loop();
+	assert(responses == 2 && disconnects == 1);
+}
+
+debug(ae_unittest) unittest // T3: A request chained after unexpected data uses a fresh connection
+{
+	class CountingClient : HttpClient
+	{
+		int[] requestsPerConnection;
+
+		override void onConnect()
+		{
+			requestsPerConnection ~= 0;
+			super.onConnect();
+		}
+
+		override void sendRequest(HttpRequest request)
+		{
+			assert(++requestsPerConnection[$ - 1] == 1,
+				"Sent another request on the connection that delivered unexpected data");
+			super.sendRequest(request);
+		}
+	}
+
+	auto port = serveCanned([wire("a") ~ wire("x"), wire("b")], true);
+	auto url = "http://127.0.0.1:" ~ to!string(port);
+	auto client = new CountingClient;
+	client.keepAlive = true;
+	string[] bodies;
+	int errors;
+	client.handleResponse = (HttpResponse response, string reason) {
+		assert(response, reason);
+		bodies ~= cast(string) response.getContent().toGC();
+		if (bodies.length == 1)
+		{
+			client.request(new HttpRequest(url));
+			assert(errors == 1, "The error disconnect must precede the completed response");
+		}
+		else
+			client.disconnect();
+	};
+	client.handleDisconnect = (string reason, DisconnectType type) {
+		if (type == DisconnectType.error)
+		{
+			assert(reason.indexOf("no matching request") >= 0, reason);
+			++errors;
+		}
+	};
+	client.request(new HttpRequest(url));
+	socketManager.loop();
+	assert(bodies == ["a", "b"] && client.requestsPerConnection == [1, 1] && errors == 1);
+}
+
+debug(ae_unittest) private void expectDataAfterResponse(ushort port)
+{
+	auto client = new HttpClient(5.seconds);
+	client.keepAlive = false;
+	int responses, disconnects;
+	client.handleResponse = (HttpResponse response, string reason) {
+		++responses;
+		assert(response, reason);
+		assert(response.getContent().toGC() == "a");
+	};
+	client.handleDisconnect = (string reason, DisconnectType type) {
+		++disconnects;
+		assert(type == DisconnectType.error, reason);
+		assert(reason.indexOf("no matching request") >= 0, reason);
+	};
+	client.request(new HttpRequest("http://127.0.0.1:" ~ to!string(port)));
+	socketManager.loop();
+	assert(responses == 1 && disconnects == 1);
+}
+
+debug(ae_unittest) unittest // T4: Data after a non-keep-alive response, same read
+{
+	expectDataAfterResponse(serveCanned([wire("a") ~ "X"], false));
+}
+
+debug(ae_unittest) unittest // T5: Data after a non-keep-alive response, later body read
+{
+	import ae.sys.timing : setTimeout;
+	foreach (parts; [
+		["HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n", "aX"],
+		["HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n", "1\r\na\r\n0\r\n\r\nX"],
+	])
+	{
+		auto server = new TcpServer;
+		server.handleAccept = (TcpConnection conn) {
+			server.close();
+			string pending;
+			conn.handleReadData = (Data data) {
+				pending ~= cast(string)data.toGC();
+				if (pending.indexOf("\r\n\r\n") < 0)
+					return;
+				pending = null;
+				conn.send(Data(parts[0].asBytes));
+				setTimeout({ conn.send(Data(parts[1].asBytes)); }, 10.msecs);
+				conn.handleReadData = (Data) {};
+			};
+		};
+		expectDataAfterResponse(server.listen(0, "127.0.0.1"));
+	}
+}
+
+debug(ae_unittest) unittest // T6: Pipelined leftover is not matched to a request sent during the same read
+{
+	auto port = serveCanned([null, wire("a") ~ wire("b") ~ wire("x")], false);
+	auto url = "http://127.0.0.1:" ~ to!string(port);
+	auto client = new HttpClient(5.seconds);
+	client.keepAlive = true;
+	client.pipelining = true;
+	int responses, disconnects;
+	client.handleResponse = (HttpResponse response, string reason) {
+		switch (++responses)
+		{
+			case 1:
+				assert(response, reason);
+				assert(response.getContent().toGC() == "a");
+				client.request(new HttpRequest(url));
+				break;
+			case 2:
+				assert(!response, "Unsolicited data was matched to a later request");
+				assert(reason.indexOf("no matching request") >= 0, reason);
+				break;
+			case 3:
+				assert(response, reason);
+				assert(response.getContent().toGC() == "b");
+				break;
+			default:
+				assert(false);
+		}
+	};
+	client.handleDisconnect = (string reason, DisconnectType type) {
+		assert(type == DisconnectType.error, reason);
+		++disconnects;
+	};
+	client.request(new HttpRequest(url));
+	client.request(new HttpRequest(url));
+	socketManager.loop();
+	assert(responses == 3 && disconnects == 1);
+}
+
+debug(ae_unittest) unittest // T7: A request sent between body reads can match the next read
+{
+	auto port = serveCanned(["HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\na", "b" ~ wire("c")], false);
+	auto url = "http://127.0.0.1:" ~ to!string(port);
+	auto client = new HttpClient(5.seconds);
+	client.keepAlive = true;
+	client.pipelining = true;
+	int headers, responses;
+	client.handleResponseHeaders = (HttpResponse response) {
+		// The second request only becomes answerable on the next body read.
+		if (++headers == 1)
+			client.request(new HttpRequest(url));
+	};
+	client.handleResponse = (HttpResponse response, string reason) {
+		assert(response, reason);
+		switch (++responses)
+		{
+			case 1:
+				assert(response.getContent().toGC() == "ab");
+				break;
+			case 2:
+				assert(response.getContent().toGC() == "c");
+				client.disconnect();
+				break;
+			default:
+				assert(false);
+		}
+	};
+	client.request(new HttpRequest(url));
+	socketManager.loop();
+	assert(responses == 2);
 }
