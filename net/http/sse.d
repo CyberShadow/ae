@@ -18,8 +18,11 @@ module ae.net.http.sse;
 import core.time : Duration, msecs;
 
 import std.encoding : sanitize;
-import std.string : indexOf;
+import std.string : icmp, indexOf, strip;
 
+import std.algorithm.iteration : splitter;
+import std.algorithm.searching : all;
+import std.array : join;
 import std.conv : to;
 
 import ae.net.asockets : IConnection, DisconnectType, LineBufferedAdapter;
@@ -266,7 +269,8 @@ private:
 }
 
 import ae.net.http.chunked : startChunkedResponse;
-import ae.net.http.common : HttpResponse, HttpStatusCode;
+import ae.net.http.client : HttpClient, HttpsClient;
+import ae.net.http.common : HttpRequest, HttpResponse, HttpStatusCode;
 import ae.net.http.server : BaseHttpServerConnection;
 
 /// Start an SSE response on the given HTTP server connection.
@@ -297,6 +301,62 @@ SseConnection startSseResponse(BaseHttpServerConnection conn, HttpResponse respo
 	response.headers["Cache-Control"] = "no-cache";
 	auto chunked = startChunkedResponse(conn, response);
 	return new SseConnection(chunked);
+}
+
+/// Connect to an SSE endpoint using the given client and request.
+/// Set the reader's event handler before returning from `handler`.
+/// Failures before hand-off go to `errorHandler`; once streaming starts,
+/// disconnects are reported by the reader.
+void connectSse(HttpClient client, HttpRequest request,
+	void delegate(SseReader sse, HttpResponse response) handler,
+	void delegate(string error) errorHandler)
+{
+	request.headers["Accept"] = "text/event-stream";
+	request.headers["Accept-Encoding"] = "identity";
+
+	client.handleResponseHeaders = (HttpResponse response) {
+		auto types = response.headers.getAll("Content-Type");
+		auto encodings = response.headers.getAll("Content-Encoding");
+		if (response.status == HttpStatusCode.OK && types.length == 1)
+		{
+			auto mediaType = types[0];
+			auto parameter = mediaType.indexOf(';');
+			if (parameter >= 0)
+				mediaType = mediaType[0 .. parameter];
+
+			if (icmp(mediaType.strip(), "text/event-stream") == 0 &&
+				encodings.all!(field => field.splitter(',').all!(coding => icmp(coding.strip(), "identity") == 0)))
+			{
+				auto lines = new LineBufferedAdapter(client.streamBody());
+				lines.anyNewline = true;
+				handler(new SseReader(lines), response);
+				return;
+			}
+		}
+
+		client.disconnect("Unexpected SSE response: HTTP " ~ (cast(ushort) response.status).to!string ~
+			" " ~ response.statusMessage ~ " (Content-Type: " ~ types.join(", ") ~
+			", Content-Encoding: " ~ encodings.join(", ") ~ ")");
+	};
+
+	client.handleResponse = (HttpResponse response, string reason) {
+		assert(response is null);
+		errorHandler(reason);
+	};
+	client.request(request);
+}
+
+/// Connect to an SSE endpoint using an HTTP or HTTPS client.
+void connectSse(HttpRequest request,
+	void delegate(SseReader sse, HttpResponse response) handler,
+	void delegate(string error) errorHandler)
+{
+	HttpClient client;
+	if (request.protocol == "https")
+		client = new HttpsClient;
+	else
+		client = new HttpClient;
+	connectSse(client, request, handler, errorHandler);
 }
 
 debug(ae_unittest) unittest
@@ -522,4 +582,280 @@ debug(ae_unittest) unittest
 	conn.feed("data: first\n\ndata: second\n\n");
 	assert(events == [SseEvent("message", "first", "")]);
 	assert(disconnects == 1);
+}
+
+debug(ae_unittest) private auto loopbackSseRequest(ushort port)
+{
+	import ae.net.http.common : HttpRequest;
+
+	return new HttpRequest("http://127.0.0.1:" ~ port.to!string);
+}
+
+debug(ae_unittest) private void runSseLoopbackTest()
+{
+	import core.time : seconds;
+	import ae.net.asockets : socketManager;
+	import ae.sys.timing : setTimeout;
+
+	auto watchdog = setTimeout({ assert(0, "SSE loopback test stalled"); }, 5.seconds);
+	watchdog.daemon = true;
+	scope (exit)
+		if (watchdog.isWaiting())
+			watchdog.cancel();
+	socketManager.loop();
+}
+
+debug(ae_unittest) unittest // Incremental chunked SSE with caller-supplied headers
+{
+	import core.time : seconds;
+	import std.algorithm.searching : canFind;
+	import ae.net.http.client : HttpClient;
+	import ae.net.http.common : HttpRequest;
+	import ae.net.http.server : HttpServer, HttpServerConnection;
+
+	SseConnection sender;
+	auto server = new HttpServer;
+	server.handleRequest = (HttpRequest request, HttpServerConnection conn) {
+		assert(request.protocolVersion == "1.1");
+		assert(request.headers["Authorization"] == "Basic dXNlcjpwYXNz");
+		assert(request.headers["Accept"].canFind("text/event-stream"));
+		assert(request.headers["Accept-Encoding"] == "identity");
+		sender = startSseResponse(conn);
+		sender.sendEvent("one");
+		server.close();
+	};
+	auto request = loopbackSseRequest(server.listen(0, "127.0.0.1"));
+	request.headers["Authorization"] = "Basic dXNlcjpwYXNz";
+
+	SseEvent[] events;
+	DisconnectType[] disconnects;
+	connectSse(new HttpClient(5.seconds), request, (SseReader reader, HttpResponse response) {
+		assert(response.status == HttpStatusCode.OK);
+		reader.handleEvent = (event) {
+			events ~= event;
+			if (events.length == 1)
+			{
+				assert(event == SseEvent("message", "one", ""));
+				sender.sendEvent("two\nlines", "update", "7");
+				sender.disconnect();
+			}
+		};
+		reader.handleDisconnect = (reason, type) {
+			assert(events == [SseEvent("message", "one", ""), SseEvent("update", "two\nlines", "7")]);
+			disconnects ~= type;
+		};
+	}, (error) { assert(0, error); });
+	runSseLoopbackTest();
+	assert(disconnects == [DisconnectType.graceful]);
+}
+
+debug(ae_unittest) private ushort serveSseWithBody(void delegate(SseConnection, IConnection) send)
+{
+	import ae.net.http.common : HttpRequest;
+	import ae.net.http.server : HttpServer, HttpServerConnection;
+
+	auto server = new HttpServer;
+	server.handleRequest = (HttpRequest request, HttpServerConnection conn) {
+		auto response = new HttpResponse;
+		response.status = HttpStatusCode.OK;
+		response.headers["Content-Type"] = "text/event-stream";
+		auto body = startChunkedResponse(conn, response);
+		server.close();
+		send(new SseConnection(body), body);
+	};
+	return server.listen(0, "127.0.0.1");
+}
+
+debug(ae_unittest) unittest // A client close is requested locally and graceful at the server
+{
+	DisconnectType[] serverDisconnects;
+	auto port = serveSseWithBody((sender, body) {
+		// Read interest is required for the server to observe the client's EOF.
+		body.handleReadData = (data) { assert(0, "Unexpected data from the SSE client"); };
+		body.handleDisconnect = (reason, type) { serverDisconnects ~= type; };
+		sender.sendEvent("one");
+	});
+
+	SseEvent[] events;
+	DisconnectType[] disconnects;
+	connectSse(loopbackSseRequest(port), (SseReader reader, HttpResponse response) {
+		reader.handleEvent = (event) {
+			events ~= event;
+			reader.disconnect();
+		};
+		reader.handleDisconnect = (reason, type) { disconnects ~= type; };
+	}, (error) { assert(0, error); });
+	runSseLoopbackTest();
+	assert(events == [SseEvent("message", "one", "")]);
+	assert(disconnects == [DisconnectType.requested]);
+	assert(serverDisconnects == [DisconnectType.graceful]);
+}
+
+debug(ae_unittest) unittest // A missing terminal chunk ends the SSE stream with an error
+{
+	import ae.net.asockets : ConnectionAdapter;
+
+	auto port = serveSseWithBody((sender, body) {
+		sender.sendEvent("one");
+		(cast(ConnectionAdapter) body).next.disconnect();
+	});
+
+	SseEvent[] events;
+	DisconnectType[] disconnects;
+	connectSse(loopbackSseRequest(port), (SseReader reader, HttpResponse response) {
+		reader.handleEvent = (event) { events ~= event; };
+		reader.handleDisconnect = (reason, type) {
+			assert(events == [SseEvent("message", "one", "")]);
+			disconnects ~= type;
+		};
+	}, (error) { assert(0, error); });
+	runSseLoopbackTest();
+	assert(disconnects == [DisconnectType.error]);
+}
+
+debug(ae_unittest) unittest // Close-delimited SSE with a Content-Type parameter
+{
+	import ae.net.http.client : serveCanned;
+
+	auto port = serveCanned([
+		"HTTP/1.0 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\n\r\ndata: x\r\n\r\n",
+	], true);
+
+	SseEvent[] events;
+	DisconnectType[] disconnects;
+	connectSse(loopbackSseRequest(port), (SseReader reader, HttpResponse response) {
+		reader.handleEvent = (event) { events ~= event; };
+		reader.handleDisconnect = (reason, type) {
+			assert(events == [SseEvent("message", "x", "")]);
+			disconnects ~= type;
+		};
+	}, (error) { assert(0, error); });
+	runSseLoopbackTest();
+	assert(disconnects == [DisconnectType.graceful]);
+}
+
+debug(ae_unittest) unittest // A list of only identity codings permits streaming
+{
+	import ae.net.http.client : serveCanned;
+
+	auto port = serveCanned([
+		"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n" ~
+		"Content-Encoding: identity, identity\r\nContent-Encoding: IDENTITY\r\n" ~
+		"Content-Length: 9\r\n\r\ndata: x\n\n",
+	], true);
+
+	SseEvent[] events;
+	connectSse(loopbackSseRequest(port), (SseReader reader, HttpResponse response) {
+		reader.handleEvent = (event) { events ~= event; };
+		reader.handleDisconnect = (reason, type) { assert(type == DisconnectType.graceful, reason); };
+	}, (error) { assert(0, error); });
+	runSseLoopbackTest();
+	assert(events == [SseEvent("message", "x", "")]);
+}
+
+debug(ae_unittest) private string expectSseConnectionError(ushort port)
+{
+	string[] errors;
+	connectSse(loopbackSseRequest(port), (SseReader reader, HttpResponse response) {
+		assert(0, "Unexpected SSE stream");
+	}, (error) { errors ~= error; });
+	runSseLoopbackTest();
+	assert(errors.length == 1);
+	return errors[0];
+}
+
+debug(ae_unittest) unittest // SSE rejection closes an unfinished body immediately
+{
+	import core.time : msecs;
+	import std.algorithm.searching : startsWith;
+	import ae.net.http.client : serveCanned;
+
+	auto port = serveCanned([
+		"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n",
+	], false);
+	auto client = new HttpClient(250.msecs);
+	client.keepAlive = true;
+	string[] errors;
+	connectSse(client, loopbackSseRequest(port), (SseReader reader, HttpResponse response) {
+		assert(false, "Unexpected SSE stream");
+	}, (string reason) { errors ~= reason; });
+	runSseLoopbackTest();
+	assert(errors.length == 1 && errors[0].startsWith("Unexpected SSE response"), errors.to!string);
+	assert(!client.connected);
+}
+
+debug(ae_unittest) unittest // An SSE media type alone does not qualify a non-200 response
+{
+	import std.algorithm.searching : startsWith;
+	import ae.net.http.common : HttpRequest;
+	import ae.net.http.server : HttpServer, HttpServerConnection;
+
+	auto server = new HttpServer;
+	server.handleRequest = (HttpRequest request, HttpServerConnection conn) {
+		auto response = new HttpResponse;
+		response.status = HttpStatusCode.NotFound;
+		response.headers["Content-Type"] = "text/event-stream";
+		conn.sendResponse(response);
+		server.close();
+	};
+	auto error = expectSseConnectionError(server.listen(0, "127.0.0.1"));
+	assert(error.startsWith("Unexpected SSE response: HTTP 404"), error);
+}
+
+debug(ae_unittest) unittest // A successful HTTP response still needs the SSE media type
+{
+	import std.algorithm.searching : canFind, startsWith;
+	import ae.net.http.client : serveCanned;
+
+	auto port = serveCanned(["HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 0\r\n\r\n"], true);
+	auto error = expectSseConnectionError(port);
+	assert(error.startsWith("Unexpected SSE response: HTTP 200") && error.canFind("text/plain"), error);
+}
+
+debug(ae_unittest) unittest // Coded event streams are rejected
+{
+	import std.algorithm.searching : canFind, startsWith;
+	import ae.net.http.client : serveCanned;
+
+	auto port = serveCanned([
+		"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Encoding: identity, gzip\r\nContent-Length: 0\r\n\r\n",
+	], true);
+	auto error = expectSseConnectionError(port);
+	assert(error.startsWith("Unexpected SSE response: HTTP 200") && error.canFind("gzip"), error);
+}
+
+debug(ae_unittest) unittest // A repeated Content-Encoding must not mask another coding
+{
+	import std.algorithm.searching : startsWith;
+	import ae.net.http.client : serveCanned;
+
+	auto port = serveCanned([
+		"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n" ~
+		"Content-Encoding: identity\r\nContent-Encoding: gzip\r\nContent-Length: 3\r\n\r\nabc",
+	], true);
+	auto error = expectSseConnectionError(port);
+	assert(error.startsWith("Unexpected SSE response: HTTP 200"), error);
+}
+
+debug(ae_unittest) unittest // A repeated Content-Type must not mask another media type
+{
+	import std.algorithm.searching : startsWith;
+	import ae.net.http.client : serveCanned;
+
+	auto port = serveCanned([
+		"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n" ~
+		"Content-Type: text/plain\r\nContent-Length: 3\r\n\r\nabc",
+	], true);
+	auto error = expectSseConnectionError(port);
+	assert(error.startsWith("Unexpected SSE response: HTTP 200"), error);
+}
+
+debug(ae_unittest) unittest // Connection failure reaches the error callback
+{
+	import ae.net.asockets : TcpServer;
+
+	auto server = new TcpServer;
+	auto port = server.listen(0, "127.0.0.1");
+	server.close();
+	assert(expectSseConnectionError(port).length);
 }
