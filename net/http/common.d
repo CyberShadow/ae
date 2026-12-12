@@ -27,7 +27,7 @@ import std.exception;
 import std.datetime;
 import std.typecons : tuple;
 
-import ae.net.asockets : ConnectionAdapter, IConnection;
+import ae.net.asockets : ConnectionAdapter, ConnectionState, IConnection;
 import ae.net.ietf.headers;
 import ae.sys.data;
 import ae.sys.dataset;
@@ -1346,7 +1346,7 @@ class ContentLengthAdapter : BodyFramingAdapter
 		{
 			remaining -= data.length;
 			super.onReadData(data);
-			if (remaining == 0)
+			if (remaining == 0 && state == ConnectionState.connected)
 				finish(null);
 		}
 		else
@@ -1356,7 +1356,8 @@ class ContentLengthAdapter : BodyFramingAdapter
 			auto rest = data[remaining .. data.length];
 			remaining = 0;
 			super.onReadData(bodyPart);
-			finish(rest.asSlice);
+			if (state == ConnectionState.connected)
+				finish(rest.asSlice);
 		}
 	}
 
@@ -1382,17 +1383,23 @@ debug(ae_unittest) unittest
 	auto inner = new class IConnection
 	{
 		ReadDataHandler rdh;
+		DisconnectHandler notifyDisconnect;
 
-		@property ConnectionState state() { return ConnectionState.connected; }
+		ConnectionState connectionState = ConnectionState.connected;
+		@property ConnectionState state() { return connectionState; }
 		void send(scope Data[] data, int priority) {}
-		void disconnect(string reason, DisconnectType type) {}
+		void disconnect(string reason, DisconnectType type)
+		{
+			connectionState = ConnectionState.disconnected;
+			notifyDisconnect(reason, type);
+		}
 		@property void handleConnect(ConnectHandler value) {}
 		@property void handleReadData(ReadDataHandler value) { rdh = value; }
-		@property void handleDisconnect(DisconnectHandler value) {}
+		@property void handleDisconnect(DisconnectHandler value) { notifyDisconnect = value; }
 		@property void handleBufferFlushed(BufferFlushedHandler value) {}
 	};
 
-	void setupCL(size_t len)
+	auto setupCL(size_t len)
 	{
 		received = null;
 		finished = false;
@@ -1400,6 +1407,22 @@ debug(ae_unittest) unittest
 		auto adapter = new ContentLengthAdapter(inner, len);
 		adapter.handleReadData = (Data d) { received ~= d; };
 		adapter.handleFinished = (scope Data[] rest) { finished = true; remaining = rest.dup; inner.rdh = null; };
+		return adapter;
+	}
+
+	foreach (input; ["Hello", "Hello!"])
+	{
+		auto adapter = setupCL(5);
+		int disconnects;
+		adapter.handleDisconnect = (reason, type) {
+			assert(type == DisconnectType.requested);
+			++disconnects;
+		};
+		adapter.handleReadData = (Data data) { adapter.disconnect(); };
+		inner.rdh(Data(input.asBytes));
+		assert(disconnects == 1);
+		assert(!finished, "A body closed by its read handler must not finish");
+		inner.connectionState = ConnectionState.connected;
 	}
 
 	// Exact-length body in one chunk.
