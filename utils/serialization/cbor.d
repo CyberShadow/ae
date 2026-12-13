@@ -22,6 +22,7 @@ import std.bitmanip : bigEndianToNative, nativeToBigEndian;
 import std.conv;
 import std.exception;
 
+import ae.utils.array : nonNull;
 import ae.utils.serialization.serialization;
 
 // ---------------------------------------------------------------------------
@@ -75,7 +76,7 @@ struct CborParser
 			auto len = readArgument(info);
 			auto bytes = readBytes(cast(size_t) len);
 			import std.format : format;
-			auto hex = format!"%(%02x%)"(bytes);
+			auto hex = format!"%(%02x%)"(bytes).nonNull;
 			sink.handle(String!string(hex));
 			break;
 
@@ -848,4 +849,10 @@ debug(ae_unittest) unittest
 	JsonWriter!(StringBuilder, JsonOptions(JsonOptions.NonStringKeys.stringify)) writer;
 	parser.read(&writer);
 	assert(writer.finish() == `"nan"`);
+}
+
+debug(ae_unittest) unittest
+{
+	const(ubyte)[] data = [0x40];
+	assert(parseCbor!string(data) !is null);
 }
