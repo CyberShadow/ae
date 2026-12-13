@@ -6851,11 +6851,16 @@ class LineBufferedAdapter : ConnectionAdapter
 	string delimiter = defaultDelimiter;
 
 	/// The protocol's line delimiter for sending.
-	/// If null, uses the same delimiter as for receiving.
+	/// If null, uses `delimiter`.
 	string sendDelimiter = null;
 
 	/// Maximum line length (0 means unlimited).
 	size_t maxLength = 0;
+
+	/// Receive lines separated by CR, LF or CRLF instead of `delimiter`.
+	/// Set before receiving data. Sending still uses `sendDelimiter` or
+	/// `delimiter`.
+	bool anyNewline = false;
 
 	this(IConnection next, string delimiter = defaultDelimiter)
 	{
@@ -6882,6 +6887,8 @@ class LineBufferedAdapter : ConnectionAdapter
 	}
 
 private:
+	bool skipLF;
+
 	@property string effectiveSendDelimiter()
 	{
 		return sendDelimiter !is null ? sendDelimiter : delimiter;
@@ -6894,13 +6901,25 @@ protected:
 	/// Called when data has been received.
 	final override void onReadData(Data data)
 	{
-		import std.string : indexOf;
 		auto startIndex = inBuffer.length;
 		if (inBuffer.length)
 			inBuffer ~= data;
 		else
 			inBuffer = data;
 
+		if (anyNewline)
+			processNewlines(startIndex);
+		else
+			processDelimitedLines(startIndex);
+
+		if (maxLength && inBuffer.length > maxLength)
+			disconnect("Line too long", DisconnectType.error);
+	}
+
+private:
+	void processDelimitedLines(size_t startIndex)
+	{
+		import std.string : indexOf;
 		assert(delimiter.length >= 1);
 		if (startIndex >= delimiter.length)
 			startIndex -= delimiter.length - 1;
@@ -6916,13 +6935,50 @@ protected:
 			startIndex = 0;
 			index = inBuffer.indexOf(delimiter.asBytes);
 		}
-
-		if (maxLength && inBuffer.length > maxLength)
-			disconnect("Line too long", DisconnectType.error);
 	}
 
+	void processNewlines(size_t index)
+	{
+		if (skipLF && inBuffer.length)
+		{
+			skipLF = false;
+			if (inBuffer[0] == '\n')
+				inBuffer = inBuffer[1 .. $];
+		}
+
+		while (index < inBuffer.length)
+		{
+			auto terminator = inBuffer[index];
+			if (terminator != '\r' && terminator != '\n')
+			{
+				++index;
+				continue;
+			}
+
+			size_t endingLength = 1;
+			if (terminator == '\r')
+			{
+				if (index + 1 == inBuffer.length)
+					skipLF = true;
+				else if (inBuffer[index + 1] == '\n')
+					endingLength = 2;
+			}
+
+			if (!consumeLine(index, endingLength))
+				return;
+			index = 0;
+		}
+	}
+
+protected:
 	// `index` is the index of the delimiter's first character.
 	final bool processLine(size_t index)
+	{
+		return consumeLine(index, delimiter.length);
+	}
+
+private:
+	bool consumeLine(size_t index, size_t endingLength)
 	{
 		if (maxLength && index > maxLength)
 		{
@@ -6930,13 +6986,15 @@ protected:
 			return false;
 		}
 		auto line = inBuffer[0..index];
-		inBuffer = inBuffer[index+delimiter.length..inBuffer.length];
+		inBuffer = inBuffer[index + endingLength .. inBuffer.length];
 		super.onReadData(line);
 		return true;
 	}
 
+protected:
 	override void onDisconnect(string reason, DisconnectType type)
 	{
+		skipLF = false;
 		super.onDisconnect(reason, type);
 		inBuffer.clear();
 	}
@@ -6949,6 +7007,8 @@ debug(ae_unittest) unittest
 	static class CaptureConnection : IConnection
 	{
 		ubyte[] sent;
+		ReadDataHandler readData;
+		DisconnectHandler notifyDisconnect;
 
 		@property ConnectionState state() { return ConnectionState.connected; }
 
@@ -6959,10 +7019,13 @@ debug(ae_unittest) unittest
 		}
 		alias send = IConnection.send;
 
-		void disconnect(string reason = defaultDisconnectReason, DisconnectType type = DisconnectType.requested) {}
+		void disconnect(string reason = defaultDisconnectReason, DisconnectType type = DisconnectType.requested)
+		{
+			notifyDisconnect(reason, type);
+		}
 		@property void handleConnect(ConnectHandler value) {}
-		@property void handleReadData(ReadDataHandler value) {}
-		@property void handleDisconnect(DisconnectHandler value) {}
+		@property void handleReadData(ReadDataHandler value) { readData = value; }
+		@property void handleDisconnect(DisconnectHandler value) { notifyDisconnect = value; }
 		@property void handleBufferFlushed(BufferFlushedHandler value) {}
 	}
 
@@ -6977,6 +7040,70 @@ debug(ae_unittest) unittest
 	capture.sent = null;
 	line.send(Data("world".asBytes));
 	assert(cast(string)capture.sent == "world\r\n", cast(string)capture.sent);
+
+	// The receive mode does not change the sending delimiter or its fallback.
+	line.anyNewline = true;
+	capture.sent = null;
+	line.send("hello");
+	assert(cast(string) capture.sent == "hello\r\n");
+	line.sendDelimiter = null;
+	capture.sent = null;
+	line.send("world");
+	assert(cast(string) capture.sent == "world\n");
+
+	string[] received;
+	line.handleReadData = (Data data) { received ~= cast(string) data.toGC(); };
+	void feed(string data) { capture.readData(Data(data.asBytes)); }
+
+	// The configured delimiter is ignored for receiving.
+	line.delimiter = "|";
+	feed("a\rb\nc\r\nd|e\n");
+	assert(received == ["a", "b", "c", "d|e"]);
+
+	received = null;
+	feed("a\r");
+	assert(received == ["a"]);
+	feed("\n");
+	feed("b\r");
+	feed("c\n");
+	assert(received == ["a", "b", "c"]);
+
+	received = null;
+	feed("\r");
+	feed("\r");
+	feed("\n");
+	assert(received == ["", ""]);
+
+	string reason;
+	DisconnectType type;
+	int disconnects;
+	line.handleDisconnect = (string why, DisconnectType how) {
+		reason = why;
+		type = how;
+		++disconnects;
+	};
+	line.maxLength = 3;
+
+	received = null;
+	feed("abc\r\n");
+	assert(received == ["abc"]);
+	feed("abcd\n");
+	assert(disconnects == 1 && type == DisconnectType.error && reason == "Line too long");
+	feed("abc");
+	assert(disconnects == 1);
+	feed("d");
+	assert(disconnects == 2 && type == DisconnectType.error && reason == "Line too long");
+	assert(received == ["abc"]);
+
+	// Disconnect clears both pending CR and an unterminated line.
+	feed("x\r");
+	line.disconnect();
+	feed("\n");
+	feed("y");
+	line.disconnect();
+	feed("z\n");
+	assert(received == ["abc", "x", "", "z"]);
+
 }
 
 // ***************************************************************************
