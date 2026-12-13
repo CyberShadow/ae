@@ -35,6 +35,7 @@ import std.conv;
 import std.exception;
 import std.format;
 
+import ae.utils.array : nonNull;
 import ae.utils.serialization.serialization;
 import ae.utils.serialization.store;
 
@@ -205,6 +206,7 @@ struct XmlParser(C = immutable(char))
 			C[] textContent;
 			if (peek() != '<')
 				textContent = decodeEntities(readUntil('<'));
+			textContent = textContent.nonNull;
 
 			// Read closing tag
 			enforce(next() == '<');
@@ -725,4 +727,16 @@ debug(ae_unittest) unittest
 		@SerializedName("#text") int count;
 	}
 	assert(parseXml!WithText(`<row enabled="true">42</row>`) == WithText(true, 42));
+}
+
+debug(ae_unittest) unittest
+{
+	static struct Root
+	{
+		string a;
+	}
+	assert(parseXml!Root("<root><a/></root>").a is null);
+	assert(parseXml!Root("<root><a></a></root>").a !is null);
+	assert(parseXml!Root("<root><a> </a></root>").a !is null);
+	assert(parseXml!Root("<root><a> </a></root>").a.length == 0);
 }
