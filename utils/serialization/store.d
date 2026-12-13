@@ -210,8 +210,12 @@ struct SerializedObject(C = immutable(char))
 	void opAssign(T)(T v)
 		if (isSomeString!T)
 	{
+		import ae.utils.array : mapNull;
 		type = Type.string_;
-		_string = v.to!S;
+		static if (isSomeString!S)
+			_string = v.mapNull!(to!S);
+		else
+			_string = v.to!S;
 		_stringProvenance.untyped = false;
 	}
 
@@ -238,10 +242,17 @@ struct SerializedObject(C = immutable(char))
 	void opAssign(T)(T aa)
 		if (is(T K : V[K], V) && isSomeString!K)
 	{
+		import ae.utils.array : mapNull;
 		type = Type.object;
 		_object = null;
 		foreach (k, ref v; aa)
-			_object[k.to!S] = SerializedObject!C(v);
+		{
+			static if (isSomeString!S)
+				auto key = k.mapNull!(to!S);
+			else
+				auto key = k.to!S;
+			_object[key] = SerializedObject!C(v);
+		}
 	}
 
 	ref SerializedObject opIndex(size_t i)
@@ -762,4 +773,27 @@ debug(ae_unittest) unittest
 	assert(key !is null && value._string !is null,
 		format!"SerializedObject empty slices: key is null = %s, value is null = %s"(
 			key is null, value._string is null));
+}
+
+debug(ae_unittest) unittest
+{
+	import std.format : format;
+
+	alias SO = SerializedObject!(immutable char);
+	const(char)[] empty = "x".dup[0 .. 0];
+	assert(empty !is null);
+	SO text = empty;
+	auto parsed = text.deserializeTo!string;
+	SO object = [empty: 1];
+	auto key = object._object.keyOrder[0];
+	assert(parsed.length == 0 && key.length == 0);
+	assert(parsed !is null && key !is null,
+		format!"Assignment produced null text = %s, null key = %s"(parsed is null, key is null));
+	assert(object[""].deserializeTo!int == 1);
+	auto nullText = SO(string.init);
+	assert(nullText.type == SO.Type.string_ && nullText._string is null);
+
+	SerializedObject!(const(ubyte)) bytes;
+	assertThrown!ConvException(bytes.opAssign(string.init));
+	assertThrown!ConvException(bytes.opAssign([string.init: "[]"]));
 }
