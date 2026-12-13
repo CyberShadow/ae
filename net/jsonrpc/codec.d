@@ -478,3 +478,24 @@ debug(ae_unittest) unittest
 	assert(fulfilled);
 	assert(!conn.disconnected, conn.disconnectReason);
 }
+
+debug(ae_unittest) unittest
+{
+	import ae.net.asockets : socketManager;
+	import ae.utils.promise : resolve;
+
+	auto conn = new MockConnection;
+	auto codec = new JsonRpcCodec(conn);
+	string param;
+	bool dispatched;
+	codec.handleRequest = (JsonRpcRequest request)
+	{
+		dispatched = true;
+		param = request.params["s"].deserializeTo!string;
+		return resolve(JsonRpcResponse.success(request.id, 0));
+	};
+	conn.readHandler(Data(`{"method":"m","params":{"s":""}}`.asBytes));
+	socketManager.loop();
+	assert(dispatched && !conn.disconnected, conn.disconnectReason);
+	assert(param !is null && param.length == 0, "JSON-RPC lost empty param");
+}
