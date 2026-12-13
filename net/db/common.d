@@ -19,6 +19,7 @@ import std.conv : to;
 import std.exception : enforce;
 import std.typecons : Nullable;
 
+import ae.utils.array : mapNull;
 import ae.utils.promise;
 
 // https://issues.dlang.org/show_bug.cgi?id=7016
@@ -162,7 +163,7 @@ const(Param)[] toParams(Args...)(Args args)
 /// The bytes of a value in text format, as they are.
 ubyte[] rawBytes(const(char)[] text)
 {
-	return cast(ubyte[]) text.dup;
+	return text.mapNull!(t => cast(ubyte[]) t.dup);
 }
 
 /// Convert a value in text format to the D type `T`: a string, an integer
@@ -172,7 +173,7 @@ T convertText(T, alias decodeBytes = rawBytes)(const(char)[] text)
 {
 	import std.traits : isFloatingPoint, isIntegral;
 	static if (is(T == string))
-		return text.idup;
+		return text.mapNull!(t => t.idup);
 	else static if (is(T == const(char)[]))
 		return text;
 	else static if (is(T == bool))
@@ -553,4 +554,17 @@ debug(ae_unittest) unittest
 	import ae.net.asockets : socketManager;
 	socketManager.loop();
 	assert(rows.length == 2 && rows[1].column!int("n") == 2 && r.affectedRows == 2);
+}
+
+debug(ae_unittest) unittest
+{
+	assert(convertText!string("") !is null);
+	assert(convertText!string(null) is null);
+	assert(rawBytes("") !is null);
+	assert(rawBytes(null) is null);
+
+	auto row = Row!()(["s"], [""], [false]);
+	assert(row.column!string(0) !is null);
+	assert(row.column!(ubyte[])(0) !is null);
+	assert(row.column!(const(char)[])(0) !is null);
 }
