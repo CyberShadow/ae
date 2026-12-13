@@ -35,6 +35,7 @@ import std.digest.md : md5Of, toHexString, LetterCase;
 
 import ae.net.asockets;
 import ae.net.ssl : ssl, sslAvailable, SSLContext, SSLAdapter;
+import ae.utils.array : nonNull;
 import ae.utils.auth.scram : ScramSHA256Client;
 import ae.utils.promise;
 
@@ -1286,6 +1287,9 @@ private string bytesToHex(const(ubyte)[] data)
 /// Decode PostgreSQL bytea hex format (\x...).
 ubyte[] decodeBytea(const(char)[] value)
 {
+	if (value is null)
+		return null;
+
 	if (value.length >= 2 && value[0..2] == "\\x")
 	{
 		// Hex format
@@ -1295,7 +1299,7 @@ ubyte[] decodeBytea(const(char)[] value)
 		{
 			result[i] = cast(ubyte)(hexDigit(hex[i*2]) << 4 | hexDigit(hex[i*2+1]));
 		}
-		return result;
+		return result.nonNull;
 	}
 	else
 	{
@@ -1326,7 +1330,7 @@ ubyte[] decodeBytea(const(char)[] value)
 				result.put(cast(ubyte)value[i]);
 			}
 		}
-		return result.data;
+		return result.data.nonNull;
 	}
 }
 
@@ -1383,7 +1387,10 @@ debug(ae_unittest) unittest
 	auto row = Row(["i", "b", "s", "x"], ["42", "t", "hello", `\x48454c4c4f`], [false, false, false, false]);
 	assert(row.column!int("i") == 42 && row.column!long(0) == 42 && row.column!bool("b"));
 	assert(row.column!string("s") == "hello" && row.column!(ubyte[])("x") == cast(ubyte[]) "HELLO");
-	assert(decodeBytea("\\x") == []);
+	auto empty = decodeBytea("\\x");
+	assert(empty.length == 0 && empty !is null);
+	assert(decodeBytea("") !is null);
+	assert(decodeBytea(null) is null);
 }
 
 // Unit tests for MD5 authentication
