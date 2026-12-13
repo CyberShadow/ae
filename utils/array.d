@@ -639,14 +639,15 @@ T[] nonNull(T)(T[] arr)
 	return emptySlice!(typeof(arr[0]));
 }
 
-/// If arr is null, return null. Otherwise, return a non-null
-/// transformation dg over arr.
+/// If arr is null, return null. Otherwise, transform it with dg and apply
+/// nonNull to the result. Types without a null value are always present.
 template mapNull(alias dg)
 {
 	auto mapNull(T)(T arr)
 	{
-		if (arr is null)
-			return null;
+		static if (is(typeof(arr is null)))
+			if (arr is null)
+				return null;
 		return dg(arr).nonNull;
 	}
 }
@@ -657,6 +658,14 @@ debug(ae_unittest) unittest
 	assert(string.init.mapNull!(s => ""         )  is null);
 	assert(""         .mapNull!(s => s          ) !is null);
 	assert(""         .mapNull!(s => string.init) !is null);
+}
+
+debug(ae_unittest) unittest
+{
+	char[2] fixed = "ab";
+	assert(fixed.mapNull!(s => s[].idup) == "ab");
+	char[0] empty;
+	assert(empty.mapNull!(s => string.init) !is null);
 }
 
 /// Select and return a random element from the array.
