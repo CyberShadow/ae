@@ -1705,7 +1705,7 @@ static if (eventLoopMechanism == EventLoopMechanism.iocp)
 		debug (ASOCKETS) stderr.writefln("[iocp] recv complete: %s bytes=%d status=0x%X",
 			conn, bytes, status);
 
-		// Mark "no recv pending" so notifyRead setter can re-arm if needed.
+		// The outstanding operation has completed.
 		conn._iocpRecvPending = false;
 
 		if (status == ERROR_OPERATION_ABORTED || conn.socket is null)
@@ -1720,13 +1720,15 @@ static if (eventLoopMechanism == EventLoopMechanism.iocp)
 		if (bytes == 0 && !conn.notifyRead)
 			return;
 
-		// Pretend the socket is "level-readable" and let onReadable() do
-		// its thing: it will call doReceive() -> recv(), which returns
-		// data already buffered by the kernel.
-		conn.onReadable();
-
-		// Re-arm if still interested.
-		if (conn.socket !is null && conn.notifyRead && !conn._iocpRecvPending)
+		// Keep the receive slot busy until the callback has settled read
+		// interest. Replacing a handler during dispatch must not post a
+		// receive before the callback returns.
+		{
+			conn._iocpRecvPending = true;
+			scope (exit) conn._iocpRecvPending = false;
+			conn.onReadable();
+		}
+		if (conn.socket !is null && conn.notifyRead)
 			conn._iocpArmRecv();
 	}
 
@@ -8863,6 +8865,7 @@ debug(ae_unittest) version (Windows) unittest
 
 			override void onReadable()
 			{
+				assert(_iocpRecvPending, "The receive slot must stay busy during readable dispatch");
 				readableCalls++;
 				// Use the raw field so this handle-free fixture cannot try to
 				// arm WSARecv after the successful completion callback.
@@ -9099,6 +9102,83 @@ debug(ae_unittest) version (Windows) unittest
 		assert(socketManager.size() == idleManagerSize,
 			"IOCP stale stream probe test did not restore the idle socket-manager state");
 	}
+}
+
+debug(ae_unittest) unittest // A read handler can replace itself
+{
+	auto server = new TcpServer;
+	TcpConnection peer;
+	server.handleAccept = (TcpConnection connection) {
+		peer = connection;
+		peer.handleReadData = (Data data) { assert(false, "Unexpected client data"); };
+		peer.send(Data("A".asBytes));
+		server.close();
+	};
+	auto port = server.listen(0, "127.0.0.1");
+
+	auto client = new TcpConnection;
+	string[] reads;
+	client.handleReadData = (Data data) {
+		reads ~= cast(string) data.toGC();
+		assert(reads == ["A"]);
+		client.handleReadData = null;
+		client.handleReadData = (Data next) {
+			reads ~= cast(string) next.toGC();
+			assert(reads == ["A", "B"]);
+			client.disconnect();
+		};
+		static if (eventLoopMechanism == EventLoopMechanism.iocp)
+			assert(!socketManager.hasIocpOps(client),
+				"Replacing the handler armed a receive during readable dispatch");
+
+		onNextTick(socketManager, {
+			static if (eventLoopMechanism == EventLoopMechanism.iocp)
+			{
+				size_t retained;
+				foreach (ref operation; socketManager.iocpRetentions)
+					if (operation.owner is client)
+						++retained;
+				assert(retained == 1 && client._iocpRecvPending,
+					"Readable dispatch did not leave exactly one receive pending");
+			}
+			peer.send(Data("B".asBytes));
+		});
+	};
+	client.connect("127.0.0.1", port);
+	loopWithWatchdog("Read handler replacement stalled");
+	assert(reads == ["A", "B"]);
+}
+
+debug(ae_unittest) unittest // Replacing a read handler and closing still sends EOF
+{
+	auto server = new TcpServer;
+	DisconnectType[] peerDisconnects;
+	server.handleAccept = (TcpConnection peer) {
+		peer.handleReadData = (Data data) { assert(false, "Unexpected client data"); };
+		peer.handleDisconnect = (string reason, DisconnectType type) {
+			assert(type == DisconnectType.graceful, reason);
+			peerDisconnects ~= type;
+		};
+		peer.send(Data("A".asBytes));
+		server.close();
+	};
+	auto port = server.listen(0, "127.0.0.1");
+
+	auto client = new TcpConnection;
+	DisconnectType[] clientDisconnects;
+	client.handleDisconnect = (string reason, DisconnectType type) {
+		clientDisconnects ~= type;
+	};
+	client.handleReadData = (Data data) {
+		assert(data.toGC() == "A");
+		client.handleReadData = null;
+		client.handleReadData = (Data) { assert(false, "Unexpected data after replacing read handler"); };
+		client.disconnect();
+	};
+	client.connect("127.0.0.1", port);
+	loopWithWatchdog("Peer did not observe close after read handler replacement");
+	assert(clientDisconnects == [DisconnectType.requested]);
+	assert(peerDisconnects == [DisconnectType.graceful]);
 }
 
 // Regression: connectHandler that calls send() then disconnect() must still
