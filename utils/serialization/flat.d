@@ -26,6 +26,7 @@ import std.conv;
 import std.exception;
 import std.format;
 
+import ae.utils.array : mapNull;
 import ae.utils.serialization.serialization;
 
 // ===========================================================================
@@ -151,7 +152,7 @@ struct FlatToCallbackAdapter(CallbackSink)
 	{
 		import ae.utils.serialization.serialization : String;
 		if (compositeDepth > 0)
-			bufferStack[$ - 1] ~= FlatEvent(FlatEventType.string_, v.idup);
+			bufferStack[$ - 1] ~= FlatEvent(FlatEventType.string_, v.mapNull!(s => s.idup));
 		else
 			sink.handle(String!(typeof(v))(v));
 	}
@@ -216,7 +217,7 @@ struct FlatToCallbackAdapter(CallbackSink)
 
 	void key(CC)(CC[] k)
 	{
-		bufferStack[$ - 1] ~= FlatEvent(FlatEventType.key, k.idup);
+		bufferStack[$ - 1] ~= FlatEvent(FlatEventType.key, k.mapNull!(s => s.idup));
 	}
 }
 
@@ -627,4 +628,25 @@ debug(ae_unittest) unittest
 	auto probeCallbacks = callbackToFlat(&probeFlat);
 	probeCallbacks.handle(UntypedString!string("42"));
 	assert(probe.events == [tuple("42", false)]);
+}
+
+debug(ae_unittest) unittest
+{
+	string[string] result;
+	auto adapter = flatToCallback(deserializer(&result));
+	adapter.startObject();
+	adapter.key("");
+	adapter.handleString("");
+	adapter.endObject();
+	assert(result.keys[0] !is null);
+	assert(result[""] !is null);
+
+	string[] array;
+	auto arrayAdapter = flatToCallback(deserializer(&array));
+	arrayAdapter.startArray();
+	arrayAdapter.handleString("");
+	arrayAdapter.handleString(string.init);
+	arrayAdapter.endArray();
+	assert(array[0] !is null);
+	assert(array[1] is null);
 }
