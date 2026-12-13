@@ -24,6 +24,7 @@ import std.bitmanip : littleEndianToNative, nativeToLittleEndian;
 import std.conv;
 import std.exception;
 
+import ae.utils.array : nonNull;
 import ae.utils.serialization.serialization;
 
 // ---------------------------------------------------------------------------
@@ -228,7 +229,7 @@ struct BsonParser
 		enforce(p < data.length, "Unterminated BSON cstring");
 		auto result = cast(const(char)[]) data[start .. p];
 		p++; // skip null terminator
-		return result.idup;
+		return result.idup.nonNull;
 	}
 
 	private const(char)[] readBsonString()
@@ -1224,4 +1225,12 @@ debug(ae_unittest) unittest
 	assert(ok.length == 5);
 	check(ok);
 	assertThrown!Exception(check(doc(6, [])));
+}
+
+debug(ae_unittest) unittest
+{
+	const(ubyte)[] data = [12, 0, 0, 0, 0x02, 0x00, 1, 0, 0, 0, 0x00, 0x00];
+	auto result = parseBson!(string[string])(data);
+	assert(result.keys[0] !is null);
+	assert(result[""] !is null);
 }
