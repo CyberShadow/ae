@@ -22,6 +22,8 @@ import std.conv : to;
 import std.traits;
 import std.typecons : Nullable;
 
+import ae.utils.array : nonNull;
+
 /// `sqlite3*` wrapper.
 final class SQLite
 {
@@ -282,10 +284,17 @@ final class SQLite
 					: T(column!U(idx));
 			else
 			static if (is(T == string))
-				return (cast(char*)sqlite3_column_blob(stmt, idx))[0..sqlite3_column_bytes(stmt, idx)].idup;
+			{
+				if (sqlite3_column_type(stmt, idx) == SQLITE_NULL)
+					return null;
+				return (cast(char*)sqlite3_column_blob(stmt, idx))[0..sqlite3_column_bytes(stmt, idx)].idup.nonNull;
+			}
 			else
 			static if (is(T V : V[]) && (is(Unqual!V == void) || is(V == ubyte)))
 			{
+				static if (!isStaticArray!T)
+					if (sqlite3_column_type(stmt, idx) == SQLITE_NULL)
+						return null;
 				auto arr = (cast(V*)sqlite3_column_blob(stmt, idx))[0..sqlite3_column_bytes(stmt, idx)];
 				static if (isStaticArray!T)
 				{
@@ -293,7 +302,7 @@ final class SQLite
 					return arr[0..T.length];
 				}
 				else
-					return arr.dup;
+					return arr.dup.nonNull;
 			}
 			else
 			static if (is(T == int))
@@ -410,4 +419,21 @@ class SQLiteException : Exception
 		this.code = code;
 		super(to!string(sqlite3_errmsg(db)) ~ " (" ~ to!string(code) ~ ")");
 	} ///
+}
+
+debug(ae_unittest) unittest
+{
+	auto db = new SQLite(":memory:");
+	scope(exit) db.close();
+	auto stmt = db.prepare("SELECT '', NULL, x'', 'a'");
+	scope(exit) destroy(stmt);
+	assert(stmt.step());
+	assert(stmt.column!string(0).length == 0 && stmt.column!string(0) !is null);
+	assert(stmt.column!string(1) is null);
+	assert(stmt.column!(ubyte[])(1) is null);
+	assert(stmt.column!(void[])(1) is null);
+	assert(stmt.column!(ubyte[])(2).length == 0 && stmt.column!(ubyte[])(2) !is null);
+	assert(stmt.column!(void[])(2).length == 0 && stmt.column!(void[])(2) !is null);
+	assert(stmt.column!(Nullable!string)(1).isNull);
+	assert(stmt.column!string(3) == "a");
 }
