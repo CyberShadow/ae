@@ -30,6 +30,7 @@ import std.exception : enforce;
 import std.typecons : Nullable;
 
 import ae.sys.sqlite3 : SQLite, SQLiteException;
+import ae.utils.array : mapNull;
 import ae.utils.promise;
 import ae.utils.promise.concurrency : AsyncQueue;
 
@@ -284,7 +285,7 @@ final class Worker
                 foreach (i, cell; cells)
                 {
                     nulls[i] = cell is null;
-                    values[i] = cell.idup;
+                    values[i] = cell.mapNull!(c => c.idup);
                 }
                 r.rows ~= values;
                 r.nulls ~= nulls;
@@ -562,4 +563,21 @@ debug(ae_unittest) unittest
             failed = true;
     }).awaitSync();
     assert(failed);
+}
+
+debug(ae_unittest) unittest
+{
+    import ae.utils.promise.await : async, await, awaitSync;
+
+    async({
+        auto db = connect(":memory:").await;
+        scope(exit) db.close().await;
+
+        auto rows = db.query("SELECT '', NULL").array.await;
+        assert(rows.length == 1);
+        assert(!rows[0].isNull(0));
+        assert(rows[0].column!(const(char)[])(0) !is null);
+        assert(rows[0].column!string(0) !is null);
+        assert(rows[0].isNull(1));
+    }).awaitSync();
 }
