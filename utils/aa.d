@@ -283,15 +283,41 @@ debug(ae_unittest) unittest
 		'b': ["banana", "blackberry", "blueberry"]
 	]);
 }
-/// Ensure that arr is non-null if empty.
+/// Ensure that aa is non-null, including during CTFE.
+/// Compilers may emit an empty AA computed during CTFE as null when it is
+/// materialized as a `static immutable` constant, and DMD 2.112 and LDC
+/// cannot store a non-null empty AA in an `enum`.
+/// Where `new V[K]` is unavailable, allocation constructs a `K.init` entry
+/// and clears the array. Constructing the entry can hash `K.init`.
 V[K] nonNull(K, V)(V[K] aa)
 {
 	if (aa !is null)
 		return aa;
-	aa[K.init] = V.init;
-	aa.remove(K.init);
-	assert(aa !is null);
-	return aa;
+	if (__ctfe)
+	{
+		// `new V[K]` and `clear` cannot be interpreted. A literal
+		// constructs its value, so unlike index assignment it accepts
+		// const, immutable and non-assignable value types.
+		// Removing a NaN key fails, as NaN is not equal to itself.
+		static if (__traits(isFloating, K))
+			enum K key = 0;
+		else
+			enum K key = K.init;
+		aa = [key: V.init];
+		aa.remove(key);
+		assert(aa !is null && aa.length == 0);
+		return aa;
+	}
+	static if (is(typeof(new V[K])))
+		return new V[K];
+	else
+	{
+		// See the CTFE comment above regarding the literal.
+		aa = [K.init: V.init];
+		aa.clear();
+		assert(aa !is null && aa.length == 0);
+		return aa;
+	}
 }
 
 debug(ae_unittest) unittest
@@ -301,6 +327,74 @@ debug(ae_unittest) unittest
 	aa = aa.nonNull;
 	assert(aa !is null);
 	assert(aa.length == 0);
+}
+
+debug(ae_unittest) unittest
+{
+	import std.meta : AliasSeq;
+
+	static struct Key
+	{
+		static size_t hashCalls;
+		int value;
+
+		size_t toHash() const nothrow @safe
+		{
+			hashCalls++;
+			return cast(size_t) value;
+		}
+
+		bool opEquals(const Key other) const nothrow @safe
+		{
+			return value == other.value;
+		}
+	}
+
+	int[Key] aa;
+	aa = aa.nonNull;
+	assert(aa !is null && aa.length == 0);
+	static if (is(typeof(new int[Key])))
+		assert(Key.hashCalls == 0);
+
+	static struct ImmutableField
+	{
+		immutable int value;
+	}
+
+	static struct NoAssign
+	{
+		int value;
+		@disable void opAssign(NoAssign);
+	}
+
+	static struct NoCopy
+	{
+		int value;
+		@disable this(this);
+	}
+
+	static struct NoDefault
+	{
+		int value;
+		@disable this();
+
+		this(int value)
+		{
+			this.value = value;
+		}
+	}
+
+	static class ClassKey {}
+
+	foreach (AA; AliasSeq!(int[string], const(int)[string], immutable(int)[string], shared(int)[string],
+		ImmutableField[string], NoAssign[string], NoCopy[string], NoDefault[string], Object[string],
+		int[][string], int[const(char)[]], int[int], int[ClassKey], int[float], int[double], int[real]))
+	{
+		AA value;
+		value = value.nonNull;
+		assert(value !is null && value.length == 0, AA.stringof);
+		static assert({ AA a; a = a.nonNull; return a !is null && a.length == 0; }());
+	}
 }
 
 // ***************************************************************************
