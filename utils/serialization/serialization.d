@@ -1016,6 +1016,11 @@ private struct MapKeySink(Sink)
 /// values. Untyped string events also fill numeric and bool destinations.
 /// String keys for associative arrays and map-like types are treated as
 /// untyped. Struct field names must be strings.
+/// Array and map events produce non-null empty dynamic arrays and built-in
+/// associative arrays (excluding enums and wrappers based on them).
+/// Null events produce null. This also holds during CTFE, but compilers may
+/// emit an empty slice or associative array as null when a CTFE result is
+/// materialized as an `enum` or `static immutable` constant.
 template CustomDeserializer(alias Transform, alias anchor)
 {
 	alias C = immutable(char); // TODO
@@ -1145,8 +1150,10 @@ template CustomDeserializer(alias Transform, alias anchor)
 			{
 				static if (is(T U : U[]) && !isStaticArray!T && !isSomeString!T && !is(T == enum))
 				{
+					import ae.utils.array : nonNull;
 					ArraySink!U sink;
 					v.reader(&sink);
+					sink.arr = sink.arr.nonNull;
 					handleValue(sink.arr);
 				}
 				else
@@ -1196,6 +1203,13 @@ template CustomDeserializer(alias Transform, alias anchor)
 
 					AAFieldSink sink;
 					v.reader(&sink);
+					// Only built-in associative arrays: enums based on them, map-like
+					// structs and alias-this wrappers keep their storage behavior.
+					static if (is(T == VV[K]))
+					{
+						import ae.utils.aa : nonNull;
+						sink.aa = sink.aa.nonNull;
+					}
 					handleValue(sink.aa);
 				}
 				else
@@ -2510,4 +2524,137 @@ debug(ae_unittest) unittest
 	int[const(Element)[]] nonCopyableKeys;
 	deserializer(&nonCopyableKeys).traverse(nonCopyableName, number);
 	assert(nonCopyableKeys.keys[0].ptr is nonCopyableName.ptr);
+}
+
+debug(ae_unittest) unittest
+{
+	import ae.utils.serialization.bson : parseBson;
+	import ae.utils.serialization.cbor : parseCbor;
+	import ae.utils.serialization.json : JsonOptions, jsonParse, toJson;
+	import ae.utils.serialization.msgpack : parseMsgpack;
+	import std.typecons : Nullable;
+
+	static assert({ auto v = jsonParse!(int[])("[]"); return v !is null && v.length == 0; }());
+	static assert({ auto v = jsonParse!(int[string])("{}"); return v !is null && v.length == 0; }());
+	static assert({ auto v = jsonParse!(int[])("null"); return v is null; }());
+	static assert({
+		auto v = jsonParse!(Nullable!(int[]))("[]");
+		return !v.isNull && v.get !is null && v.get.length == 0;
+	}());
+
+	static struct Payload
+	{
+		int[] a;
+		int[string] m;
+		int[] na;
+		int[string] nm;
+	}
+
+	enum document = `{"a":[],"m":{},"na":null,"nm":null}`;
+	auto json = jsonParse!Payload(document);
+	auto msgpack = parseMsgpack!Payload([
+		0x84, 0xA1, 'a', 0x90, 0xA1, 'm', 0x80,
+		0xA2, 'n', 'a', 0xC0, 0xA2, 'n', 'm', 0xC0,
+	]);
+	auto cbor = parseCbor!Payload([
+		0xA4, 0x61, 'a', 0x80, 0x61, 'm', 0xA0,
+		0x62, 'n', 'a', 0xF6, 0x62, 'n', 'm', 0xF6,
+	]);
+	auto bson = parseBson!Payload([
+		29, 0, 0, 0,
+		4, 'a', 0, 5, 0, 0, 0, 0,
+		3, 'm', 0, 5, 0, 0, 0, 0,
+		0x0A, 'n', 'a', 0, 0x0A, 'n', 'm', 0, 0,
+	]);
+	foreach (payload; [json, msgpack, cbor, bson])
+	{
+		assert(payload.a !is null && payload.a.length == 0);
+		assert(payload.m !is null && payload.m.length == 0);
+		assert(payload.na is null && payload.nm is null);
+	}
+
+	enum asNull = SerializerOptions.NullHandling.asNull;
+	enum options = SerializerOptions(asNull, asNull, asNull);
+	assert(toJson!(JsonOptions.init, options)(json) == document);
+}
+
+debug(ae_unittest) unittest
+{
+	import ae.utils.serialization.json : JSONExtrasOf, jsonParse;
+	import std.meta : AliasSeq;
+
+	static struct MapLike
+	{
+		int[string] data;
+
+		@property auto keys()
+		{
+			return data.keys;
+		}
+
+		@property auto values()
+		{
+			return data.values;
+		}
+
+		void opIndexAssign(int value, string key)
+		{
+			data[key] = value;
+		}
+	}
+	static assert(isMapLike!MapLike);
+
+	assert(jsonParse!(JSONExtrasOf!(const char))("{}")._data is null);
+	assert(jsonParse!MapLike("{}").data is null);
+
+	static class Key {}
+	int[Key] withClassKey = jsonParse!(int[Key])("{}");
+	assert(withClassKey !is null && withClassKey.length == 0);
+
+	static struct EmptyReader
+	{
+		void opCall(Sink)(Sink sink) {}
+	}
+
+	static struct ImmutableField
+	{
+		immutable int value;
+	}
+
+	static struct NoAssign
+	{
+		int value;
+		@disable void opAssign(NoAssign);
+	}
+
+	static struct NoCopy
+	{
+		int value;
+		@disable this(this);
+	}
+
+	enum AAEnum : int[string]
+	{
+		empty = null,
+	}
+
+	// Destinations outside the normalization keep their base behavior.
+	AAEnum aaEnum;
+	deserializer(&aaEnum).handle(Map!EmptyReader.init);
+	assert(aaEnum is null);
+
+	foreach (AA; AliasSeq!(const(int)[string], immutable(int)[string], shared(int)[string],
+		ImmutableField[string], NoAssign[string], NoCopy[string], int[Key], int[const(char)[]]))
+	{
+		AA aa;
+		deserializer(&aa).handle(Map!EmptyReader.init);
+		assert(aa !is null && aa.length == 0, AA.stringof);
+	}
+
+	foreach (A; AliasSeq!(const(int)[], immutable(int)[], string[], ImmutableField[], NoAssign[]))
+	{
+		A a;
+		deserializer(&a).handle(Array!EmptyReader.init);
+		assert(a !is null && a.length == 0, A.stringof);
+	}
 }
