@@ -70,6 +70,7 @@ import std.exception : enforce;
 import std.format : format;
 import std.traits : Unqual, isFloatingPoint, isIntegral, isSomeString;
 
+import ae.utils.array : nonNull;
 import ae.utils.serialization.json : JsonParser, JsonStringDecoder;
 
 /// Kind of value a JSON view refers to, judged by its first code unit.
@@ -146,7 +147,7 @@ if (is(Unqual!C == char) || is(Unqual!C == wchar) || is(Unqual!C == dchar))
 		{
 			requireKind(JsonKind.string);
 			auto parser = Parser(text, 1);
-			return to!T(parser.readWholeString());
+			return to!T(parser.readWholeString()).nonNull;
 		}
 		else static if (is(T == bool))
 		{
@@ -1134,4 +1135,16 @@ debug(ae_unittest) unittest
 			assert(view["n".to!S].get!int == 1);
 			assert(view["b".to!S].get!bool);
 		}}
+}
+
+debug(ae_unittest) unittest
+{
+	assert(JsonSlice!(immutable char)("\"\"").get!string !is null);
+	assert(JsonSlice!char("\"\"".dup).get!string !is null);
+	assert(JsonSlice!(immutable char)("\"\"").get!wstring !is null);
+
+	static assert({
+		auto text = JsonSlice!char(`""`.dup).get!string;
+		return text !is null && text.length == 0;
+	}());
 }
