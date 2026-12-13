@@ -1604,6 +1604,9 @@ static if (eventLoopMechanism == EventLoopMechanism.iocp)
 
 						runUserEventHandler({
 							dispatchCompletion(retention, op, bytes, status);
+							if (retention.draining)
+								if (auto socket = cast(SocketConnection) retention.owner)
+									socket.resumeIocpConnect();
 						});
 					}
 				}
@@ -5371,9 +5374,9 @@ public:
 			close();
 		else
 		{
+			// A connect can still be waiting for the previous IOCP socket to drain.
 			assert(conn is null, "Registered but %s socket".format(state));
-			if (state == ConnectionState.resolving)
-				state = ConnectionState.disconnected;
+			state = ConnectionState.disconnected;
 		}
 
 		if (disconnectHandler)
@@ -5978,21 +5981,89 @@ public:
 	}
 
 	/// Start establishing a connection.
+	///
+	/// A disconnected socket may be reused from its disconnect callback.
+	/// On IOCP, the new connection waits for the old socket's outstanding
+	/// completions before creating a native socket.
 	final void connect(AddressInfo[] addresses)
 	{
 		assert(addresses.length, "No addresses specified");
 
 		assert(state == ConnectionState.disconnected, "Attempting to connect on a %s socket".format(state));
 		assert(!conn);
-		static if (eventLoopMechanism == EventLoopMechanism.iocp)
-			assert(!socketManager.hasIocpOps(this),
-				"previous IOCP generation has not drained");
 
 		addressQueue = addresses;
 		state = ConnectionState.connecting;
-		tryNextAddress();
+		static if (eventLoopMechanism == EventLoopMechanism.iocp)
+			resumeIocpConnect();
+		else
+			tryNextAddress();
+	}
+
+private:
+	static if (eventLoopMechanism == EventLoopMechanism.iocp)
+	{
+		void resumeIocpConnect()
+		{
+			// The operation slots and buffers belong to this object, so
+			// only reuse them after the last retired completion is handled.
+			if (state == ConnectionState.connecting && conn is null && !socketManager.hasIocpOps(this))
+				tryNextAddress();
+		}
 	}
 }
+
+debug(ae_unittest) unittest // Reconnect from a disconnect callback with read interest
+{
+	foreach (cancelReconnect; [false, true])
+	{
+		auto server = new TcpServer;
+		server.handleAccept = (TcpConnection peer) {
+			peer.handleReadData = (Data data) { assert(false, "Unexpected data"); };
+		};
+		auto port = server.listen(0, "127.0.0.1");
+
+		auto client = new TcpConnection;
+		int connects, disconnects;
+		client.handleReadData = (Data data) { assert(false, "Unexpected data"); };
+		client.handleConnect = {
+			if (++connects == 1)
+			{
+				onNextTick(socketManager, {
+					static if (eventLoopMechanism == EventLoopMechanism.iocp)
+						assert(socketManager.hasIocpOps(client), "Expected an outstanding read");
+					client.disconnect("Reconnect with read interest", DisconnectType.error);
+				});
+			}
+			else
+				client.disconnect();
+		};
+		client.handleDisconnect = (string reason, DisconnectType type) {
+			if (++disconnects == 1)
+			{
+				assert(type == DisconnectType.error, reason);
+				static if (eventLoopMechanism == EventLoopMechanism.iocp)
+					assert(socketManager.hasIocpOps(client), "Expected a retired read");
+				client.connect("127.0.0.1", port);
+				static if (eventLoopMechanism == EventLoopMechanism.iocp)
+					assert(client.state == ConnectionState.connecting && client.socket is null,
+						"Reconnect must wait for the retired read");
+				if (cancelReconnect)
+					client.disconnect();
+			}
+			else
+			{
+				assert(type == DisconnectType.requested, reason);
+				server.close();
+			}
+		};
+		client.connect("127.0.0.1", port);
+		loopWithWatchdog("Reconnect with read interest stalled");
+		assert(connects == (cancelReconnect ? 1 : 2) && disconnects == 2);
+	}
+}
+
+// ***************************************************************************
 
 /// An asynchronous TCP connection.
 class TcpConnection : SocketConnection
