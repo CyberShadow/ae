@@ -28,6 +28,7 @@
 module ae.utils.serialization.sponge;
 
 import std.conv;
+import ae.utils.array : nonNull;
 import ae.utils.serialization.serialization;
 
 // ---------------------------------------------------------------------------
@@ -188,7 +189,7 @@ struct SerializationSponge
 		auto len = getLength(pos);
 		auto s = cast(const(char)[]) buffer[pos .. pos + len];
 		pos += len;
-		return s.idup;
+		return s.idup.nonNull;
 	}
 
 	private size_t getLength(ref size_t pos)
@@ -583,4 +584,15 @@ debug(ae_unittest) unittest
 	SerializationSponge flag;
 	flag.handle(UntypedString!string("true"));
 	assert(fromSponge!bool(flag));
+}
+
+debug(ae_unittest) unittest
+{
+	auto sponge = toSponge("");
+	assert(fromSponge!string(sponge) !is null);
+
+	auto mapSponge = toSponge(["": ""]);
+	auto result = fromSponge!(string[string])(mapSponge);
+	assert(result.keys[0] !is null);
+	assert(result[""] !is null);
 }
