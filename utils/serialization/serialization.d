@@ -1537,7 +1537,10 @@ template CustomDeserializer(alias Transform, alias anchor)
 				{
 					static if (is(T K : V[K], V))
 					{
-						auto key = name.to!K();
+						static if (isCharArray!(typeof(name)) && isSomeString!K && !is(K == enum))
+							auto key = retainText!K(name);
+						else
+							auto key = name.to!K();
 						auto pv = key in *p;
 						if (!pv)
 						{
@@ -2463,4 +2466,48 @@ debug(ae_unittest) unittest
 	auto tree = jsonParse!SO(`[ { "a" : [1,  2] }, [ 3,  4 ] ]`);
 	auto fragments = tree.deserializeTo!(JSONFragment[]);
 	assert(fragments == [JSONFragment(`{"a":[1,2]}`), JSONFragment(`[3,4]`)]);
+}
+
+debug(ae_unittest) unittest
+{
+	static struct ValueReader(V)
+	{
+		V event;
+		void opCall(Sink)(Sink sink)
+		{
+			sink.handle(event);
+		}
+	}
+	ValueReader!(String!string) value = {event: String!string("v")};
+
+	string[string] mutableKey, constKey;
+	auto name = "x".dup[0 .. 0];
+	assert(name !is null);
+	const(char)[] constName = name;
+	deserializer(&mutableKey).traverse(name, value);
+	deserializer(&constKey).traverse(constName, value);
+	assert(mutableKey == ["": "v"] && constKey == ["": "v"]);
+	assert(mutableKey.keys[0] !is null && constKey.keys[0] !is null,
+		"traverse lost the non-null empty key");
+
+	int[int] numericKey;
+	ValueReader!(NativeNumeric!int) number = {event: NativeNumeric!int(7)};
+	deserializer(&numericKey).traverse("42".dup, number);
+	assert(numericKey == [42: 7]);
+
+	int[] arrayName = [1];
+	int[const(int)[]] arrayKeys;
+	deserializer(&arrayKeys).traverse(arrayName, number);
+	assert(arrayKeys.keys[0].ptr is arrayName.ptr);
+
+	static struct Element
+	{
+		int value;
+		@disable this(this);
+	}
+
+	auto nonCopyableName = new Element[1];
+	int[const(Element)[]] nonCopyableKeys;
+	deserializer(&nonCopyableKeys).traverse(nonCopyableName, number);
+	assert(nonCopyableKeys.keys[0].ptr is nonCopyableName.ptr);
 }
