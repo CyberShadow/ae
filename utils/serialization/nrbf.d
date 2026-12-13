@@ -28,6 +28,7 @@ import std.bitmanip : littleEndianToNative;
 import std.conv;
 import std.exception;
 
+import ae.utils.array : nonNull;
 import ae.utils.serialization.serialization;
 
 // ---------------------------------------------------------------------------
@@ -441,7 +442,7 @@ struct NrbfParser
 		} while (b & 0x80);
 
 		enforce(p + length <= data.length, "String extends past end of NRBF input");
-		auto result = cast(string) data[p .. p + length].idup;
+		auto result = (cast(string) data[p .. p + length].idup).nonNull;
 		p += length;
 		return result;
 	}
@@ -1122,4 +1123,28 @@ debug(ae_unittest) unittest
 	assert(s.arr.length == 7);
 	assert(s.arr[0] == "a" && s.arr[4] == "b");
 	assert(s.after == 99);
+}
+
+debug(ae_unittest) unittest
+{
+	import std.bitmanip : nativeToLittleEndian;
+
+	ubyte[] values;
+	values ~= cast(ubyte) RecordType.BinaryObjectString;
+	values ~= nativeToLittleEndian(3)[];
+	values ~= prefixStr("");
+
+	auto stream = buildNrbfStream(
+		"TestClass", "TestAssembly",
+		["name"],
+		[BinaryType.String],
+		[PrimitiveType.Null],
+		values
+	);
+
+	static struct S
+	{
+		string name;
+	}
+	assert(parseNrbf!S(stream).name !is null);
 }
