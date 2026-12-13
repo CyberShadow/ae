@@ -544,7 +544,7 @@ private:
 		enforce!PgSqlException(data.length >= length, "Not enough data in packet");
 		const(char)[] result;
 		data.asDataOf!char.enter((scope s) {
-			result = s[0..length].dup;
+			result = s[0..length].dup.nonNull;
 		});
 		data = data[length..$];
 		return result;
@@ -1435,6 +1435,16 @@ debug(ae_unittest) unittest
 		assert(q2.await[0].column!int("product") == 6);
 		rows = q3.await;
 		assert(rows.length == 3 && rows[2].column!int("n") == 3);
+
+		auto emptyRows = pg.query("SELECT ''::text, NULL::text").array.await;
+		assert(emptyRows[0].column!(const(char)[])(0) !is null, "PostgreSQL simple query: empty string");
+		assert(emptyRows[0].isNull(1));
+
+		auto emptyStmt = pg.prepare("SELECT ''::text, NULL::text").await;
+		emptyRows = emptyStmt.query().array.await;
+		assert(emptyRows[0].column!(const(char)[])(0) !is null, "PostgreSQL prepared query: empty string");
+		assert(emptyRows[0].isNull(1));
+		emptyStmt.close().await;
 
 		// Prepared statements, reused
 		auto stmt = pg.prepare("SELECT $1::int + $2::int AS sum").await;
