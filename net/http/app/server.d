@@ -464,14 +464,16 @@ private:
 				static if (is(UnixAddress))
 				{
 					string socketPath = serverConfig.listen.socketPath;
-					// Work around "path too long" errors with long $PWD
+					bool pathnameSocket = socketPath.length && socketPath[0] != '\0';
+					if (pathnameSocket)
 					{
+						// Work around "path too long" errors with long $PWD
 						import std.path : relativePath;
 						auto relPath = relativePath(socketPath);
 						if (relPath.length < socketPath.length)
 							socketPath = relPath;
+						socketPath.remove().collectException();
 					}
-					socketPath.remove().collectException();
 
 					AddressInfo ai;
 					ai.family = AddressFamily.UNIX;
@@ -479,7 +481,8 @@ private:
 					ai.address = new UnixAddress(socketPath);
 					server.listen([ai]);
 
-					addShutdownHandler((scope const(char)[] /*reason*/) { socketPath.remove(); });
+					if (pathnameSocket)
+						addShutdownHandler((scope const(char)[] /*reason*/) { socketPath.remove(); });
 				}
 				else
 					throw new Exception("UNIX sockets are not available on this platform");
