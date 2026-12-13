@@ -27,6 +27,7 @@ import std.exception;
 import std.format;
 import std.utf;
 
+import ae.utils.array : nonNull;
 import ae.utils.text : fromHex;
 
 import ae.utils.serialization.json : enforceJsonNumber, enforceJsonStringChar;
@@ -227,7 +228,7 @@ private:
 			rawBuf ~= c;
 			if (c == '"')
 			{
-				emitToken(JsonToken(JsonTokenType.string_, strBuf.idup, rawBuf.idup));
+				emitToken(JsonToken(JsonTokenType.string_, strBuf.idup.nonNull, rawBuf.idup));
 				strBuf = null;
 				rawBuf = null;
 				state = State.value;
@@ -1285,4 +1286,18 @@ debug(ae_unittest) unittest
 	auto object = "{" ~ input ~ ":1}";
 	assert(tokenizeByteByByte(object)[1].value == expected);
 	assert(jsonModifyPreservingFormat!modify(object) == object);
+}
+
+debug(ae_unittest) unittest
+{
+	import ae.utils.serialization.serialization : deserializer;
+
+	auto tokens = tokenize("\"\"");
+	assert(tokens[0].value !is null);
+
+	string[string] result;
+	auto converter = TokenToEventConverter(tokenize("{\"\":\"\"}"));
+	converter.read(deserializer(&result));
+	assert(result.keys[0] !is null);
+	assert(result[""] !is null);
 }
