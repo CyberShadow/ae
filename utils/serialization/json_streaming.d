@@ -27,8 +27,10 @@ import core.thread : Fiber;
 import std.conv;
 import std.exception;
 import std.format;
+import std.traits : isSomeString;
 import std.utf;
 
+import ae.utils.array : nonNull;
 import ae.utils.text : fromHex;
 
 import ae.utils.serialization.json : enforceJsonNumber, enforceJsonStringChar;
@@ -397,7 +399,7 @@ private:
 		{
 			C c = nextChar();
 			if (c == '"')
-				return buf;
+				return isSomeString!(C[]) ? buf.nonNull : buf;
 			else if (c == '\\')
 			{
 				C esc = nextChar();
@@ -1051,4 +1053,38 @@ debug(ae_unittest) unittest
 	int[string] object;
 	readTestJson!true("{" ~ input ~ ":1}", deserializer(&object));
 	assert(object[expected] == 1);
+}
+
+debug(ae_unittest) unittest
+{
+	string[string] result;
+	auto parser = new StreamingJsonParser!(immutable(char));
+	parser.start(deserializer(&result));
+	parser.feed("{\"\":\"\"}");
+	parser.endInput();
+	assert(result.keys[0] !is null);
+	assert(result[""] !is null);
+}
+
+debug(ae_unittest) unittest
+{
+	static struct Sink
+	{
+		int[] text;
+
+		void handle(E)(E event)
+		{
+			static if (is(E == String!(int[])))
+				text = event.text;
+		}
+	}
+
+	// Compatibility control for non-character code units.
+	auto sink = Sink([1]);
+	auto parser = new StreamingJsonParser!int;
+	parser.start(&sink);
+	int[] quoted = ['"', '"'];
+	parser.feed(quoted);
+	parser.endInput();
+	assert(sink.text.length == 0);
 }
