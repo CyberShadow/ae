@@ -28,6 +28,7 @@ module ae.utils.serialization.csv;
 import std.exception;
 import std.traits;
 
+import ae.utils.array : nonNull;
 import ae.utils.serialization.serialization;
 
 /// Options controlling CSV parsing/writing behavior.
@@ -84,14 +85,14 @@ struct CsvParser(C = immutable(char), CsvOptions csvOptions = CsvOptions.init)
 						// skip delimiter
 						if (p < s.length && s[p] == csvOptions.delimiter)
 							p++;
-						return buf;
+						return isSomeString!(C[]) ? buf.nonNull : buf;
 					}
 				}
 				else
 					p++;
 			}
 			buf ~= s[start .. p];
-			return buf;
+			return isSomeString!(C[]) ? buf.nonNull : buf;
 		}
 		else
 		{
@@ -721,4 +722,21 @@ debug(ae_unittest) unittest
 	import std.typecons : tuple, Tuple;
 	enum opts = CsvOptions(',', false);
 	assert(parseCsv!(Tuple!(int, bool)[], opts)("42,true\n") == [tuple(42, true)]);
+}
+
+debug(ae_unittest) unittest
+{
+	auto rows = parseCsv!(string[string][])("a,b\n,x\n\"\",x\n");
+	assert(rows[0]["a"] !is null);
+	assert(rows[1]["a"] !is null);
+	auto parser = CsvParser!()("\"");
+	assert(parser.readField() !is null);
+
+	// Compatibility control for non-character code units.
+	int[] quoted = ['"', '"'];
+	foreach (length; 1 .. quoted.length + 1)
+	{
+		auto numericParser = CsvParser!int(quoted[0 .. length]);
+		assert(numericParser.readField().length == 0);
+	}
 }
