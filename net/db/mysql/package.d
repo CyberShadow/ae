@@ -974,7 +974,7 @@ private:
                 nulls[i] = false;
                 auto strLen = readLenEncInt(data).to!size_t;
                 data.asDataOf!char.enter((scope s) {
-                    values[i] = s[0..strLen].dup;
+                    values[i] = s[0..strLen].dup.nonNull;
                 });
                 data = data[strLen..$];
             }
@@ -1069,7 +1069,7 @@ private:
                 auto len = readLenEncInt(data).to!size_t;
                 const(char)[] result;
                 data.asDataOf!char.enter((scope s) {
-                    result = s[0..len].dup;
+                    result = s[0..len].dup.nonNull;
                 });
                 data = data[len..$];
                 return result;
@@ -1734,6 +1734,16 @@ debug(ae_unittest) unittest
         assert(rows.length == 1, "Expected 1 row");
         assert(rows[0].column!int(0) == 2, "Expected 1+1=2");
         assert(rows[0].column!int("result") == 2, "Expected column by name");
+
+        auto emptyRows = mysql.query("SELECT '', NULL").array.await;
+        assert(emptyRows[0].column!(const(char)[])(0) !is null, "MySQL text: empty string");
+        assert(emptyRows[0].isNull(1));
+
+        auto emptyStmt = mysql.prepare("SELECT CAST('' AS CHAR), NULL").await;
+        emptyRows = emptyStmt.query().array.await;
+        assert(emptyRows[0].column!(const(char)[])(0) !is null, "MySQL binary: empty string");
+        assert(emptyRows[0].isNull(1));
+        emptyStmt.close().await;
 
         // Test 2: Create table with various types
         mysql.query("DROP TABLE IF EXISTS ae_mysql_test").array.await;
