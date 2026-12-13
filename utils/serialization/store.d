@@ -720,3 +720,46 @@ debug(ae_unittest) unittest
 	auto assignedError = collectException(number.deserializeTo!int);
 	assert(assignedError && assignedError.msg == "Can't parse int from string");
 }
+
+debug(ae_unittest) unittest
+{
+	import ae.utils.serialization.serialization : Field, Map, Numeric, String;
+
+	alias SO = SerializedObject!(const char);
+	char[2] digits = "42";
+	SO text, number, object;
+	text.handle(String!(char[2])(digits));
+	number.handle(Numeric!(char[2])(digits));
+	assert(text._string == "42");
+	assert(number._numeric == "42");
+
+	static struct ObjectReader
+	{
+		void opCall(Sink)(Sink sink)
+		{
+			SOStringReader!(char[3]) name = {s: "key"};
+			SOStringReader!string value = {s: "value"};
+			sink.handle(Field!(typeof(name), typeof(value))(name, value));
+		}
+	}
+
+	object.handle(Map!ObjectReader.init);
+	assert(object["key"]._string == "value");
+}
+
+debug(ae_unittest) unittest
+{
+	import ae.utils.serialization.json : jsonParse;
+	import std.format : format;
+
+	alias SO = SerializedObject!(const char);
+	const(char)[] input = `{"":""}`.dup;
+	auto object = jsonParse!SO(input);
+	assert(object.type == SO.Type.object && object._object.keyOrder.length == 1);
+	auto key = object._object.keyOrder[0];
+	auto value = object[key];
+	assert(key.length == 0 && value.type == SO.Type.string_ && value._string.length == 0);
+	assert(key !is null && value._string !is null,
+		format!"SerializedObject empty slices: key is null = %s, value is null = %s"(
+			key is null, value._string is null));
+}

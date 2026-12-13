@@ -2870,3 +2870,139 @@ debug(ae_unittest) @system unittest
 	assert(after == bytes);
 	assert(before - after >= 4096);
 }
+
+debug(ae_unittest) unittest
+{
+	import std.array : join;
+	import std.meta : AliasSeq;
+
+	static struct Payload(S)
+	{
+		S field;
+		S[string] entries;
+	}
+
+	enum document = `{"field":"","entries":{"":""}}`;
+	auto mutableInput = document.dup;
+	const(char)[] constInput = mutableInput;
+	string[] lost;
+	foreach (input; AliasSeq!(constInput, mutableInput))
+		foreach (S; AliasSeq!(string, const(char)[], char[]))
+		{
+			auto parsed = jsonParse!(Payload!S)(input);
+			assert(parsed.entries.length == 1 && "" in parsed.entries);
+			assert(parsed.field.length == 0 && parsed.entries[""].length == 0);
+			enum context = typeof(input).stringof ~ " -> " ~ S.stringof;
+			if (parsed.field is null)
+				lost ~= context ~ " field";
+			if (parsed.entries.keys[0] is null)
+				lost ~= context ~ " AA key";
+			if (parsed.entries[""] is null)
+				lost ~= context ~ " AA value";
+		}
+	assert(lost.length == 0, "Empty text became null in: " ~ lost.join(", "));
+}
+
+debug(ae_unittest) unittest
+{
+	alias Fragment = JSONFragmentOf!(const char);
+
+	const(char)[] quoted = `""`.dup;
+	auto fragment = jsonParse!Fragment(quoted);
+	assert(fragment.json == `""`, "Quoted empty JSON token must retain both quotes");
+
+	auto empty = quoted[1 .. 1];
+	assert(empty !is null && empty.length == 0);
+	fragment.putRawJson(empty);
+	assert(fragment.json !is null && fragment.json.length == 0,
+		"putRawJson lost the non-null empty raw slice");
+}
+
+debug(ae_unittest) unittest
+{
+	import std.typecons : Nullable;
+
+	string input = `""`;
+	auto narrow = jsonParse!string(input);
+	assert(narrow !is null && narrow.length == 0);
+	assert(jsonParse!wstring(`"é"`) == "é"w);
+	auto wide = jsonParse!wstring(input);
+	assert(wide !is null && wide.length == 0,
+		"Empty string became null during conversion from immutable UTF-8 to wstring");
+
+	static assert({ auto v = jsonParse!wstring(`""`); return v !is null && v.length == 0; }());
+	static assert({
+		auto v = jsonParse!(Nullable!wstring)(`""`);
+		return !v.isNull && v.get !is null && v.get.length == 0;
+	}());
+}
+
+debug(ae_unittest) unittest
+{
+	import ae.utils.serialization.serialization : String, deserializer;
+
+	char[3] letters = "abc";
+	string text;
+	deserializer(&text).handle(String!(char[3])(letters));
+	assert(text == "abc");
+
+	char[0] empty;
+	deserializer(&text).handle(String!(char[0])(empty));
+	assert(text !is null && text.length == 0);
+}
+
+debug(ae_unittest) unittest
+{
+	import ae.utils.serialization.serialization : retainText;
+	import std.conv : to;
+	import std.exception : collectException;
+	import std.meta : AliasSeq;
+
+	foreach (S; AliasSeq!(string, const(char)[], char[], wstring))
+	{
+		assert(retainText!S((const(char)[]).init) is null);
+		assert(retainText!S(string.init) is null);
+		assert(jsonParse!S("null") is null);
+	}
+
+	// Only character-array sources take part in identity normalization.
+	assert(retainText!string((int[]).init) == to!string((int[]).init));
+	assert(retainText!string((int*).init) == to!string((int*).init));
+	assert(retainText!string((int[string]).init) == to!string((int[string]).init));
+
+	enum E : string
+	{
+		a = "",
+		b = "x",
+	}
+	assert(jsonParse!E(`"a"`.dup) == E.a);
+	assert(jsonParse!E(`"b"`.dup) == E.b);
+	assert(collectException(jsonParse!E(`""`.dup)).msg == "E does not have a member named ''");
+	assert(collectException(jsonParse!E(`"x"`.dup)).msg == "E does not have a member named 'x'");
+
+	static struct Text
+	{
+		string value;
+		this(const(char)[] text)
+		{
+			value = text.idup;
+		}
+	}
+	assert(jsonParse!char(`"x"`.dup) == 'x');
+	assert(jsonParse!int("42".dup) == 42);
+	assert(jsonParse!double("1.5".dup) == 1.5);
+	assert(jsonParse!double(`"inf"`.dup) == double.infinity);
+	assert(jsonParse!Text(`"text"`.dup).value == "text");
+
+	static struct Fields
+	{
+		string immutableText;
+		const(char)[] constText;
+	}
+	const(char)[] input = `{"immutableText":"first","constText":"second"}`.dup;
+	auto parsed = jsonParse!Fields(input);
+	assert(parsed.immutableText == "first" && parsed.constText == "second");
+	assert(input[18 .. 23] == "first" && input[38 .. 44] == "second");
+	assert(parsed.immutableText.ptr !is input[18 .. $].ptr);
+	assert(parsed.constText.ptr !is input[38 .. $].ptr);
+}

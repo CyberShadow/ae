@@ -249,13 +249,28 @@ private enum acceptsAggregateText(T, S) =
 
 private enum isNumericDestination(T) = isNumeric!T && !is(T == enum);
 
+// Character arrays: the text types whose null and present empty values differ.
+private enum isCharArray(S) = isSomeString!S || (isStaticArray!S && isSomeString!(typeof(S.init[])));
+
 // Copy borrowed text when conversion would otherwise retain its slice.
+// Preserve the nullness of character-array text for string destinations.
 package T retainText(T, S)(S text)
 {
-	static if (is(S : T) && !is(typeof(text[0]) == immutable))
-		return to!T(text.dup);
+	static T convert(S text)
+	{
+		static if (is(S : T) && !is(typeof(text[0]) == immutable))
+			return to!T(text.dup);
+		else
+			return to!T(text);
+	}
+
+	static if (isSomeString!T && !is(T == enum) && isCharArray!S)
+	{
+		import ae.utils.array : mapNull;
+		return text.mapNull!convert;
+	}
 	else
-		return to!T(text);
+		return convert(text);
 }
 
 /// True if V is a numeric protocol value.
@@ -994,6 +1009,8 @@ private struct MapKeySink(Sink)
 /// Scalar conversion: Null requires a destination that accepts `null`.
 /// Boolean events fill bool destinations, numeric events fill numeric
 /// destinations, and string events fill strings, characters and enums.
+/// At runtime, string events preserve the nullness of their text: present
+/// empty text yields a non-null empty string.
 /// Aggregates with a text constructor accept numeric and string events.
 /// Floating-point destinations also accept string spellings of non-finite
 /// values. Untyped string events also fill numeric and bool destinations.
