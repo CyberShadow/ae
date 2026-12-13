@@ -180,9 +180,23 @@ debug(ae_unittest) unittest
 	assert(a is b);
 }
 
-/// Returns an empty, but non-null slice of T.
+/// Returns a non-null empty slice of T.
+/// Compilers may emit an empty slice computed during CTFE as null
+/// when it is materialized as an `enum` or `static immutable` constant.
 auto emptySlice(T)() pure @trusted
 {
+	// Compile-time evaluation rejects a pointer cast from an integer,
+	// so slice a one-element constant instead.
+	if (__ctfe)
+	{
+		static if (is(immutable T == immutable void))
+			alias A = ubyte;
+		else
+			alias A = T;
+		static immutable A[1] storage = A.init;
+		return cast(T[]) storage[0..0];
+	}
+
 	static if (false)  // https://github.com/ldc-developers/ldc/issues/831
 	{
 		T[0] arr;
@@ -199,6 +213,25 @@ debug(ae_unittest) unittest
 	assert(arr.ptr);
 	immutable int[] iarr = emptySlice!int;
 	assert(iarr.ptr);
+	static assert(is(typeof(() @nogc => emptySlice!int)));
+}
+
+debug(ae_unittest) unittest
+{
+	static assert({ auto s = emptySlice!int; return s !is null && s.length == 0; }());
+	static assert({ auto s = emptySlice!(immutable(char)); return s !is null && s.length == 0; }());
+	static assert({ auto s = emptySlice!void; return s !is null && s.length == 0; }());
+	static assert({ auto s = emptySlice!(const void); return s !is null && s.length == 0; }());
+
+	static struct NoDefault
+	{
+		int value;
+		@disable this();
+	}
+	static assert({ auto s = emptySlice!NoDefault; return s !is null && s.length == 0; }());
+	static assert({ auto s = (int[]).init.nonNull; return s !is null && s.length == 0; }());
+	static assert({ auto s = "".mapNull!(s => wstring.init); return s !is null && s.length == 0; }());
+	static assert({ return string.init.mapNull!(s => wstring.init) is null; }());
 }
 
 // ************************************************************************
@@ -597,7 +630,8 @@ EOF";
 		assert(part.startsWith("Section ") && part.endsWith("\n"));
 }
 
-/// Ensure that arr is non-null if empty.
+/// Ensure that arr is non-null, including during CTFE.
+/// See `emptySlice` for the materialization caveat.
 T[] nonNull(T)(T[] arr)
 {
 	if (arr !is null)
