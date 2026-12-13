@@ -17,12 +17,12 @@ pragma(lib, "sqlite3");
 
 import etc.c.sqlite3;
 import std.exception;
-import std.string : toStringz;
+import std.string : fromStringz, toStringz;
 import std.conv : to;
 import std.traits;
 import std.typecons : Nullable;
 
-import ae.utils.array : nonNull;
+import ae.utils.array : mapNull, nonNull;
 
 /// `sqlite3*` wrapper.
 final class SQLite
@@ -89,7 +89,7 @@ final class SQLite
 				static const(char)[][] args, cols;
 				args.length = cols.length = argc;
 				foreach (n; 0..argc)
-					args[n] = to!(const(char)[])(argv[n]),
+					args[n] = argv[n].fromStringz.mapNull!(s => s.dup),
 					cols[n] = to!(const(char)[])(colv[n]);
 				try
 					return i.fres = i.dg(args, cols);
@@ -436,4 +436,18 @@ debug(ae_unittest) unittest
 	assert(stmt.column!(void[])(2).length == 0 && stmt.column!(void[])(2) !is null);
 	assert(stmt.column!(Nullable!string)(1).isNull);
 	assert(stmt.column!string(3) == "a");
+}
+
+debug(ae_unittest) unittest
+{
+	auto db = new SQLite(":memory:");
+	scope(exit) db.close();
+	size_t rows;
+	foreach (cells, columns; db.query("SELECT '', NULL"))
+	{
+		assert(cells[0].length == 0 && cells[0] !is null);
+		assert(cells[1] is null);
+		rows++;
+	}
+	assert(rows == 1);
 }
