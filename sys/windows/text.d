@@ -18,13 +18,15 @@ import core.sys.windows.windows;
 
 import std.utf;
 
+import ae.utils.array : mapNull, nonNull;
+
 /// Convert from a potentially zero-terminated wide string.
 string fromWString(in wchar[] buf)
 {
 	foreach (i, c; buf)
 		if (!c)
-			return toUTF8(buf[0..i]);
-	return toUTF8(buf);
+			return buf[0..i].mapNull!toUTF8;
+	return buf.mapNull!toUTF8;
 }
 
 /// Convert from a zero-terminated wide string.
@@ -33,11 +35,22 @@ string fromWString(in wchar* buf)
 	if (!buf) return null;
 	const(wchar)* p = buf;
 	for (; *p; p++) {}
-	return toUTF8(buf[0..p-buf]);
+	return toUTF8(buf[0..p-buf]).nonNull;
 }
 
 /// Convert to a zero-terminated wide string.
 LPCWSTR toWStringz(string s)
 {
 	return s is null ? null : toUTF16z(s);
+}
+
+debug(ae_unittest) unittest
+{
+	assert(fromWString(cast(const(wchar)[]) null) is null);
+	assert(fromWString(cast(const(wchar)*) null) is null);
+	assert(fromWString("x"w[0..0]) !is null);
+	assert(fromWString("\0"w) !is null);
+	assert(fromWString("\0"w.ptr) !is null);
+	assert(fromWString("a\0b"w) == "a");
+	assert(fromWString("a\0"w.ptr) == "a");
 }
