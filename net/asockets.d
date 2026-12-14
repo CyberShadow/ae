@@ -4451,17 +4451,7 @@ public:
 			auto a = _address!local;
 			if (a is null)
 				return "[null address]";
-			string host = a.toAddrString();
-			import std.string : indexOf;
-			if (host.indexOf(':') >= 0)
-				host = "[" ~ host ~ "]";
-			try
-			{
-				string port = a.toPortString();
-				return host ~ ":" ~ port;
-			}
-			catch (Exception e)
-				return host;
+			return a.toString();
 		}
 		catch (Exception e)
 			return "[error: " ~ e.msg ~ "]";
@@ -9322,4 +9312,48 @@ debug(ae_unittest) unittest
 	auto e = collectException!SocketOSException(listener.onReadable());
 	assert(e !is null);
 	assert(e.errorCode == EINVAL, "Unexpected error code: " ~ e.errorCode.to!string);
+}
+
+/// Test: UNIX socket addresses are rendered by name, including
+/// autobound (Linux abstract) ones.
+version (Posix)
+debug(ae_unittest) unittest
+{
+	import std.conv : text;
+	import std.file : exists, remove, tempDir;
+	import std.path : buildPath;
+	import std.process : thisProcessID;
+
+	string[] localNames;
+
+	void test(UnixAddress bindAddress)
+	{
+		auto server = new SocketServer;
+		server.listen([AddressInfo(AddressFamily.UNIX, SocketType.STREAM,
+			cast(ProtocolType) 0, bindAddress)]);
+		scope(exit) if (server.isListening) server.close();
+
+		server.handleAccept = (SocketConnection incoming) {
+			localNames ~= incoming.localAddressStr;
+			incoming.disconnect();
+			server.close();
+		};
+
+		auto client = new Socket(AddressFamily.UNIX, SocketType.STREAM);
+		scope(exit) client.close();
+		client.connect(server.localAddresses[0]);
+		loopWithWatchdog("UNIX socket server did not accept the client");
+	}
+
+	auto path = buildPath(tempDir, text("ae-asockets-test-", thisProcessID, ".sock"));
+	scope(exit) if (path.exists) path.remove();
+	test(new UnixAddress(path));
+	assert(localNames == [path], localNames[0]);
+
+	// Binding an empty path autobinds to an abstract address on Linux.
+	version (linux)
+	{
+		test(new UnixAddress(""));
+		assert(localNames.length == 2 && localNames[1].length == 6, localNames[1]);
+	}
 }
