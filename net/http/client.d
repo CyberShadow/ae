@@ -594,6 +594,7 @@ public:
 			else
 				decoder.disconnect("End of response body", DisconnectType.graceful);
 		};
+		conn.handleReadData = null;
 		decoder = createBodyDecoder(onFinished);
 		if (decoder is null)
 		{
@@ -1483,6 +1484,50 @@ debug(ae_unittest) private void runStreamingTest()
 		if (watchdog.isWaiting())
 			watchdog.cancel();
 	socketManager.loop();
+}
+
+// Inspect the transport's read interest without installing a consumer.
+debug(ae_unittest) package(ae.net.http) final class HandoffTestConnector : AdaptingConnector
+{
+	private final class ReadProbe : ConnectionAdapter
+	{
+		this(IConnection conn) { super(conn); }
+
+		override @property void handleReadData(ReadDataHandler value)
+		{
+			if (readDataHandler && !value)
+				clearedReadHandler = true;
+			super.handleReadData(value);
+		}
+	}
+
+	bool clearedReadHandler;
+
+	this()
+	{
+		super(new TcpConnector);
+		adapted = new ReadProbe(inner.getConnection());
+	}
+}
+
+debug(ae_unittest) unittest // Streaming clears the HTTP transport's read handler
+{
+	IConnection serverBody;
+	auto port = serveChunkedStream((IConnection stream) { serverBody = stream; });
+	auto connector = new HandoffTestConnector;
+	auto client = new HttpClient(5.seconds, connector);
+	bool handedOff;
+	client.handleResponse = (HttpResponse response, string reason) { assert(false, reason); };
+	client.handleResponseHeaders = (HttpResponse response) {
+		auto body = client.streamBody();
+		assert(connector.clearedReadHandler, "The HTTP read handler survived stream hand-off");
+		handedOff = true;
+		body.disconnect();
+		serverBody.disconnect();
+	};
+	client.request(new HttpRequest("http://127.0.0.1:" ~ to!string(port)));
+	runStreamingTest();
+	assert(handedOff);
 }
 
 debug(ae_unittest) unittest // Incremental chunked stream

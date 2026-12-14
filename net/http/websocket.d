@@ -908,6 +908,8 @@ protected:
 		inFlight = null;
 		currentResponse = null;
 
+		// If we unwrap the timer, its setter also clears the reader below it.
+		conn.handleReadData = null;
 		IConnection baseConn;
 		if (timer)
 		{
@@ -973,6 +975,40 @@ debug(ae_unittest) unittest
 
 	socketManager.loop();
 	assert(ok);
+}
+
+debug(ae_unittest) unittest // The upgraded reader replaces the HTTP reader
+{
+	import ae.net.asockets : loopWithWatchdog;
+	import ae.net.http.client : HandoffTestConnector;
+	import ae.net.http.server : HttpServer;
+
+	auto server = new HttpServer;
+	WebSocketAdapter peer;
+	server.handleRequest = (HttpRequest request, HttpServerConnection serverConn) {
+		peer = accept(request, serverConn);
+		server.close();
+	};
+	auto port = server.listen(0, "127.0.0.1");
+
+	auto connector = new HandoffTestConnector;
+	auto client = new WebSocketClient(5.seconds, connector);
+	string[] messages;
+	int disconnects;
+	client.handleWebSocketConnect = (WebSocketAdapter ws, HttpResponse response) {
+		assert(connector.clearedReadHandler, "The HTTP read handler survived WebSocket hand-off");
+		ws.handleReadData = (Data data) { messages ~= cast(string) data.toGC(); };
+		ws.handleDisconnect = (string reason, DisconnectType type) {
+			assert(type == DisconnectType.requested && reason == "Received close frame", reason);
+			++disconnects;
+		};
+		peer.send(Data("hello".asBytes));
+		peer.disconnect();
+	};
+	client.handleResponse = (HttpResponse response, string reason) { assert(false, reason); };
+	client.upgradeRequest(new HttpRequest("http://127.0.0.1:" ~ port.to!string ~ "/"));
+	loopWithWatchdog("WebSocket hand-off stalled");
+	assert(messages == ["hello"] && disconnects == 1);
 }
 
 debug(ae_unittest) unittest
