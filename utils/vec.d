@@ -281,6 +281,33 @@ struct Vec(T)
 		data = data[0 .. $ - 1];
 	}
 
+	/// Remove, in place, all elements for which `pred` returns true,
+	/// preserving the order of the remaining elements.
+	/// `pred` may be any callable (functor, delegate, or function pointer).
+	/// All vacated tail slots are cleared.
+	/// Returns the number of elements removed.
+	/// Similar to `std.algorithm.remove!pred`, but accepts a functor
+	/// (avoiding dual-context issues) and returns the count
+	/// (the shortened view is just `opSlice`).
+	size_t remove(Pred)(scope auto ref Pred pred)
+	if (is(typeof(pred(data[0]) ? true : false)))
+	{
+		size_t kept = 0;
+		foreach (i; 0 .. data.length)
+			if (!pred(data[i]))
+			{
+				if (kept != i)
+					move(data[i], data[kept]);
+				kept++;
+			}
+		auto removed = data.length - kept;
+		// Removed elements that were not overwritten by a move are
+		// destroyed here; slots already reset by `move` hold `.init`.
+		data[kept .. $] = T.init;
+		data = data[0 .. kept];
+		return removed;
+	}
+
 private:
 	T[] data;
 	size_t cap;
@@ -459,4 +486,123 @@ debug(ae_unittest) unittest
 	if (v[].ptr !is oldView.ptr)
 		foreach (c; oldView)
 			assert(c is null, "reallocation left references in the old block");
+}
+
+// Test predicate removal with GC-reference elements
+debug(ae_unittest) unittest
+{
+	import ae.utils.functor.primitives : functor;
+
+	static class C { int n; this(int n) { this.n = n; } }
+	Vec!C v;
+	foreach (i; 0 .. 6)
+		v ~= new C(i);
+	auto view = v[];
+	assert(v.remove(functor!(c => c.n % 2 == 0)) == 3);
+	assert(v.length == 3);
+	assert(v[0].n == 1 && v[1].n == 3 && v[2].n == 5);
+	foreach (i; 3 .. 6)
+		assert(view.ptr[i] is null);
+	int target = 3;
+	assert(v.remove((C c) => c.n == target) == 1);
+	assert(v.length == 2);
+	assert(v[0].n == 1 && v[1].n == 5);
+	assert(view.ptr[2] is null);
+	assert(v.remove((C c) => false) == 0);
+	assert(v.length == 2);
+	assert(v.remove((C c) => true) == 2);
+	assert(v.empty);
+	foreach (c; view)
+		assert(c is null);
+	assert(v.remove((C c) => true) == 0); // empty
+}
+
+// Test predicate removal object lifetime
+debug(ae_unittest) unittest
+{
+	import ae.utils.functor.primitives : functor;
+
+	struct S
+	{
+		static int numLive;
+		int n;
+		bool alive;
+		this(int n) { this.n = n; alive = true; numLive++; }
+		this(this) { if (alive) numLive++; }
+		~this() { if (alive) numLive--; }
+	}
+
+	Vec!S v;
+	foreach (i; 0 .. 8)
+		v ~= S(i);
+	assert(S.numLive == 8);
+	// removes a leading, middle and trailing element
+	assert(v.remove((ref S s) => s.n == 0 || s.n == 3 || s.n == 4 || s.n == 7) == 4);
+	assert(S.numLive == 4);
+	assert(v.length == 4);
+	assert(v[0].n == 1 && v[1].n == 2 && v[2].n == 5 && v[3].n == 6);
+	assert(v.remove(functor!((threshold, ref s) => s.n > threshold)(4)) == 2);
+	assert(S.numLive == 2);
+	v = null;
+	assert(S.numLive == 0);
+}
+
+// Test predicate removal with non-copyable elements, stateful functors, and @nogc
+debug(ae_unittest) unittest
+{
+	import ae.utils.functor.primitives : functor;
+
+	static struct NC
+	{
+		static int numLive;
+		int n;
+		bool alive;
+		@disable this();
+		@disable this(this);
+		this(int n) { this.n = n; alive = true; numLive++; }
+		~this() { if (alive) numLive--; }
+	}
+
+	{
+		Vec!NC v;
+		foreach (i; 0 .. 5)
+			v ~= NC(i);
+		assert(NC.numLive == 5);
+		int target = 2;
+		assert(v.remove((ref NC s) => s.n == target) == 1);
+		assert(NC.numLive == 4);
+		assert(v.remove(functor!((t, ref s) => s.n == t)(4)) == 1);
+		assert(NC.numLive == 3);
+		assert(v.length == 3 && v[0].n == 0 && v[1].n == 1 && v[2].n == 3);
+	}
+	assert(NC.numLive == 0);
+
+	// Mutable stateful functor passed by lvalue (remove at most one match)
+	{
+		Vec!int v = Vec!int(1, 2, 2, 3, 2);
+		auto removeFirst = functor!((ref done, int x) {
+			if (!done && x == 2)
+			{
+				done = true;
+				return true;
+			}
+			return false;
+		})(false);
+		assert(v.remove(removeFirst) == 1);
+		assert(removeFirst.state[0]);
+		assert(v[] == [1, 2, 3, 2]);
+	}
+
+	// @nogc pure nothrow @safe with typed capturing delegate, stateful functor, and function pointer
+	static bool isNegative(int x) @nogc pure nothrow @safe { return x < 0; }
+	{
+		Vec!int v = Vec!int(-1, 1, 2, 3, 4);
+		() @nogc pure nothrow @safe {
+			int t = 2;
+			assert(v.remove(&isNegative) == 1);
+			assert(v.remove((int x) => x == t) == 1);
+			assert(v.remove(functor!((t, x) => x == t)(4)) == 1);
+		}();
+		assert(v[] == [1, 3]);
+	}
 }
