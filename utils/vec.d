@@ -164,7 +164,13 @@ struct Vec(T)
 			assert(cap >= requiredCapacity);
 			T[] newData = (cast(T*) blk.base)[0 .. data.length];
 			foreach (i; 0 .. data.length)
+			{
 				moveEmplace(data[i], newData[i]);
+				// `moveEmplace` only resets its source for types with
+				// elaborate destructors / postblits. Clear the old block
+				// so stale slices into it don't keep references alive.
+				data[i] = T.init;
+			}
 			data = newData;
 		}
 	}
@@ -438,4 +444,19 @@ debug(ae_unittest) unittest
 	v.remove(0);
 	assert(S.numLive == 0);
 	assert(v.empty);
+}
+
+// Test that reallocation does not leave references in the old block
+debug(ae_unittest) unittest
+{
+	static class C {}
+	Vec!C v;
+	v ~= new C;
+	auto oldView = v[];
+	auto oldCap = v.cap;
+	while (v.cap == oldCap)
+		v ~= new C;
+	if (v[].ptr !is oldView.ptr)
+		foreach (c; oldView)
+			assert(c is null, "reallocation left references in the old block");
 }
