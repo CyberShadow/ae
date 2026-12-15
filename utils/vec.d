@@ -263,8 +263,15 @@ struct Vec(T)
 	/// elements after it to the left.
 	void remove(size_t index)
 	{
+		assert(index < data.length, "Vec.remove: index out of bounds");
 		foreach (i; index + 1 .. data.length)
 			move(data[i], data[i - 1]);
+		// `move` only resets its source for types with elaborate
+		// destructors / postblits, so clear the vacated slot explicitly.
+		// If it was already reset, this destroys a `.init` value (which
+		// must be valid); if this was the removed last element (no moves
+		// happened), this destroys the removed element.
+		data[$ - 1] = T.init;
 		data = data[0 .. $ - 1];
 	}
 
@@ -383,4 +390,52 @@ debug(ae_unittest) unittest
 	v.length = oldCap + 1; // force an ensureCapacity call
 	assert(&v[0] is oldPtr, "Vec did not grow in place when the GC could");
 	assert(v.cap > oldCap);
+}
+
+// Test that `remove` clears the vacated tail slot of GC-reference elements
+debug(ae_unittest) unittest
+{
+	static class C {}
+	Vec!C v;
+	foreach (i; 0 .. 4)
+		v ~= new C;
+	auto view = v[]; // outlives the removal
+	auto last = view[3];
+	assert(last !is null);
+	v.remove(1);
+	assert(v.length == 3);
+	assert(view.ptr[3] is null, "remove left a stale reference in the vacated slot");
+	assert(v[2] is last);
+
+	// Removing the last element
+	v.remove(2);
+	assert(v.length == 2);
+	assert(view.ptr[2] is null);
+}
+
+// Test `remove` object lifetime, including removing the last element
+debug(ae_unittest) unittest
+{
+	struct S
+	{
+		static int numLive;
+		bool alive;
+		this(bool) { alive = true; numLive++; }
+		this(this) { if (alive) numLive++; }
+		~this() { if (alive) numLive--; }
+	}
+
+	Vec!S v;
+	foreach (i; 0 .. 4)
+		v ~= S(true);
+	assert(S.numLive == 4);
+	v.remove(1);
+	assert(S.numLive == 3);
+	v.remove(0);
+	assert(S.numLive == 2);
+	v.remove(1); // last
+	assert(S.numLive == 1);
+	v.remove(0);
+	assert(S.numLive == 0);
+	assert(v.empty);
 }
