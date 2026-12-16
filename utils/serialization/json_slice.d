@@ -364,29 +364,34 @@ if (is(Unqual!C == char) || is(Unqual!C == wchar) || is(Unqual!C == dchar))
 		}
 	}
 
-	// Skip a quoted span without decoding it. Escaped code units cannot terminate it.
-	private static void skipString(ref Parser parser)
+	// Skip a quoted span without decoding it and report whether it contains escapes.
+	private static bool skipString(ref Parser parser)
 	{
 		auto s = parser.s;
+		bool escaped;
 		for (auto i = parser.p + 1; i < s.length; i++)
 		{
 			auto c = s[i];
 			if (c == '"')
 			{
 				parser.p = i + 1;
-				return;
+				return escaped;
 			}
 			if (c == '\\')
+			{
+				escaped = true;
 				i++;
+			}
 		}
 		throw new Exception("Unterminated JSON string");
 	}
 
 	// Count both bracket kinds and ignore brackets inside strings. Counters
 	// catch underflow and a wrong outer closer, but cannot remember nesting order.
-	private static void skipContainer(ref Parser parser, C opening)
+	// Resuming inside a container passes the counts of brackets already open
+	// within it, including the outer opening bracket.
+	private static void skipContainer(ref Parser parser, C opening, size_t arrays = 0, size_t objects = 0)
 	{
-		size_t arrays, objects;
 		while (!parser.eof)
 		{
 			auto c = parser.peek();
