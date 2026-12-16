@@ -139,9 +139,12 @@ struct Vec(T)
 
 			// First, try to grow the existing block in place. This avoids
 			// the move loop and is what GC.extend / .reserve used to do.
-			// Only attempt this when `data.ptr` is at the base of its
-			// block (i.e., `popFront` hasn't advanced it).
-			if (data.ptr !is null && GC.addrOf(data.ptr) is data.ptr)
+			// Only attempt this when we still own capacity at `data.ptr`
+			// and it is at the base of its block (i.e., `popFront` hasn't
+			// advanced it; when `cap == 0`, `data.ptr` may point one past
+			// the end of the old block and coincide with the base of the
+			// next GC block).
+			if (cap > 0 && data.ptr !is null && GC.addrOf(data.ptr) is data.ptr)
 			{
 				auto extraMin = (requiredCapacity - cap) * T.sizeof;
 				auto extraDesired = (growCapacity - cap) * T.sizeof;
@@ -605,4 +608,27 @@ debug(ae_unittest) unittest
 		}();
 		assert(v[] == [1, 3]);
 	}
+}
+
+// Test that draining a large Vec with `popFront` until `cap == 0` and
+// then appending does not `GC.extend` and overwrite an adjacent GC block
+// when `data.ptr` lands one past the end of the old block.
+debug(ae_unittest) unittest
+{
+	enum n = 4096 / ulong.sizeof; // 1 GC page (large-object pool)
+	Vec!ulong v;
+	v.length = n;
+	v.length = v.cap;
+	Vec!ulong adjacent;
+	adjacent.length = n;
+	adjacent[][] = 0xDEADBEEF_CAFEBABE;
+
+	while (!v.empty)
+		v.popFront();
+	assert(v.cap == 0);
+
+	v ~= 0x11112222_33334444;
+	assert(v.length == 1 && v[0] == 0x11112222_33334444);
+	foreach (x; adjacent[])
+		assert(x == 0xDEADBEEF_CAFEBABE, "Vec.ensureCapacity overwrote adjacent GC block");
 }
