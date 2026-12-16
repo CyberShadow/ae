@@ -12,6 +12,7 @@ bad_flags=(
 	# Built-in
 	-version=AArch64
 	-version=all
+	-version=assert
 	-version=ARM
 	-version=BigEndian
 	-version=CRuntime_Bionic
