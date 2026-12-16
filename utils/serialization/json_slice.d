@@ -22,9 +22,21 @@
  *
  * $(D raw) rescans a value to find its extent. Numeric and boolean getters
  * scan the token, string getters scan and decode, and $(D chars) decodes
- * as it is consumed. Iteration skips keys opaquely and provides each value
- * before skipping it. Reading the key or value in a callback may therefore
- * scan its text a second time. A break stops before skipping that value.
+ * as it is consumed. $(D JsonSlice) iteration skips keys opaquely and
+ * provides each value before skipping it. Reading the key or value in a
+ * callback may therefore scan its text a second time. A break stops before
+ * skipping that value.
+ *
+ * For a single pass, use $(D JsonSliceReader). Its handles share a position
+ * and consume values when a callback reads or walks them. Keys are skipped
+ * opaquely. Reading an unescaped key returns its span without further
+ * checks, while escaped keys are checked as they are decoded. A complete
+ * walk checks each separator, colon, value start, and the matching closer.
+ * Untouched values are skipped as described below. A walk that breaks out
+ * resumes opaque bracket counting from the depth where it stopped if the
+ * enclosing loop continues. Getters and $(D raw) make the same checks as
+ * their $(D JsonSlice) counterparts.
+ *
  * Allocation is limited to string getters that decode escapes, copy, or
  * transcode, other conversions performed by $(D std.conv.to), and exceptions.
  *
@@ -419,6 +431,307 @@ if (is(Unqual!C == char) || is(Unqual!C == wchar) || is(Unqual!C == dchar))
 		}
 		throw new Exception("Unterminated JSON container");
 	}
+}
+
+/// Single-pass reader over JSON input. Values passed to iteration callbacks
+/// are handles that share the reader's position: reading, walking, or
+/// taking the raw spelling of a value consumes it, so each code unit is scanned once.
+/// After a member's callback returns, iteration skips only what the callback
+/// left unconsumed. A break stops reading at once.
+///
+/// Handles cannot be copied. A handle is usable only while the reader stands
+/// at its value; using it after it or a parent moved on fails an assertion,
+/// also in release builds. Use $(D slice) to keep a value for later.
+/// A kind mismatch throws without consuming. Malformed input detected by a
+/// consuming operation throws and makes the reader unusable. Conversion
+/// failures throw after consuming. The reader uses constant memory and
+/// allocates only where JsonSlice does. C is as for JsonSlice.
+struct JsonSliceReader(C)
+if (is(Unqual!C == char) || is(Unqual!C == wchar) || is(Unqual!C == dchar))
+{
+	private alias View = JsonSlice!C;
+	private alias Parser = JsonParser!C;
+	private alias Decoder = JsonStringDecoder!C;
+
+	private Parser parser;
+	// Brackets opened by walks that have not reached their closer.
+	private size_t arrays, objects;
+	// Id of the handle standing at the current position, none, or broken.
+	private size_t live, lastId;
+	// Each id needs an input code unit, so lastId cannot reach broken.
+	private enum size_t none = 0, broken = size_t.max;
+
+	@disable this(this);
+
+	/// Skips leading whitespace and requires a valid value start.
+	this(C[] input)
+	{
+		parser = Parser(input);
+		parser.skipWhitespace();
+		View.kind(parser.peek());
+		live = lastId = 1;
+	}
+
+	/// Handle of the root value. Usable until the root is consumed.
+	@property Value root() return
+	{
+		return Value(&this, 1, false);
+	}
+
+	/// Object key scanned for termination during iteration. It remains valid
+	/// while the input does. Getting an unescaped key returns its content
+	/// without checking for control characters. Getting an escaped key
+	/// checks it during decoding, and chars checks as it advances.
+	struct Key
+	{
+		private C[] span;
+		private bool escaped;
+
+		/// Exact source spelling, including quotes.
+		@property C[] raw() { return span; }
+
+		/// Lazily decodes the key's code units.
+		@property Decoder chars() { return Decoder(span[1 .. $]); }
+
+		/// Decoded key as a string, borrowed if unescaped and convertible.
+		T get(T)()
+		if (isSomeString!T && !is(T == enum))
+		{
+			if (!escaped)
+				return to!T(span[1 .. $ - 1]).nonNull;
+			auto parser = Parser(span, 1);
+			return to!T(parser.readWholeString()).nonNull;
+		}
+
+		@disable bool opEquals(ref const Key other) const { assert(false); }
+	}
+
+	/// Handle of the value at the reader's position.
+	struct Value
+	{
+		private JsonSliceReader* reader;
+		private size_t id;
+		private bool nested;
+
+		@disable this(this);
+		@disable bool opEquals(ref const Value other) const { assert(false); }
+
+		/// Classifies the value by its first code unit in O(1). Does not consume.
+		@property JsonKind type()
+		{
+			check();
+			return View.kind(reader.parser.s[reader.parser.p]);
+		}
+
+		/// Independent view of the value, valid while the input is. Does not
+		/// consume, so iteration skips the value afterwards.
+		@property View slice()
+		{
+			check();
+			View view;
+			view.text = reader.parser.s[reader.parser.p .. $];
+			view.nested = nested;
+			return view;
+		}
+
+		/// Consumes the value and returns its exact source spelling.
+		@property C[] raw()
+		{
+			check();
+			auto r = reader;
+			r.live = broken;
+			auto start = r.parser.p;
+			View.skipValue(r.parser, nested);
+			r.live = none;
+			return r.parser.s[start .. r.parser.p];
+		}
+
+		/// As JsonSlice.get, and consumes the value. Kind mismatches throw
+		/// without consuming. Conversion failures throw after consuming.
+		T get(T)()
+		if (is(T == bool) || ((isIntegral!T || isFloatingPoint!T || isSomeString!T) && !is(T == enum)))
+		{
+			static if (isSomeString!T)
+			{
+				requireKind(JsonKind.string);
+				auto r = reader;
+				r.live = broken;
+				r.parser.skip();
+				auto s = r.parser.readWholeString();
+				r.live = none;
+				return to!T(s).nonNull;
+			}
+			else static if (is(T == bool))
+			{
+				requireKind(JsonKind.boolean);
+				return raw[0] == 't';
+			}
+			else
+			{
+				requireKind(JsonKind.number);
+				return to!T(raw);
+			}
+		}
+
+		/// Walks members in source order, consuming the object.
+		int opApply(scope int delegate(Key key, Value value) visit)
+		{
+			requireKind(JsonKind.object);
+			auto r = reader;
+			r.live = broken;
+			r.parser.skip();
+			r.objects++;
+			auto arrays0 = r.arrays, objects0 = r.objects;
+			auto done = r.open('}');
+			while (!done)
+			{
+				auto key = r.key();
+				auto opener = r.parser.peek();
+				View.kind(opener);
+				auto child = r.live = ++r.lastId;
+				if (auto result = visit(key, Value(r, child, true)))
+					return result;
+				r.finish(child, opener, arrays0, objects0);
+				done = r.separator('}');
+			}
+			r.objects--;
+			r.live = none;
+			return 0;
+		}
+
+		/// Walks elements in source order, consuming the array.
+		int opApply(scope int delegate(Value value) visit)
+		{
+			requireKind(JsonKind.array);
+			auto r = reader;
+			r.live = broken;
+			r.parser.skip();
+			r.arrays++;
+			auto arrays0 = r.arrays, objects0 = r.objects;
+			auto done = r.open(']');
+			while (!done)
+			{
+				auto opener = r.parser.peek();
+				View.kind(opener);
+				auto child = r.live = ++r.lastId;
+				if (auto result = visit(Value(r, child, true)))
+					return result;
+				r.finish(child, opener, arrays0, objects0);
+				done = r.separator(']');
+			}
+			r.arrays--;
+			r.live = none;
+			return 0;
+		}
+
+		private void check()
+		{
+			if (reader is null || reader.live != id)
+				assert(false, "JSON reader handle used after its value was consumed");
+		}
+
+		private void requireKind(JsonKind expected)
+		{
+			auto actual = type;
+			if (actual != expected)
+				throw new Exception("Expected JSON %s, found %s".format(
+					expected, actual == JsonKind.null_ ? "null" : actual.to!string));
+		}
+	}
+
+	private bool open(C closing)
+	{
+		parser.skipWhitespace();
+		if (parser.peek() != closing)
+			return false;
+		parser.skip();
+		return true;
+	}
+
+	private Key key()
+	{
+		enforce(parser.peek() == '"', "Expected JSON object key");
+		auto start = parser.p;
+		auto escaped = View.skipString(parser);
+		auto key = Key(parser.s[start .. parser.p], escaped);
+		parser.skipWhitespace();
+		enforce(parser.next() == ':', "Expected colon after JSON key");
+		parser.skipWhitespace();
+		return key;
+	}
+
+	// Skip whatever the callback left of the child value.
+	private void finish(size_t child, C opener, size_t arrays0, size_t objects0)
+	{
+		if (live == child)
+		{
+			live = broken;
+			View.skipValue(parser, true);
+			return;
+		}
+		if (live == broken)
+			assert(false, "JSON reader used after a reading error");
+		live = broken;
+		if (arrays != arrays0 || objects != objects0)
+		{
+			View.skipContainer(parser, opener, arrays - arrays0, objects - objects0);
+			arrays = arrays0;
+			objects = objects0;
+		}
+	}
+
+	private bool separator(C closing)
+	{
+		parser.skipWhitespace();
+		auto c = parser.next();
+		if (c == closing)
+			return true;
+		enforce(c == ',', "Expected JSON container separator");
+		parser.skipWhitespace();
+		return false;
+	}
+}
+
+///
+debug(ae_unittest) unittest
+{
+	alias Reader = JsonSliceReader!(immutable char);
+
+	struct Event
+	{
+		string type;
+		bool pending;
+		JsonSlice!(immutable char) input;
+		string ownerId;
+	}
+
+	static void readOwner(ref Reader.Value owner, ref Event e)
+	{
+		foreach (key, value; owner)
+			if (key.get!string == "id")
+				e.ownerId = value.get!string;
+	}
+
+	static Event readEnvelope(string raw)
+	{
+		Event e;
+		auto reader = Reader(raw);
+		foreach (key, outer; reader.root)
+			if (key.get!string == "event")
+				foreach (key2, value; outer)
+					switch (key2.get!string)
+					{
+						case "type": e.type = value.get!string; break;
+						case "pending": e.pending = value.get!bool; break;
+						case "input": e.input = value.slice; break; // Keep for later.
+						case "owner": readOwner(value, e); break;
+						default: break; // Unread members are skipped.
+					}
+		return e;
+	}
+
+	auto e = readEnvelope(`{"seq":1,"event":{"type":"t","input":{"a":[1]},"owner":{"kind":"k","id":"7"},"pending":true}}`);
+	assert(e.type == "t" && e.pending && e.ownerId == "7" && e.input.raw == `{"a":[1]}`);
 }
 
 debug(ae_unittest) unittest
@@ -967,32 +1280,41 @@ debug(ae_unittest) unittest
 }
 
 version (unittest) debug (ae_unittest)
-private string walkJsonSliceTestInput(C)(JsonSlice!C v)
+private string walkJsonSliceTestValue(bool includeRawLength = false, V)(auto ref V v)
 {
 	import std.conv : text, to;
 
+	string result;
 	final switch (v.type)
 	{
 		case JsonKind.missing: return "missing";
 		case JsonKind.null_: return v.raw.to!string;
 		case JsonKind.boolean: return text(v.get!bool);
 		case JsonKind.number: return text(v.get!double);
-		case JsonKind.string: return text("string:", v.get!(immutable(C)[]).to!string);
+		case JsonKind.string: return text("string:", v.get!string);
 		case JsonKind.array:
-		{
-			string result = "[";
+			result = "[";
 			foreach (value; v)
-				result ~= walkJsonSliceTestInput(value) ~ ";";
-			return result ~ "]" ~ text(v.raw.length);
-		}
+				result ~= walkJsonSliceTestValue!includeRawLength(value) ~ ";";
+			result ~= "]";
+			break;
 		case JsonKind.object:
-		{
-			string result = "{";
+			result = "{";
 			foreach (key, value; v)
-				result ~= key.get!(immutable(C)[]).to!string ~ "=" ~ walkJsonSliceTestInput(value) ~ ";";
-			return result ~ "}" ~ text(v.raw.length);
-		}
+				result ~= key.get!string ~ "=" ~ walkJsonSliceTestValue!includeRawLength(value) ~ ";";
+			result ~= "}";
+			break;
 	}
+	static if (includeRawLength)
+		result ~= text(v.raw.length);
+	return result;
+}
+
+version (unittest) debug (ae_unittest)
+private string walkJsonSliceReaderTestInput(C)(C[] input)
+{
+	auto reader = JsonSliceReader!C(input);
+	return walkJsonSliceTestValue(reader.root);
 }
 
 debug(ae_unittest) unittest
@@ -1025,7 +1347,7 @@ debug(ae_unittest) unittest
 			{
 				case 0: return text(v.type);
 				case 1: return v.type == JsonKind.missing ? "missing" : v.raw.to!string;
-				case 2: return walkJsonSliceTestInput(v);
+				case 2: return walkJsonSliceTestValue!true(v);
 				default: assert(0);
 			}
 		}
@@ -1048,10 +1370,15 @@ debug(ae_unittest) unittest
 						catch (Exception) {}
 					}
 				}
+			assert(walkJsonSliceReaderTestInput(full) == walkJsonSliceTestValue(root));
+			checkJsonSliceReaderPartialWalks(full);
+
 			foreach (end; 0 .. full.length)
 			{
 				assertThrown!Exception(J(full[0 .. end]).raw);
-				assertThrown!Exception(walkJsonSliceTestInput(J(full[0 .. end])));
+				assertThrown!Exception(walkJsonSliceTestValue!true(J(full[0 .. end])));
+				assertThrown!Exception(walkJsonSliceTestValue(J(full[0 .. end])));
+				assertThrown!Exception(walkJsonSliceReaderTestInput(full[0 .. end]));
 			}
 		}
 	}}
@@ -1089,13 +1416,19 @@ debug(ae_unittest) unittest
 					valid = true;
 				}
 				catch (Exception) {}
+				string expected, actual;
+				Exception sliceError, readerError;
 				try
-					walkJsonSliceTestInput(JsonSlice!(immutable W)(input));
-				catch (Throwable e)
-				{
-					assert(cast(Exception) e !is null);
-					assert(!valid, text("Valid mutation rejected at ", i, " with code unit ", cast(int) unit, ": ", e.msg));
-				}
+					expected = walkJsonSliceTestValue(JsonSlice!(immutable W)(input));
+				catch (Exception e)
+					sliceError = e;
+				try
+					actual = walkJsonSliceReaderTestInput(input);
+				catch (Exception e)
+					readerError = e;
+				assert((sliceError is null) == (readerError is null) && expected == actual,
+					text("Mutation at ", i, " with code unit ", cast(int) unit, ": ", input));
+				assert(!valid || readerError is null, text("Valid mutation rejected: ", input));
 			}
 	}}
 }
@@ -1121,6 +1454,45 @@ debug(ae_unittest) unittest
 	assert(a.get!int == 0 && o.get!int == 0);
 	assertThrown!Exception(validateJsonSliceTestInput(array));
 	assertThrown!Exception(validateJsonSliceTestInput(object));
+
+	alias R = JsonSliceReader!(immutable char);
+	foreach (deep; [array, object])
+		foreach (partial; [false, true])
+		{
+			auto reader = R(`{"a":` ~ deep ~ `,"b":1}`);
+			bool readSibling;
+			foreach (key, value; reader.root)
+				if (key.get!string == "b")
+					readSibling = value.get!int == 1;
+				else if (partial)
+				{
+					size_t visited;
+					static void descend(ref R.Value value, ref size_t visited, uint remaining)
+					{
+						if (value.type == JsonKind.array)
+						{
+							foreach (child; value)
+							{
+								visited++;
+								if (remaining > 1)
+									descend(child, visited, remaining - 1);
+								break;
+							}
+						}
+						else
+							foreach (key, child; value)
+							{
+								visited++;
+								if (remaining > 1)
+									descend(child, visited, remaining - 1);
+								break;
+							}
+					}
+					descend(value, visited, 3);
+					assert(visited == 3);
+				}
+			assert(readSibling);
+		}
 }
 
 debug(ae_unittest) unittest
@@ -1139,6 +1511,25 @@ debug(ae_unittest) unittest
 			assert(value.get!string == "😀");
 			assert(view["n".to!S].get!int == 1);
 			assert(view["b".to!S].get!bool);
+
+			auto reader = JsonSliceReader!C(input);
+			size_t seen;
+			foreach (key, child; reader.root)
+			{
+				switch (key.get!string)
+				{
+					case "a":
+						assert(equal(key.chars, "a".to!S));
+						assert(equal(child.slice.chars, "😀".to!S));
+						assert(child.get!string == "😀");
+						break;
+					case "n": assert(child.get!int == 1); break;
+					case "b": assert(child.get!bool); break;
+					default: assert(false);
+				}
+				seen++;
+			}
+			assert(seen == 3);
 		}}
 }
 
@@ -1152,4 +1543,476 @@ debug(ae_unittest) unittest
 		auto text = JsonSlice!char(`""`.dup).get!string;
 		return text !is null && text.length == 0;
 	}());
+}
+
+version (unittest) debug (ae_unittest)
+private void checkJsonSliceReaderPartialWalks(C)(C[] input)
+{
+	alias J = JsonSlice!C;
+	alias R = JsonSliceReader!C;
+
+	static J[] children(J container)
+	{
+		J[] result;
+		if (container.type == JsonKind.object)
+			foreach (key, child; container)
+				result ~= child;
+		else
+			foreach (child; container)
+				result ~= child;
+		return result;
+	}
+
+	auto expected = children(J(input));
+	foreach (target, member; expected)
+	{
+		if (member.type != JsonKind.object && member.type != JsonKind.array)
+			continue;
+
+		auto firstLevel = children(member);
+		foreach (stop; 0 .. firstLevel.length)
+			foreach (consumeScalar; [false, true])
+			{
+				auto reader = R(input);
+				size_t index, visited;
+
+				void checkMember(ref R.Value value)
+				{
+					auto current = index++;
+					if (current == target)
+					{
+						bool stopAfter(ref R.Value child)
+						{
+							auto currentChild = visited++;
+							auto kind = child.type;
+							assert(kind == firstLevel[currentChild].type);
+							if (currentChild != stop)
+								return false;
+							if (consumeScalar && kind != JsonKind.object && kind != JsonKind.array)
+								assert(walkJsonSliceTestValue(child) == walkJsonSliceTestValue(firstLevel[currentChild]));
+							return true;
+						}
+						if (value.type == JsonKind.object)
+						{
+							foreach (key, child; value)
+								if (stopAfter(child))
+									break;
+						}
+						else
+							foreach (child; value)
+								if (stopAfter(child))
+									break;
+					}
+					else if (current > target)
+						assert(walkJsonSliceTestValue(value) == walkJsonSliceTestValue(expected[current]));
+				}
+
+				if (J(input).type == JsonKind.object)
+				{
+					foreach (key, value; reader.root)
+						checkMember(value);
+				}
+				else
+					foreach (value; reader.root)
+						checkMember(value);
+
+				assert(visited == stop + 1);
+				assert(index == expected.length);
+			}
+	}
+}
+
+debug(ae_unittest) unittest
+{
+	alias R = JsonSliceReader!(immutable char);
+	auto reader = R(`{"walk":{"number":4,"opaque":{"x":[1,2]}},"skip":[[0]],"object":{},"array":[],"last":7}`);
+	size_t seen;
+	foreach (key, value; reader.root)
+	{
+		seen++;
+		switch (key.get!string)
+		{
+			case "walk":
+				size_t fields;
+				foreach (name, child; value)
+				{
+					fields++;
+					if (name.get!string == "number")
+						assert(child.get!int == 4);
+					else
+						assert(child.raw == `{"x":[1,2]}`);
+				}
+				assert(fields == 2);
+				break;
+			case "skip": break;
+			case "object":
+				foreach (name, child; value)
+					assert(false);
+				break;
+			case "array":
+				foreach (child; value)
+					assert(false);
+				break;
+			case "last": assert(value.get!int == 7); break;
+			default: assert(false);
+		}
+	}
+	assert(seen == 5);
+}
+
+debug(ae_unittest) unittest
+{
+	alias R = JsonSliceReader!(immutable char);
+
+	static int firstValue(string input)
+	{
+		auto reader = R(input);
+		foreach (key, value; reader.root)
+			return value.get!int;
+		assert(false);
+	}
+	assert(firstValue(`{"a":1,"b":[`) == 1);
+
+	auto reader = R(`{"a":{"b":[1,"unfinished`);
+	size_t visited;
+	outer:
+	foreach (key, value; reader.root)
+		foreach (name, nested; value)
+			foreach (element; nested)
+			{
+				assert(element.get!int == 1);
+				visited++;
+				break outer;
+			}
+	assert(visited == 1);
+}
+
+debug(ae_unittest) unittest
+{
+	alias J = JsonSlice!(immutable char);
+	alias R = JsonSliceReader!(immutable char);
+	enum input = `{"object":{"x":1},"array":[true],"string":"s","number":42,"last":9}`;
+	auto expected = J(input);
+	J object, array, str, number;
+	bool readLast;
+	{
+		auto reader = R(input);
+		foreach (key, value; reader.root)
+			switch (key.get!string)
+			{
+				case "object": object = value.slice; break;
+				case "array": array = value.slice; break;
+				case "string":
+					str = value.slice;
+					assert(value.get!string == "s");
+					break;
+				case "number": number = value.slice; break;
+				case "last": readLast = value.get!int == 9; break;
+				default: assert(false);
+			}
+	}
+	assert(readLast);
+	assert(object.raw == expected["object"].raw && object["x"].get!int == expected["object"]["x"].get!int);
+	assert(array.raw == expected["array"].raw && array[0].get!bool == expected["array"][0].get!bool);
+	assert(str.raw == expected["string"].raw && str.get!string == expected["string"].get!string);
+	assert(number.raw == expected["number"].raw && number.get!int == expected["number"].get!int);
+}
+
+debug(ae_unittest) unittest
+{
+	import std.algorithm : equal;
+	import std.conv : to;
+	import std.exception : assertThrown;
+	import std.meta : AliasSeq;
+
+	foreach (W; AliasSeq!(char, wchar, dchar))
+	{{
+		alias S = immutable(W)[];
+		alias R = JsonSliceReader!(immutable W);
+		auto input = `{"plain":0,"\u0061":1,"x\"y":2,"\uD83D\uDE00":3,"\u00e9":4,"":5}`.to!S;
+		auto spellings = [`"plain"`, `"\u0061"`, `"x\"y"`, `"\uD83D\uDE00"`, `"\u00e9"`, `""`];
+		auto names = ["plain", "a", "x\"y", "😀", "é", ""];
+		auto reader = R(input);
+		size_t seen;
+		foreach (key, value; reader.root)
+		{
+			auto name = key.get!S;
+			assert(key.raw == spellings[seen].to!S);
+			assert(name == names[seen].to!S && equal(key.chars, name));
+			if (seen == 0)
+				assert(name.ptr is input.ptr + 2);
+			if (name.length == 0)
+				assert(key.get!string !is null);
+			assert(value.get!int == seen);
+			seen++;
+		}
+		assert(seen == names.length);
+
+		foreach (spelling; [`"\q"`, `"\uD800"`, `"\uDC00"`])
+		{
+			auto bad = R(("{" ~ spelling ~ ":1}").to!S);
+			size_t unread;
+			foreach (key, value; bad.root)
+				unread++;
+			assert(unread == 1);
+
+			auto decoded = R(("{" ~ spelling ~ ":1}").to!S);
+			assertThrown!Exception({
+				foreach (key, value; decoded.root)
+					key.get!S;
+			}());
+		}
+		auto truncated = R(`{"unfinished`.to!S);
+		assertThrown!Exception({ foreach (key, value; truncated.root) assert(false); }());
+
+		// A control character in an unescaped key is accepted only by the reader.
+		auto control = "{\"a\x01\":1}".to!S;
+		assertThrown!Exception(walkJsonSliceTestValue(JsonSlice!(immutable W)(control)));
+		assert(walkJsonSliceReaderTestInput(control) == "{a\x01=1;}");
+		auto badKey = R(control);
+		foreach (key, value; badKey.root)
+			assertThrown!Exception({
+				auto chars = key.chars;
+				while (!chars.empty)
+					chars.popFront();
+			}());
+	}}
+}
+
+debug(ae_unittest) unittest
+{
+	import std.exception : assertThrown, collectException;
+
+	alias R = JsonSliceReader!(immutable char);
+	foreach (doc; [`{"a":1,"b" 2}`, `{"a":1,}`, `{"a":1]`, "[1 2]", "[01]", "[tru]", `["x`, `{"a":"x"y}`])
+		assertThrown!Exception(walkJsonSliceReaderTestInput(doc), doc);
+
+	enum crossed = "[[[{]}],1]";
+	foreach (stopEarly; [false, true])
+	{
+		auto reader = R(crossed);
+		auto error = collectException({
+			foreach (value; reader.root)
+				foreach (child; value)
+					foreach (nested; child)
+						if (stopEarly)
+							break;
+		}());
+		assert(error !is null);
+		assert(error.msg == (stopEarly ? "Mismatched outer JSON bracket" : "Mismatched JSON bracket"), error.msg);
+	}
+
+	foreach (walkFirst; [false, true])
+	{
+		auto doc = walkFirst ? "[[[[{]}]],1]" : crossed;
+		auto reader = R(doc);
+		size_t seen;
+		foreach (value; reader.root)
+		{
+			if (seen++ == 0)
+			{
+				if (walkFirst)
+					foreach (child; value)
+						break;
+			}
+			else
+				assert(value.get!int == JsonSlice!(immutable char)(doc)[1].get!int);
+		}
+		assert(seen == 2);
+	}
+}
+
+version (assert) debug(ae_unittest) unittest
+{
+	import core.exception : AssertError;
+	import std.exception : assertThrown;
+
+	alias R = JsonSliceReader!(immutable char);
+	auto reader = R(`{"a":[1],"b":[2],"c":3,"d":4}`);
+	foreach (key, value; reader.root)
+		switch (key.get!string)
+		{
+			case "a":
+				foreach (child; value)
+					assertThrown!AssertError(value.type);
+				assertThrown!AssertError(value.type);
+				break;
+			case "b":
+				foreach (child; value)
+					break;
+				assertThrown!AssertError(value.type);
+				break;
+			case "c":
+				assert(value.get!int == 3);
+				assertThrown!AssertError(value.get!int);
+				break;
+			case "d":
+				assert(value.raw == "4");
+				assertThrown!AssertError(value.type);
+				break;
+			default: assert(false);
+		}
+	assertThrown!AssertError(reader.root.type);
+	assertThrown!AssertError(R.Value.init.type);
+
+	auto malformed = R(`{"a":[01],"c":1}`);
+	assertThrown!AssertError({
+		foreach (key, value; malformed.root)
+			assertThrown!Exception({ foreach (child; value) child.get!int; }());
+	}());
+}
+
+debug(ae_unittest) unittest
+{
+	import std.conv : ConvException;
+	import std.exception : assertThrown;
+
+	alias R = JsonSliceReader!(immutable char);
+	auto reader = R(`{"string":"s","overflow":300,"last":7}`);
+	bool readLast;
+	foreach (key, value; reader.root)
+		switch (key.get!string)
+		{
+			case "string":
+				assertThrown!Exception(value.get!int);
+				assertThrown!Exception({ foreach (child; value) assert(false); }());
+				assert(value.get!string == "s");
+				break;
+			case "overflow":
+				assertThrown!ConvException(value.get!ubyte);
+				version (assert)
+				{
+					import core.exception : AssertError;
+					assertThrown!AssertError(value.type);
+				}
+				break;
+			case "last": readLast = value.get!int == 7; break;
+			default: assert(false);
+		}
+	assert(readLast);
+}
+
+debug(ae_unittest) unittest
+{
+	import std.meta : AliasSeq;
+
+	enum Character : char { a = 'a' }
+	enum Number : int { one = 1 }
+	static foreach (W; AliasSeq!(char, wchar, dchar))
+		static foreach (C; AliasSeq!(W, const W, immutable W, shared W, shared const W,
+			inout W, inout const W, shared inout W))
+			static assert(__traits(compiles, JsonSliceReader!C.init) == __traits(compiles, JsonSlice!C.init));
+	static assert(!__traits(compiles, JsonSliceReader!Character.init));
+
+	alias R = JsonSliceReader!(immutable char);
+	struct Holder { R.Value value; }
+	R.Value value;
+	R.Key key;
+	Holder holder;
+	static assert(!__traits(compiles, { auto copy = value; }));
+	static assert(!__traits(compiles, holder.value = value));
+	static assert(!__traits(compiles, value == value));
+	static assert(!__traits(compiles, key == key));
+	static foreach (T; AliasSeq!(bool, int, double))
+	{
+		static assert(__traits(compiles, value.get!T()));
+		static assert(!__traits(compiles, key.get!T()));
+	}
+	static foreach (T; AliasSeq!(char[], const(char)[], string, wstring, dstring))
+	{
+		static assert(__traits(compiles, value.get!T()));
+		static assert(__traits(compiles, key.get!T()));
+	}
+	static foreach (T; AliasSeq!(char, Character, Number))
+	{
+		static assert(!__traits(compiles, value.get!T()));
+		static assert(!__traits(compiles, key.get!T()));
+	}
+
+	alias Shared = JsonSliceReader!(shared char);
+	static foreach (Handle; AliasSeq!(Shared.Key, Shared.Value))
+	{
+		static assert(__traits(compiles, Handle.init.get!string()));
+		static assert(__traits(compiles, Handle.init.get!(const(char)[])()));
+		static assert(!__traits(compiles, Handle.init.get!(char[])()));
+	}
+}
+
+debug(ae_unittest) unittest
+{
+	import std.meta : AliasSeq;
+
+	enum input = `{"plain":"text"}`;
+	foreach (C; AliasSeq!(immutable char, const char, char))
+	{{
+		static if (is(C == immutable char))
+			auto text = input;
+		else
+			C[] text = input.dup;
+		auto reader = JsonSliceReader!C(text);
+		foreach (key, value; reader.root)
+		{
+			assert(key.get!(C[]).ptr is text.ptr + 2);
+			assert(value.get!(C[]).ptr is text.ptr + 10);
+		}
+
+		static if (is(C == const char))
+		{
+			auto copyingReader = JsonSliceReader!C(text);
+			foreach (key, value; copyingReader.root)
+			{
+				auto name = key.get!string;
+				auto str = value.get!string;
+				assert(name == "plain" && name.ptr !is text.ptr + 2);
+				assert(str == "text" && str.ptr !is text.ptr + 10);
+			}
+		}
+	}}
+}
+
+debug(ae_unittest) unittest
+{
+	import core.memory : GC;
+	import std.conv : to;
+	import std.meta : AliasSeq;
+
+	foreach (W; AliasSeq!(char, wchar, dchar))
+		foreach (C; AliasSeq!(W, const W, immutable W))
+		{{
+			alias S = C[];
+			alias R = JsonSliceReader!C;
+			auto input = `{"plain":"text","walk":[true],"skip":{"x":[0]},"last":false}`.to!S;
+			auto plain = "plain".to!S, str = "text".to!S;
+			auto before = GC.stats().allocatedInCurrentThread;
+			auto reader = R(input);
+			size_t seen;
+			foreach (key, value; reader.root)
+			{
+				switch (seen++)
+				{
+					case 0:
+						auto name = key.get!S;
+						auto stored = value.slice;
+						auto content = value.get!S;
+						assert(name == plain && name.ptr is input.ptr + 2);
+						assert(content == str && content.ptr is input.ptr + 10);
+						assert(stored.type == JsonKind.string);
+						break;
+					case 1:
+						size_t elements;
+						foreach (child; value)
+						{
+							assert(child.get!bool);
+							elements++;
+						}
+						assert(elements == 1);
+						break;
+					case 2: assert(value.slice.type == JsonKind.object); break;
+					case 3: assert(!value.get!bool); break;
+					default: assert(false);
+				}
+			}
+			assert(seen == 4);
+			assert(GC.stats().allocatedInCurrentThread == before);
+		}}
 }
