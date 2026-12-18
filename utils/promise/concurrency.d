@@ -65,6 +65,7 @@ if (!is(T == return))
 		if (resolutionThread is null)
 			mainThread.close();
 	});
+	scope(failure) if (resolutionThread is null) mainThread.close();
 	t.start();
 	return p;
 }
