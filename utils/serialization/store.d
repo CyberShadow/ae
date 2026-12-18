@@ -94,6 +94,10 @@ private struct StringProvenance
 /// A discriminated union type which can be used as both a serialization
 /// sink and source. Similar to `std.json.JSONValue`.
 ///
+/// Qualifier-compatible text may borrow its source backing storage. Keep that
+/// storage valid while the object or replay results use it. Borrowed keys
+/// must remain byte-stable while hashed.
+///
 /// Uses separate fields rather than a D `union` because the GC cannot
 /// reliably scan union members that hold pointers (string, arrays, AAs).
 struct SerializedObject(C = immutable(char))
@@ -604,7 +608,7 @@ debug(ae_unittest) unittest
 	assert(GC.addrOf(d.c.ptr) !is null);
 	assert(d.n == 42);
 	assert(d.c == "x");
-	assert(d.c.ptr != storedCharacter.ptr);
+	assert(d.c.ptr is storedCharacter.ptr);
 }
 
 debug(ae_unittest) unittest
@@ -799,6 +803,22 @@ debug(ae_unittest) unittest
 	SerializedObject!(const(ubyte)) bytes;
 	assertThrown!ConvException(bytes.opAssign(string.init));
 	assertThrown!ConvException(bytes.opAssign([string.init: "[]"]));
+}
+
+debug(ae_unittest) unittest
+{
+	import core.memory : GC;
+	import ae.utils.serialization.json : jsonParse;
+
+	const(char)[] objectInput = `{"key":"value","number":42}`.dup;
+	alias SO = SerializedObject!(const(char));
+	auto tree = jsonParse!SO(objectInput);
+	auto block = GC.addrOf(objectInput.ptr);
+	assert(GC.addrOf(tree._object.aa.keys[0].ptr) is block);
+	assert(tree._object["key"]._string == "value");
+	assert(GC.addrOf(tree._object["key"]._string.ptr) is block);
+	assert(tree._object["number"]._numeric == "42");
+	assert(GC.addrOf(tree._object["number"]._numeric.ptr) is block);
 }
 
 debug(ae_unittest) unittest

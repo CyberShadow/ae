@@ -74,8 +74,9 @@ private string normalizeJsonId(ref SO id)
 /// due to a protocol error), all requests still awaiting a response are
 /// rejected.
 ///
-/// Received messages are parsed through a const view so retained text is copied.
-/// The request and response `.source` fields preserve the raw message text.
+/// Received messages are parsed from a const view into an immutable
+/// SerializedObject, so retained strings are copied. The request and response
+/// `.source` fields retain the fresh per-message allocation.
 ///
 /// The codec takes over the connection's `handleReadData` and
 /// `handleDisconnect`. Owners that wish to be notified of disconnections

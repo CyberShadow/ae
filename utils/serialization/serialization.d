@@ -289,8 +289,7 @@ package T retainText(T, S)(S text) if (isProtocolText!S)
 {
 	import ae.utils.array : mapNull;
 	auto view = text[];
-	static if ((isDynamicArray!S && is(typeof(view) : T) && !is(typeof(view[0]) == immutable))
-		|| (!isDynamicArray!S && ((isDynamicArray!T && is(typeof(view) : T)) || isAggregate!T)))
+	static if (!isDynamicArray!S && ((isDynamicArray!T && is(typeof(view) : T)) || isAggregate!T))
 	{
 		static if (is(typeof(view[0]) == immutable))
 			view = view.mapNull!(s => s.idup);
@@ -305,8 +304,8 @@ package T retainText(T, S)(S text) if (isProtocolText!S)
 
 /// True if V is a numeric protocol value.
 /// Required: `.text` is character text in a slice, static array or InlineText.
-/// Slice text is valid during `handle`. Copy non-immutable slices to retain
-/// them beyond the call. Scratch text can be passed by value.
+/// Slice text stays valid as long as the source backing storage does.
+/// Sources must carry scratch text by value in a static array or InlineText.
 /// Optional: integral or floating-point `.value` holding the native number.
 template isProtocolNumeric(V)
 {
@@ -1035,6 +1034,8 @@ private struct MapKeySink(Sink)
 /// destinations, and string events fill strings, characters and enums.
 /// At runtime, string events preserve the nullness of their text: present
 /// empty text yields a non-null empty string.
+/// Qualifier-compatible backing text may be retained by reference. Keep it
+/// valid while results use it, and keep borrowed associative-array keys stable.
 /// Aggregates with a text constructor accept numeric and string events.
 /// Floating-point destinations also accept string spellings of non-finite
 /// values. Untyped string events also fill numeric and bool destinations.

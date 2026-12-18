@@ -49,9 +49,9 @@ alias JSONRequired = Required;
 alias JSONPartial = IgnoreUnknown;
 
 /// Raw JSON whose character type determines whether re-parsing may retain slices.
-/// Immutable input may be aliased when the destination permits it; retained
-/// mutable or const input is copied. Use `const(char)[]` at ingress and
-/// `JSONFragmentOf!(const char)` fields to also copy text retained on re-parsing.
+/// A const fragment borrows its parse input. An immutable fragment copies
+/// non-immutable input. Keep borrowed input valid while using the fragment
+/// or any slices retained when re-parsing it.
 struct JSONFragmentOf(C)
 {
 	C[] json; ///
@@ -87,8 +87,8 @@ alias JSONFragment = JSONFragmentOf!(immutable(char));
 /// Type for a field that collects unknown fields during deserialization.
 /// During deserialization, any JSON key not matching another struct field is stored here.
 /// During serialization, each entry in the map is emitted as a top-level key-value pair.
-/// Values follow the retention rules of `JSONFragmentOf!C`. Use
-/// `JSONExtrasOf!(const char)` to copy text retained on re-parsing.
+/// Values follow the retention rules of `JSONFragmentOf!C`. Const extras
+/// borrow the parse input. Immutable extras copy non-immutable input.
 struct JSONExtrasOf(C)
 {
 	JSONFragmentOf!C[string] _data;
@@ -2236,8 +2236,8 @@ debug(ae_unittest) unittest
 		assert(constFragment == immutableFragment);
 		assert(mutableFragment == immutableFragment);
 		assert((GC.addrOf(immutableFragment.json.ptr) is inputBlock) == !is(C == char));
-		assert(GC.addrOf(constFragment.json.ptr) !is inputBlock);
-		assert(GC.addrOf(mutableFragment.json.ptr) !is GC.addrOf(mutableInput.ptr));
+		assert((GC.addrOf(constFragment.json.ptr) is inputBlock) == is(C == const(char)));
+		assert((GC.addrOf(mutableFragment.json.ptr) is GC.addrOf(mutableInput.ptr)) == !is(C == immutable(char)));
 	}
 }
 
@@ -2295,7 +2295,7 @@ debug(ae_unittest) unittest
 	assert(fragment.json == `"hello"`);
 	assert(GC.addrOf(parsed.extras.keys[0].ptr) !is inputBlock);
 	auto fragmentBlock = GC.addrOf(fragment.json.ptr);
-	assert(fragmentBlock !is null && fragmentBlock !is inputBlock);
+	assert(fragmentBlock is inputBlock);
 
 	auto value = jsonParse!string(fragment.json);
 	assert(value == "hello");
@@ -3012,5 +3012,34 @@ debug(ae_unittest) unittest
 	assert(parsed.immutableText == "first" && parsed.constText == "second");
 	assert(input[18 .. 23] == "first" && input[38 .. 44] == "second");
 	assert(parsed.immutableText.ptr !is input[18 .. $].ptr);
-	assert(parsed.constText.ptr !is input[38 .. $].ptr);
+	assert(parsed.constText.ptr is input[38 .. $].ptr);
+}
+
+debug(ae_unittest) unittest
+{
+	import core.memory : GC;
+
+	static struct Fields
+	{
+		char[] mutableText;
+		const(char)[] constText;
+		string immutableText;
+	}
+	auto input = `{"mutableText":"same","constText":"borrow","immutableText":"copy"}`.dup;
+	auto parsed = jsonParse!Fields(input);
+	assert(parsed.mutableText == "same" && GC.addrOf(parsed.mutableText.ptr) is GC.addrOf(input.ptr));
+	assert(parsed.constText == "borrow" && GC.addrOf(parsed.constText.ptr) is GC.addrOf(input.ptr));
+	assert(parsed.immutableText == "copy");
+	auto immutableBlock = GC.addrOf(parsed.immutableText.ptr);
+	assert(immutableBlock !is null && immutableBlock !is GC.addrOf(input.ptr));
+
+	const(char)[] escaped = `"hello\nworld"`.dup;
+	auto decoded = jsonParse!(const(char)[])(escaped);
+	assert(decoded == "hello\nworld");
+	auto decodedBlock = GC.addrOf(decoded.ptr);
+	assert(decodedBlock !is null && decodedBlock !is GC.addrOf(escaped.ptr));
+
+	const(char)[] empty = `""`.dup;
+	assert(jsonParse!(const(char)[])(empty) !is null);
+	assert(jsonParse!(const(char)[])("null".dup) is null);
 }
