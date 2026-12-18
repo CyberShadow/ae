@@ -543,10 +543,8 @@ private struct BsonDocSink
 				string name;
 				void handle(VV)(VV vv)
 				{
-					static if (isProtocolString!VV)
-						name = to!string(vv.text);
-					else static if (isProtocolNumeric!VV)
-						name = to!string(vv.text);
+					static if (isProtocolString!VV || isProtocolNumeric!VV)
+						name = retainText!string(vv.text);
 					else
 						static assert(false, "NameCapture: unsupported key type " ~ VV.stringof);
 				}
@@ -605,7 +603,7 @@ private struct BsonValueCapture
 		}
 		else static if (isProtocolNumeric!V)
 		{
-			auto text = to!string(v.text);
+			auto text = to!string(v.text[]);
 			// Try integer first
 			try
 			{
@@ -641,7 +639,7 @@ private struct BsonValueCapture
 		else static if (isProtocolString!V)
 		{
 			typeTag = BsonType.string_;
-			data = writeBsonString(to!string(v.text));
+			data = writeBsonString(to!string(v.text[]));
 		}
 		else static if (isProtocolArray!V)
 		{

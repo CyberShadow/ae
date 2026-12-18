@@ -366,9 +366,13 @@ struct XmlWriter(Output)
 		else static if (isProtocolBoolean!V)
 			output.put(v.value ? "true" : "false");
 		else static if (isProtocolNumeric!V)
-			output.put(v.text);
+		{
+			output.put(v.text[]);
+		}
 		else static if (isProtocolString!V)
-			escapeXml(v.text);
+		{
+			escapeXml(v.text[]);
+		}
 		else static if (isProtocolArray!V)
 		{
 			XmlArraySink!(typeof(this)) as = {writer: &this};
@@ -482,9 +486,13 @@ private struct XmlAttrValueWriter(Writer)
 			isProtocolNumeric, isProtocolString;
 
 		static if (isProtocolString!V)
-			writer.escapeXml(v.text);
+		{
+			writer.escapeXml(v.text[]);
+		}
 		else static if (isProtocolNumeric!V)
-			writer.output.put(v.text);
+		{
+			writer.output.put(v.text[]);
+		}
 		else static if (isProtocolBoolean!V)
 			writer.output.put(v.value ? "true" : "false");
 		else static if (isProtocolNull!V)

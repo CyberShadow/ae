@@ -45,9 +45,13 @@ struct DlangWriter(Output)
 		else static if (isProtocolBoolean!V)
 			output.put(v.value ? "true" : "false");
 		else static if (isProtocolNumeric!V)
-			output.put(v.text);
+		{
+			output.put(v.text[]);
+		}
 		else static if (isProtocolString!V)
-			writeString(v.text);
+		{
+			writeString(v.text[]);
+		}
 		else static if (isProtocolArray!V)
 		{
 			output.put('[');

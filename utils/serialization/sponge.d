@@ -74,12 +74,12 @@ struct SerializationSponge
 		else static if (isProtocolNumeric!V)
 		{
 			buffer ~= Op.numeric;
-			putString(to!string(v.text));
+			putString(to!string(v.text[]));
 		}
 		else static if (isProtocolString!V)
 		{
 			buffer ~= stringIsUntyped!V ? Op.untypedString : Op.string_;
-			putString(to!string(v.text));
+			putString(to!string(v.text[]));
 		}
 		else static if (isProtocolArray!V)
 		{

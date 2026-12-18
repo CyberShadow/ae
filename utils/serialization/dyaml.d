@@ -157,7 +157,8 @@ struct YamlWriter
 			result = Node(v.value);
 		else static if (isProtocolNumeric!V)
 		{
-			auto text = v.text;
+			auto storage = v.text;
+			auto text = storage[];
 			// Try integer first, then floating point, fall back to string
 			try
 			{
@@ -173,10 +174,10 @@ struct YamlWriter
 			}
 			catch (ConvException) {}
 
-			result = Node(text.to!string);
+			result = Node(retainText!string(storage));
 		}
 		else static if (isProtocolString!V)
-			result = Node(v.text.to!string);
+			result = Node(retainText!string(v.text));
 		else static if (isProtocolArray!V)
 		{
 			ArraySink as;
@@ -224,10 +225,8 @@ private struct ObjectSink
 				{
 					import ae.utils.serialization.serialization : isProtocolString,
 						isProtocolNumeric, isProtocolNull, isProtocolBoolean;
-					static if (isProtocolString!VV)
-						name = vv.text.to!string;
-					else static if (isProtocolNumeric!VV)
-						name = vv.text.to!string;
+					static if (isProtocolString!VV || isProtocolNumeric!VV)
+						name = retainText!string(vv.text);
 					else static if (isProtocolNull!VV)
 						name = "null";
 					else static if (isProtocolBoolean!VV)

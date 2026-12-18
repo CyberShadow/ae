@@ -55,6 +55,9 @@ private struct FlatEvent
 /// Converts flat events into the reader/callback protocol.
 /// Buffer flat events for composites, then replay them as
 /// reader callbacks when the composite closes.
+///
+/// Flat callbacks may supply scratch slices. Root scalars copy their text
+/// before entering the callback protocol and preserve its element qualifier.
 struct FlatToCallbackAdapter(CallbackSink)
 {
 	CallbackSink sink;
@@ -73,9 +76,13 @@ struct FlatToCallbackAdapter(CallbackSink)
 		else static if (isProtocolBoolean!V)
 			handleBoolean(v.value);
 		else static if (isProtocolNumeric!V)
-			handleNumeric(v.text);
+		{
+			handleNumeric(v.text[]);
+		}
 		else static if (isProtocolString!V)
-			handleString(v.text);
+		{
+			handleString(v.text[]);
+		}
 		else static if (isProtocolArray!V)
 		{
 			// For callback protocol sources pushing Array/Map, replay through flat adapter
@@ -120,7 +127,7 @@ struct FlatToCallbackAdapter(CallbackSink)
 		}
 	}
 
-	/// Flat API: buffer or forward scalars.
+	/// Flat API: text slices need only remain valid during the call.
 	void handleNull()
 	{
 		import ae.utils.serialization.serialization : Null;
@@ -145,7 +152,7 @@ struct FlatToCallbackAdapter(CallbackSink)
 		if (compositeDepth > 0)
 			bufferStack[$ - 1] ~= FlatEvent(FlatEventType.numeric, v.idup);
 		else
-			sink.handle(Numeric!(typeof(v))(v));
+			sink.handle(Numeric!(typeof(v))(snapshotRootText(v)));
 	}
 
 	void handleString(CC)(CC[] v)
@@ -154,7 +161,15 @@ struct FlatToCallbackAdapter(CallbackSink)
 		if (compositeDepth > 0)
 			bufferStack[$ - 1] ~= FlatEvent(FlatEventType.string_, v.mapNull!(s => s.idup));
 		else
-			sink.handle(String!(typeof(v))(v));
+			sink.handle(String!(typeof(v))(snapshotRootText(v)));
+	}
+
+	private static CC[] snapshotRootText(CC)(CC[] v)
+	{
+		static if (is(CC == immutable))
+			return v.mapNull!(s => s.idup);
+		else
+			return v.mapNull!(s => s.dup);
 	}
 
 	void startArray()
@@ -247,9 +262,13 @@ struct CallbackToFlatAdapter(FlatSink)
 		else static if (isProtocolBoolean!V)
 			sink.handleBoolean(v.value);
 		else static if (isProtocolNumeric!V)
-			sink.handleNumeric(v.text);
+		{
+			sink.handleNumeric(v.text[]);
+		}
 		else static if (isProtocolString!V)
-			sink.handleString(v.text);
+		{
+			sink.handleString(v.text[]);
+		}
 		else static if (isProtocolArray!V)
 		{
 			sink.startArray();
@@ -287,13 +306,17 @@ struct CallbackToFlatAdapter(FlatSink)
 						import ae.utils.serialization.serialization : isProtocolString,
 							isProtocolNull, isProtocolBoolean, isProtocolNumeric;
 						static if (isProtocolString!VV)
-							sink.key(vv.text);
+						{
+							sink.key(vv.text[]);
+						}
 						else static if (isProtocolNull!VV)
 							sink.key("null");
 						else static if (isProtocolBoolean!VV)
 							sink.key(vv.value ? "true" : "false");
 						else static if (isProtocolNumeric!VV)
-							sink.key(vv.text);
+						{
+							sink.key(vv.text[]);
+						}
 						else
 							static assert(false, "NameSink: unsupported key type " ~ VV.stringof);
 					}
@@ -470,6 +493,78 @@ private struct FlatValueReplayReader
 // Unit Tests
 // ===========================================================================
 
+
+debug(ae_unittest) unittest
+{
+	import core.memory : GC;
+	import ae.utils.serialization.serialization : isProtocolNumeric;
+
+	static struct Sink
+	{
+		const(char)[] number, text;
+
+		void handle(V)(V v)
+		{
+			static if (isProtocolNumeric!V)
+				number = v.text;
+			else
+				text = v.text;
+		}
+	}
+
+	Sink sink;
+	auto adapter = FlatToCallbackAdapter!(Sink*)(&sink);
+	{
+		immutable(char)[2] number = "42";
+		immutable(char)[2] text = "ok";
+		adapter.handleNumeric(number[]);
+		adapter.handleString(text[]);
+	}
+	assert(sink.number == "42" && GC.addrOf(sink.number.ptr) !is null);
+	assert(sink.text == "ok" && GC.addrOf(sink.text.ptr) !is null);
+
+	const(char)[] input = "p";
+	auto empty = input[0 .. 0];
+	adapter.handleNumeric(empty);
+	adapter.handleString(empty);
+	assert(sink.number !is null && sink.number.length == 0);
+	assert(sink.text !is null && sink.text.length == 0);
+
+	adapter.handleNumeric((const(char)[]).init);
+	adapter.handleString((const(char)[]).init);
+	assert(sink.number is null && sink.text is null);
+}
+
+debug(ae_unittest) unittest
+{
+	import core.memory : GC;
+
+	static struct Select
+	{
+		const(char)[] text;
+		bool usedMutable;
+
+		this(char[] text) { this.text = text; usedMutable = true; }
+		this(const(char)[] text) { this.text = text; }
+		@disable this(string text);
+	}
+
+	Select number, text;
+	auto numeric = flatToCallback(deserializer(&number));
+	auto string_ = flatToCallback(deserializer(&text));
+	{
+		char[2] digits = "42";
+		const(char)[] input = digits[];
+		char[2] letters = "ok";
+		numeric.handleNumeric(input);
+		string_.handleString(letters[]);
+		digits[] = 'z';
+		letters[] = 'z';
+	}
+	assert(number.text == "42" && !number.usedMutable);
+	assert(text.text == "ok" && text.usedMutable);
+	assert(GC.addrOf(number.text.ptr) !is null && GC.addrOf(text.text.ptr) !is null);
+}
 
 // Flat-to-Callback: simple struct
 debug(ae_unittest) unittest

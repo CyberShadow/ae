@@ -425,7 +425,7 @@ struct MsgpackWriter
 		}
 		else static if (isProtocolNumeric!V)
 		{
-			auto text = to!string(v.text);
+			auto text = to!string(v.text[]);
 			// Try integer first
 			try
 			{
@@ -450,7 +450,7 @@ struct MsgpackWriter
 		}
 		else static if (isProtocolString!V)
 		{
-			return encodeStr(to!string(v.text));
+			return encodeStr(to!string(v.text[]));
 		}
 		else static if (isProtocolArray!V)
 		{

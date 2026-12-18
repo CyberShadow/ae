@@ -736,6 +736,7 @@ debug(ae_unittest) unittest
 {
 	import ae.utils.serialization.serialization : Field, Map, Numeric, String;
 
+	import core.memory : GC;
 	alias SO = SerializedObject!(const char);
 	char[2] digits = "42";
 	SO text, number, object;
@@ -743,6 +744,7 @@ debug(ae_unittest) unittest
 	number.handle(Numeric!(char[2])(digits));
 	assert(text._string == "42");
 	assert(number._numeric == "42");
+	assert(GC.addrOf(text._string.ptr) !is null && GC.addrOf(number._numeric.ptr) !is null);
 
 	static struct ObjectReader
 	{
@@ -756,6 +758,7 @@ debug(ae_unittest) unittest
 
 	object.handle(Map!ObjectReader.init);
 	assert(object["key"]._string == "value");
+	assert(GC.addrOf(object._object.keyOrder[0].ptr) !is null);
 }
 
 debug(ae_unittest) unittest
@@ -796,4 +799,14 @@ debug(ae_unittest) unittest
 	SerializedObject!(const(ubyte)) bytes;
 	assertThrown!ConvException(bytes.opAssign(string.init));
 	assertThrown!ConvException(bytes.opAssign([string.init: "[]"]));
+}
+
+debug(ae_unittest) unittest
+{
+	import core.memory : GC;
+
+	alias SO = SerializedObject!(const char);
+	auto retained = SO.from(42);
+	assert(retained._numeric == "42");
+	assert(GC.addrOf(retained._numeric.ptr) !is null);
 }

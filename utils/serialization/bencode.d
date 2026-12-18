@@ -206,13 +206,14 @@ struct BencodeWriter(Output)
 		else static if (isProtocolNumeric!V)
 		{
 			output.put('i');
-			output.put(v.text);
+			output.put(v.text[]);
 			output.put('e');
 		}
 		else static if (isProtocolString!V)
 		{
 			import ae.utils.text : toDec, decimalSize;
-			auto text = v.text;
+			auto storage = v.text;
+			auto text = storage[];
 			auto len = text.length;
 			char[decimalSize!size_t] buf = void;
 			output.put(toDec(len, buf));

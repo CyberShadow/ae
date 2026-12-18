@@ -946,9 +946,13 @@ struct JsonWriter(Output = StringBuilder, JsonOptions options = JsonOptions.init
 		else static if (isProtocolBoolean!V)
 			output.put(v.value ? "true" : "false");
 		else static if (isProtocolNumeric!V)
-			output.put(v.text);
+		{
+			output.put(v.text[]);
+		}
 		else static if (isProtocolString!V)
-			writeString(v.text);
+		{
+			writeString(v.text[]);
+		}
 		else static if (isProtocolArray!V)
 		{
 			auto outerComma = needComma;
@@ -1076,7 +1080,9 @@ struct JsonWriter(Output = StringBuilder, JsonOptions options = JsonOptions.init
 					{
 						import ae.utils.serialization.serialization : isProtocolNull, isProtocolString;
 						static if (isProtocolString!V)
-							writer.writeString(v.text);
+						{
+							writer.writeString(v.text[]);
+						}
 						else static if (isProtocolNull!V)
 							writer.writeString("");
 						else
@@ -1098,11 +1104,13 @@ struct JsonWriter(Output = StringBuilder, JsonOptions options = JsonOptions.init
 						import ae.utils.serialization.serialization : isProtocolNull,
 							isProtocolBoolean, isProtocolNumeric, isProtocolString;
 						static if (isProtocolString!V)
-							writer.writeString(v.text);
+						{
+							writer.writeString(v.text[]);
+						}
 						else static if (isProtocolNumeric!V)
 						{
 							writer.output.put('"');
-							writer.output.put(v.text);
+							writer.output.put(v.text[]);
 							writer.output.put('"');
 						}
 						else static if (isProtocolBoolean!V)
@@ -1177,13 +1185,13 @@ struct PrettyJsonWriter(Output = StringBuilder, char indent = '\t', string newLi
 		else static if (isProtocolNumeric!V)
 		{
 			putIndent();
-			output.put(v.text);
+			output.put(v.text[]);
 		}
 		else static if (isProtocolString!V)
 		{
 			putIndent();
 			output.put('"');
-			writeStringFragment(v.text);
+			writeStringFragment(v.text[]);
 			output.put('"');
 		}
 		else static if (isProtocolArray!V)

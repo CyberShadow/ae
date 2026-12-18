@@ -190,9 +190,23 @@ struct NameCaptureSink
 		import ae.utils.serialization.serialization : isProtocolString;
 
 		static if (isProtocolString!V)
-			name = v.text.to!string;
+			name = retainText!string(v.text);
 		// Other types: ignore (field names are always strings)
 	}
+}
+
+debug(ae_unittest) unittest
+{
+	import core.memory : GC;
+
+	NameCaptureSink sink;
+	{
+		immutable(char[2]) name = "id";
+		auto event = String!(typeof(name))(name);
+		sink.handle(event);
+	}
+	assert(sink.name == "id");
+	assert(GC.addrOf(sink.name.ptr) !is null);
 }
 
 /// Creates a reader callable that emits a string to any sink.
@@ -505,7 +519,7 @@ struct TypeCoercer(Sink)
 			if (numbersToStrings)
 			{
 				alias S = ProtocolTextType!V;
-				downstream.handle(String!(S)(v.text));
+				downstream.handle(String!S(v.text));
 			}
 			else
 				downstream.handle(v);
@@ -519,7 +533,8 @@ struct TypeCoercer(Sink)
 				return;
 			}
 
-			auto text = v.text;
+			auto storage = v.text;
+			auto text = storage[];
 			if (stringsToBoolean)
 			{
 				if (text == "true")  { downstream.handle(Boolean(true));  return; }
@@ -527,7 +542,7 @@ struct TypeCoercer(Sink)
 			}
 			if (stringsToNumbers && isNumericString(text))
 			{
-				downstream.handle(Numeric!(S)(text));
+				downstream.handle(Numeric!S(storage));
 				return;
 			}
 			downstream.handle(v);

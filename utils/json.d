@@ -277,9 +277,13 @@ private struct WriterSinkAdapter(Writer, JsonOptions options = JsonOptions.init)
 		else static if (isProtocolBoolean!V)
 			writer.putValue(v.value);
 		else static if (isProtocolNumeric!V)
-			writer.putRaw(v.text);
+		{
+			writer.putRaw(v.text[]);
+		}
 		else static if (isProtocolString!V)
-			writer.putValue(v.text);
+		{
+			writer.putValue(v.text[]);
+		}
 		else static if (isProtocolArray!V)
 		{
 			auto outerComma = needComma;
@@ -375,7 +379,9 @@ private struct WriterSinkAdapter(Writer, JsonOptions options = JsonOptions.init)
 					{
 						import ae.utils.serialization.serialization : isProtocolNull, isProtocolString;
 						static if (isProtocolString!V)
-							writer.putValue(v.text);
+						{
+							writer.putValue(v.text[]);
+						}
 						else static if (isProtocolNull!V)
 							writer.putValue("");
 						else
@@ -397,9 +403,13 @@ private struct WriterSinkAdapter(Writer, JsonOptions options = JsonOptions.init)
 						import ae.utils.serialization.serialization : isProtocolNull,
 							isProtocolBoolean, isProtocolNumeric, isProtocolString;
 						static if (isProtocolString!V)
-							writer.putValue(v.text);
+						{
+							writer.putValue(v.text[]);
+						}
 						else static if (isProtocolNumeric!V)
-							writer.putValue(v.text);
+						{
+							writer.putValue(v.text[]);
+						}
 						else static if (isProtocolBoolean!V)
 							writer.putValue(v.value ? "true" : "false");
 						else static if (isProtocolNull!V)

@@ -441,10 +441,8 @@ private struct CsvValueCapture
 			value = "";
 		else static if (isProtocolBoolean!V)
 			value = v.value ? "true" : "false";
-		else static if (isProtocolNumeric!V)
-			value = v.text.to!string;
-		else static if (isProtocolString!V)
-			value = v.text.to!string;
+		else static if (isProtocolNumeric!V || isProtocolString!V)
+			value = retainText!string(v.text);
 		else static if (isProtocolArray!V)
 			value = "";
 		else static if (isProtocolMap!V)

@@ -35,6 +35,7 @@ import core.lifetime : copyEmplace;
 
 import ae.utils.meta : rangeTuple;
 import ae.utils.text;
+import ae.utils.textout : StaticBuf;
 
 // ---------------------------------------------------------------------------
 // Generic serialization UDAs
@@ -172,39 +173,61 @@ template getSerializedName(T, string dFieldName)
 struct Null {}
 struct Boolean { bool value; }
 struct Numeric(S) { S text; }
-/// A native number with a text view borrowed from the event.
-/// Floating-point values must be finite. Each text access rewrites the buffer.
+
+/// UTF-8 scalar text with storage owned by the value.
+/// Slices borrow the value's storage. Consume slices of temporaries within
+/// the same expression. Enable -preview=dip1000 for lifetime checks in @safe code.
+struct InlineText(size_t capacity, C = char) if (is(C == char) || is(C == const(char)))
+{
+	private StaticBuf!(char, capacity) storage;
+
+	this(const(char)[] text)
+	{
+		storage.put(text);
+	}
+
+	/// View the initialized bytes with character qualifier C.
+	C[] opSlice() return
+	{
+		return storage.buf[0 .. storage.pos];
+	}
+
+	/// View the initialized bytes of a const value.
+	const(char)[] opSlice() const return
+	{
+		return storage.buf[0 .. storage.pos];
+	}
+}
+
+/// A native number whose text is formatted into an inline value on demand.
+/// Floating-point values must be finite.
 struct NativeNumeric(N) if (isIntegral!N || isFloatingPoint!N)
 {
 	N value;
 	enum isProtocolNumeric = true;
 
-	static if (isIntegral!N)
-		private char[decimalSize!N] buf;
-	else
-	{
-		import ae.utils.textout : StaticBuf;
-		private StaticBuf!(char, 66) buf;
-	}
-
-	@property const(char)[] text() return
+	@property auto text() const
 	{
 		static if (isIntegral!N)
 		{
-			auto digits = toDec(value, buf).length;
-			return buf[$ - digits .. $];
+			InlineText!(decimalSize!N, const(char)) result;
+			auto digits = toDec(value, result.storage.buf);
+			// toDec right-aligns the digits. Move them to the front.
+			foreach (i; 0 .. digits.length)
+				result.storage.buf[i] = digits[i];
+			result.storage.pos = digits.length;
 		}
 		else
 		{
-			buf.pos = 0;
-			putFP(buf, value);
-			foreach (c; buf.buf[0 .. buf.pos])
+			InlineText!(66, const(char)) result;
+			putFP(result.storage, value);
+			foreach (c; result.storage.buf[0 .. result.storage.pos])
 				if (c == '.' || c == 'e' || c == 'E')
-					return buf.buf[0 .. buf.pos];
-			buf.put('.');
-			buf.put('0');
-			return buf.buf[0 .. buf.pos];
+					return result;
+			result.storage.put('.');
+			result.storage.put('0');
 		}
+		return result;
 	}
 }
 
@@ -240,70 +263,72 @@ private template isCustomProtocolBoolean(V)
 		enum bool isCustomProtocolBoolean = false;
 }
 
-// std.conv can initialize the fields of a struct directly from one argument.
+// Character arrays preserve the distinction between null and present-empty.
+private enum isCharArray(S) = isSomeString!S || (isStaticArray!S && isSomeString!(typeof(S.init[])));
+private enum isInlineBuffer(S) = is(S : InlineText!(N, C), size_t N, C);
+private enum isProtocolText(S) = isCharArray!S || isInlineBuffer!S;
+
+private alias TextView(S) = typeof(S.init[]);
+
+private enum isAggregate(T) = is(T == struct) || is(T == class) || is(T == union);
+
+// std.conv can initialize struct fields directly from one argument.
 // Require an explicit constructor for aggregate targets in the default sink.
 private enum acceptsAggregateText(T, S) =
-	(is(T == struct) || is(T == class) || is(T == union))
-	&& is(typeof(to!T(S.init)))
-	&& is(typeof((S text) { T value = void; value.__ctor(text); }));
+	isAggregate!T && is(typeof(to!T(TextView!S.init)))
+	&& is(typeof((TextView!S text) { T value = void; value.__ctor(text); }));
 
 private enum isNumericDestination(T) = isNumeric!T && !is(T == enum);
 
-// Character arrays: the text types whose null and present empty values differ.
-private enum isCharArray(S) = isSomeString!S || (isStaticArray!S && isSomeString!(typeof(S.init[])));
-
-// Copy borrowed text when conversion would otherwise retain its slice.
-// Preserve the nullness of character-array text for string destinations.
-package T retainText(T, S)(S text)
+package T retainText(T, S)(S text) if (!isProtocolText!S)
 {
-	static T convert(S text)
-	{
-		static if (is(S : T) && !is(typeof(text[0]) == immutable))
-			return to!T(text.dup);
-		else
-			return to!T(text);
-	}
+	return to!T(text);
+}
 
-	static if (isSomeString!T && !is(T == enum) && isCharArray!S)
+package T retainText(T, S)(S text) if (isProtocolText!S)
+{
+	import ae.utils.array : mapNull;
+	auto view = text[];
+	static if ((isDynamicArray!S && is(typeof(view) : T) && !is(typeof(view[0]) == immutable))
+		|| (!isDynamicArray!S && ((isDynamicArray!T && is(typeof(view) : T)) || isAggregate!T)))
 	{
-		import ae.utils.array : mapNull;
-		return text.mapNull!convert;
+		static if (is(typeof(view[0]) == immutable))
+			view = view.mapNull!(s => s.idup);
+		else
+			view = view.mapNull!(s => s.dup);
 	}
+	static if (isSomeString!T && !is(T == enum))
+		return view.mapNull!(s => to!T(s));
 	else
-		return convert(text);
+		return to!T(view);
 }
 
 /// True if V is a numeric protocol value.
-/// Required: `.text` convertible to `const(char)[]`. It may be computed,
-/// so read it once on the mutable event and reuse the result. The text is
-/// valid only during `handle` unless its element type is immutable. Copy
-/// borrowed text to retain it.
+/// Required: `.text` is character text in a slice, static array or InlineText.
+/// Slice text is valid during `handle`. Copy non-immutable slices to retain
+/// them beyond the call. Scratch text can be passed by value.
 /// Optional: integral or floating-point `.value` holding the native number.
-enum bool isProtocolNumeric(V) = is(V : Numeric!S, S) || isCustomProtocolNumeric!V;
-
-private template isCustomProtocolNumeric(V)
+template isProtocolNumeric(V)
 {
-	static if (is(typeof(V.init.text) : const(char)[]) && __traits(hasMember, V, "isProtocolNumeric"))
-		enum bool isCustomProtocolNumeric = V.isProtocolNumeric;
+	static if (is(V : Numeric!S, S))
+		enum bool isProtocolNumeric = isProtocolText!S;
+	else static if (__traits(hasMember, V, "isProtocolNumeric") && is(typeof(V.init.text) S) && isProtocolText!S)
+		enum bool isProtocolNumeric = V.isProtocolNumeric;
 	else
-		enum bool isCustomProtocolNumeric = false;
+		enum bool isProtocolNumeric = false;
 }
 
 /// True if V is a string protocol value.
-/// Required: `.text` that is some char array. It may be computed, so read
-/// it once per event and reuse the result. The text is valid only during
-/// `handle` unless its element type is immutable. Copy borrowed text to
-/// retain it beyond the call.
-/// Optional: `untyped = true` marks text from a format that carries every
-/// scalar kind as text. Such text may also fill numeric and bool destinations.
-enum bool isProtocolString(V) = is(V : String!S, S) || isCustomProtocolString!V;
-
-private template isCustomProtocolString(V)
+/// Required: `.text` follows the same storage contract as numeric text.
+/// Optional: `untyped = true` permits numeric and bool destinations.
+template isProtocolString(V)
 {
-	static if (__traits(hasMember, V, "isProtocolString") && isSomeString!(typeof(V.init.text)))
-		enum bool isCustomProtocolString = V.isProtocolString;
+	static if (is(V : String!S, S))
+		enum bool isProtocolString = isProtocolText!S;
+	else static if (__traits(hasMember, V, "isProtocolString") && is(typeof(V.init.text) S) && isProtocolText!S)
+		enum bool isProtocolString = V.isProtocolString;
 	else
-		enum bool isCustomProtocolString = false;
+		enum bool isProtocolString = false;
 }
 
 /// True if V is an array protocol value.
@@ -378,7 +403,7 @@ template mapAllowBlankKeys(V)
 }
 
 /// Extract the text type from a Numeric or String protocol value.
-template ProtocolTextType(V)
+template ProtocolTextType(V) if (isProtocolNumeric!V || isProtocolString!V)
 {
 	static if (is(V : Numeric!S, S) || is(V : String!S, S))
 		alias ProtocolTextType = S;
@@ -552,11 +577,10 @@ struct CustomSerializer(alias Transform = NoSerializeTransform, SerializerOption
 			else
 			static if (isSomeChar!T)
 			{
-				char[4] buf = void;
+				InlineText!4 text;
 				import std.utf : encode;
-				auto n = encode(buf, v);
-				auto s = buf[0 .. n];
-				sink.handle(String!(typeof(s))(s));
+				text.storage.pos = encode(text.storage.buf, v);
+				sink.handle(String!(typeof(text))(text));
 			}
 			else
 			static if (is(T : ulong))
@@ -863,7 +887,7 @@ debug(ae_unittest) package void testFieldSkipping(alias readInto)(
 		void handle(V)(V v)
 		{
 			static if (isProtocolString!V || isProtocolNumeric!V)
-				text = to!string(v.text);
+				text = retainText!string(v.text);
 			else
 				assert(0, "Expected scalar text");
 		}
@@ -936,7 +960,7 @@ debug(ae_unittest) package void testNarrowingFollowsText(alias parseFloat)(doubl
 	import std.exception : assertThrown, collectException;
 
 	float expected;
-	if (collectException!ConvException(expected = to!float(NativeNumeric!double(value).text)))
+	if (collectException!ConvException(expected = retainText!float(NativeNumeric!double(value).text)))
 		assertThrown!ConvException(parseFloat(value));
 	else
 		assert(parseFloat(value) == expected);
@@ -954,7 +978,7 @@ debug(ae_unittest) package void testElementSkipping(alias readInto)()
 			static if (isProtocolArray!V || isProtocolMap!V)
 				assert(count <= 2);
 			else static if (isProtocolString!V)
-				assert(count == 3 && to!string(v.text) == "s");
+				assert(count == 3 && retainText!string(v.text) == "s");
 			else
 				assert(0, "Expected container or string");
 		}
@@ -1130,7 +1154,7 @@ template CustomDeserializer(alias Transform, alias anchor)
 				}
 				else static if (stringIsUntyped!V && (isNumericDestination!T || is(T : bool)))
 				{
-					T t = to!T(v.text);
+					T t = retainText!T(v.text);
 					handleValue(t);
 				}
 				else static if (isFloatingPoint!T && isNumericDestination!T)
@@ -1138,7 +1162,7 @@ template CustomDeserializer(alias Transform, alias anchor)
 					import std.exception : enforce;
 					import std.math : isFinite;
 					// Serializer emits non-finite floating-point values as strings.
-					T t = to!T(v.text);
+					T t = retainText!T(v.text);
 					enforce(!t.isFinite, "Can't parse %s from %s".format(T.stringof, S.stringof));
 					handleValue(t);
 				}
@@ -1547,21 +1571,32 @@ template CustomDeserializer(alias Transform, alias anchor)
 				// TODO: avoid redundant copying for large types
 				void handleValue(ref T v) { *p = v; }
 
+				auto traverse(CC, size_t N, Reader)(CC[N] name, Reader reader)
+					if (isCharArray!(CC[N]) && is(T K : V[K], V))
+				{
+					alias Key = typeof(T.init.keys[0]);
+					return traverseKey(retainText!Key(name), reader);
+				}
+
+				private auto traverseKey(K, Reader)(K key, Reader reader)
+				{
+					auto pv = key in *p;
+					if (!pv)
+					{
+						(*p)[key] = typeof(*pv).init;
+						pv = key in *p;
+					}
+					return reader(makeSink(pv));
+				}
+
 				auto traverse(CC, Reader)(CC[] name, Reader reader)
 				{
 					static if (is(T K : V[K], V))
 					{
 						static if (isCharArray!(typeof(name)) && isSomeString!K && !is(K == enum))
-							auto key = retainText!K(name);
+							return traverseKey(retainText!K(name), reader);
 						else
-							auto key = name.to!K();
-						auto pv = key in *p;
-						if (!pv)
-						{
-							(*p)[key] = V.init;
-							pv = key in *p;
-						}
-						return reader(makeSink(pv));
+							return traverseKey(name.to!K(), reader);
 					}
 					else
 					static if (is(T == struct))
@@ -2278,8 +2313,26 @@ debug(ae_unittest) unittest
 
 debug(ae_unittest) unittest
 {
+	// Probe DIP1000 since the preview flag does not define version(DIP1000).
+	// Only DIP1000 infers scope for a pointer to a local in @safe code.
+	// Escapes of scope parameters are not a usable probe: older compilers
+	// reject them without DIP1000 but do not enforce return on opSlice.
+	enum dip1000 = __traits(compiles, () @safe {
+		int x;
+		int* p = &x;
+	});
+	static if (dip1000)
+		static assert(!__traits(compiles, (NativeNumeric!int n) @safe {
+			auto slice = n.text[];
+			assert(slice.length);
+		}));
+
 	auto number = NativeNumeric!double(2.0);
-	assert(number.text == "2.0");
+	assert(number.text[] == "2.0");
+
+	auto spelling = number.text;
+	static assert(is(typeof(spelling[]) == const(char)[]));
+	assert(spelling[] == "2.0");
 }
 
 debug(ae_unittest) unittest
@@ -2355,7 +2408,7 @@ debug(ae_unittest) package struct StringMarkerProbe
 	void handle(V)(V value)
 	{
 		static if (isProtocolString!V)
-			events ~= typeof(events[0])(value.text.idup, stringIsUntyped!V);
+			events ~= typeof(events[0])(retainText!string(value.text), stringIsUntyped!V);
 		else static if (isProtocolArray!V || isProtocolMap!V)
 			value.reader(&this);
 		else static if (isProtocolField!V)
@@ -2503,6 +2556,35 @@ debug(ae_unittest) unittest
 	assert(mutableKey == ["": "v"] && constKey == ["": "v"]);
 	assert(mutableKey.keys[0] !is null && constKey.keys[0] !is null,
 		"traverse lost the non-null empty key");
+
+	import core.memory : GC;
+	int[const(char)[]] fixedKeys;
+	ValueReader!(NativeNumeric!int) fixedValue = {event: NativeNumeric!int(7)};
+	{
+		immutable(char)[2] fixedName = "ab";
+		deserializer(&fixedKeys).traverse(fixedName, fixedValue);
+	}
+	assert(fixedKeys.length == 1 && fixedKeys["ab"] == 7 && GC.addrOf(fixedKeys.keys[0].ptr) !is null);
+
+	import std.meta : AliasSeq;
+	static struct FieldKey { const(char)[] name; }
+	static struct ConstructorKey
+	{
+		const(char)[] name;
+		this(const(char)[] name) { this.name = name; }
+	}
+	foreach (Key; AliasSeq!(FieldKey, ConstructorKey))
+	{
+		int[Key] keys;
+		{
+			char[2] fixedName = "ab";
+			deserializer(&keys).traverse(fixedName, fixedValue);
+			fixedName[] = 'z';
+		}
+		assert(keys.length == 1 && keys.keys[0].name == "ab");
+		assert(GC.addrOf(keys.keys[0].name.ptr) !is null);
+		assert(keys[Key("ab")] == 7);
+	}
 
 	int[int] numericKey;
 	ValueReader!(NativeNumeric!int) number = {event: NativeNumeric!int(7)};
@@ -2657,4 +2739,116 @@ debug(ae_unittest) unittest
 		deserializer(&a).handle(Array!EmptyReader.init);
 		assert(a !is null && a.length == 0, A.stringof);
 	}
+}
+
+debug(ae_unittest) private struct ScalarCoercionProbe(T)
+{
+	T value;
+	bool numeric, untyped;
+
+	void handle(V)(V v)
+	{
+		static if (isProtocolNumeric!V || isProtocolString!V)
+		{
+			numeric = isProtocolNumeric!V;
+			untyped = stringIsUntyped!V;
+			deserializer(&value).handle(v);
+		}
+		else
+			assert(0, "Expected a numeric or string event");
+	}
+}
+
+debug(ae_unittest) unittest
+{
+	import core.memory : GC;
+	import ae.utils.serialization.filter : typeCoercer, untypedScalars;
+
+	static struct Source { char character; }
+	static struct Destination { const(char)[] character; }
+	static struct Text
+	{
+		const(char)[] value;
+		this(const(char)[] text) { value = text; }
+	}
+
+	Destination destination;
+	Serializer.Impl!Object.read(deserializer(&destination), Source('x'));
+	const(char)[] fixedText;
+	Text aggregate, fixedAggregate;
+	ScalarCoercionProbe!(const(char)[]) coerced, untyped;
+	ScalarCoercionProbe!Text recoerced;
+	int[const(char)[]] keys;
+	{
+		auto filter = typeCoercer(&coerced, false, false, true);
+		filter.handle(NativeNumeric!int(42));
+		auto coercingNumber = typeCoercer(&recoerced, true);
+		coercingNumber.handle(String!(InlineText!2)(InlineText!2("45")));
+		Serializer.Impl!Object.read(deserializer(&keys), ['x': 7]);
+		auto untypedFilter = untypedScalars(&untyped);
+		untypedFilter.handle(NativeNumeric!int(43));
+		char[2] fixed = "ok";
+		deserializer(&fixedText).handle(String!(char[2])(fixed));
+		deserializer(&aggregate).handle(NativeNumeric!int(44));
+		deserializer(&fixedAggregate).handle(String!(char[2])(fixed));
+		fixed[] = 'z';
+	}
+
+	assert(destination.character == "x");
+	assert(!coerced.numeric && !coerced.untyped && coerced.value == "42",
+		"TypeCoercer did not emit a typed string");
+	assert(!untyped.numeric && untyped.untyped && untyped.value == "43",
+		"UntypedScalars did not emit an untyped string");
+	assert(recoerced.numeric && recoerced.value.value == "45",
+		"TypeCoercer did not emit a numeric event");
+	assert(fixedText == "ok");
+	assert(aggregate.value == "44" && fixedAggregate.value == "ok");
+	assert(keys.length == 1 && keys["x"] == 7);
+	foreach (text; [destination.character, coerced.value, untyped.value,
+			fixedText, aggregate.value, fixedAggregate.value, recoerced.value.value, keys.keys[0]])
+		assert(GC.addrOf(text.ptr) !is null);
+}
+
+debug(ae_unittest) unittest
+{
+	import core.memory : GC;
+	import ae.utils.serialization.cbor : parseCbor;
+	import ae.utils.serialization.filter : typeCoercer, untypedScalars;
+
+	static struct ReadOnly
+	{
+		const(char)[] text;
+		this(const(char)[] text) { this.text = text; }
+		@disable this(char[] text);
+	}
+
+	static struct Overloaded
+	{
+		const(char)[] text;
+		bool usedMutable;
+
+		this(const(char)[] text) { this.text = text; }
+		this(char[] text) { this.text = text; usedMutable = true; }
+	}
+
+	auto decoded = parseCbor!ReadOnly([0x18, 42]);
+	assert(decoded.text == "42" && GC.addrOf(decoded.text.ptr) !is null);
+
+	ScalarCoercionProbe!Overloaded coerced, untyped;
+	Overloaded encoded;
+	{
+		auto coercer = typeCoercer(&coerced, false, false, true);
+		auto untyper = untypedScalars(&untyped);
+		coercer.handle(NativeNumeric!int(43));
+		untyper.handle(NativeNumeric!int(44));
+		Serializer.Impl!Object.read(deserializer(&encoded), 'x');
+	}
+
+	assert(!coerced.numeric && !coerced.untyped && coerced.value.text == "43" && !coerced.value.usedMutable,
+		"TypeCoercer did not emit a typed string with a const view");
+	assert(!untyped.numeric && untyped.untyped && untyped.value.text == "44" && !untyped.value.usedMutable,
+		"UntypedScalars did not emit an untyped string with a const view");
+	assert(encoded.text == "x" && encoded.usedMutable);
+	foreach (text; [coerced.value.text, untyped.value.text, encoded.text])
+		assert(GC.addrOf(text.ptr) !is null);
 }

@@ -168,7 +168,8 @@ private TOMLValue toTomlValue(V)(V v)
 		return TOMLValue(v.value);
 	else static if (isProtocolNumeric!V)
 	{
-		auto text = to!string(v.text);
+		auto storage = v.text;
+		auto text = storage[];
 		// Try integer first
 		try
 			return TOMLValue(to!long(text));
@@ -178,10 +179,10 @@ private TOMLValue toTomlValue(V)(V v)
 			return TOMLValue(to!double(text));
 		catch (ConvException) {}
 
-		return TOMLValue(text);
+		return TOMLValue(retainText!string(storage));
 	}
 	else static if (isProtocolString!V)
-		return TOMLValue(to!string(v.text));
+		return TOMLValue(retainText!string(v.text));
 	else static if (isProtocolArray!V)
 	{
 		TomlArraySink as;
@@ -211,10 +212,8 @@ private struct TomlTableSink
 				string name;
 				void handle(VV)(VV vv)
 				{
-					static if (isProtocolString!VV)
-						name = to!string(vv.text);
-					else static if (isProtocolNumeric!VV)
-						name = to!string(vv.text);
+					static if (isProtocolString!VV || isProtocolNumeric!VV)
+						name = retainText!string(vv.text);
 					else
 						static assert(false, "NameCapture: unsupported key type " ~ VV.stringof);
 				}

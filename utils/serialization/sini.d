@@ -215,10 +215,8 @@ struct SiniWriter(Output)
 								import ae.utils.serialization.serialization : isProtocolNull,
 									isProtocolBoolean, isProtocolNumeric, isProtocolString,
 									isProtocolArray, isProtocolMap;
-								static if (isProtocolString!VV)
-									result = vv.text.to!string;
-								else static if (isProtocolNumeric!VV)
-									result = vv.text.to!string;
+								static if (isProtocolString!VV || isProtocolNumeric!VV)
+									result = retainText!string(vv.text);
 								else static if (isProtocolBoolean!VV)
 									result = vv.value ? "true" : "false";
 								else static if (isProtocolNull!VV)
