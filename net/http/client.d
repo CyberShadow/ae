@@ -162,11 +162,17 @@ protected:
 	/// Called to set up the client to be ready to receive a response.
 	void expectResponse()
 	{
-		//assert(conn.handleReadData is null);
 		if (inFlight.length > 0)
-		{
 			conn.handleReadData = &onNewResponse;
-		}
+		else
+		if (keepAlive)
+			conn.handleReadData = &onIdleData;
+	}
+
+	/// Keep read interest armed while idle so a peer close is noticed.
+	private void onIdleData(Data data)
+	{
+		conn.disconnect("Unexpected data with no matching request", DisconnectType.error);
 	}
 
 	/// Received data handler used while we are receiving headers.
@@ -1317,6 +1323,121 @@ debug(ae_unittest) unittest // Response Connection tokens and protocol version c
 		socketManager.loop();
 		assert(connections == 2 && bodies == ["a", "b"]);
 	}
+}
+
+debug(ae_unittest) unittest // Idle keep-alive connections are reused until the peer closes
+{
+	foreach (closePeer; [false, true])
+	{
+		auto initialSockets = socketManager.size();
+		enum wire = "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: keep-alive\r\n\r\na";
+		auto server = new TcpServer;
+		TcpConnection peer;
+		int connections;
+		server.handleAccept = (TcpConnection accepted)
+		{
+			++connections;
+			peer = accepted;
+			string pending;
+			accepted.handleReadData = (Data data)
+			{
+				pending ~= cast(string)data.toGC();
+				if (pending.indexOf("\r\n\r\n") >= 0)
+				{
+					pending = null;
+					accepted.send(Data(wire.asBytes));
+				}
+			};
+		};
+		auto url = "http://127.0.0.1:" ~ to!string(server.listen(0, "127.0.0.1"));
+		// The idle timeout also bounds the wait for the graceful disconnect.
+		auto client = new HttpClient(5.seconds);
+		client.keepAlive = true;
+		int responses;
+		string disconnectFailure;
+		if (closePeer)
+			client.handleDisconnect = (string reason, DisconnectType type)
+			{
+				if (type != DisconnectType.graceful)
+				{
+					disconnectFailure = reason;
+					server.close();
+					return;
+				}
+				assert(responses == 1);
+				client.handleDisconnect = null;
+				client.request(new HttpRequest(url));
+			};
+		client.handleResponse = (HttpResponse response, string reason)
+		{
+			assert(response, reason);
+			assert(response.status == HttpStatusCode.OK);
+			if (++responses == 1)
+			{
+				if (closePeer)
+					peer.disconnect();
+				else
+					client.request(new HttpRequest(url));
+			}
+			else
+			{
+				server.close();
+				peer.disconnect();
+				client.disconnect();
+			}
+		};
+		client.request(new HttpRequest(url));
+		socketManager.loop();
+		assert(socketManager.size() == initialSockets);
+		assert(responses == 2, "Expected two responses, got disconnect: " ~ disconnectFailure);
+		assert(connections == (closePeer ? 2 : 1));
+	}
+}
+
+debug(ae_unittest) unittest // Unsolicited bytes arriving while keep-alive is idle are a protocol error
+{
+	import ae.sys.timing : setTimeout;
+
+	auto initialSockets = socketManager.size();
+	enum wire = "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\na";
+	auto server = new TcpServer;
+	TcpConnection peer;
+	server.handleAccept = (TcpConnection accepted)
+	{
+		peer = accepted;
+		string pending;
+		accepted.handleReadData = (Data data)
+		{
+			pending ~= cast(string)data.toGC();
+			if (pending.indexOf("\r\n\r\n") >= 0)
+			{
+				accepted.handleReadData = null;
+				accepted.send(Data(wire.asBytes));
+			}
+		};
+	};
+	auto client = new HttpClient(5.seconds);
+	client.keepAlive = true;
+	int responses, disconnects;
+	client.handleResponse = (HttpResponse response, string reason)
+	{
+		assert(response, reason);
+		assert(response.getContent().toGC() == "a");
+		++responses;
+		setTimeout({ peer.send(Data("x".asBytes)); }, 50.msecs);
+	};
+	client.handleDisconnect = (string reason, DisconnectType type)
+	{
+		peer.disconnect();
+		server.close();
+		assert(type == DisconnectType.error, reason);
+		assert(reason == "Unexpected data with no matching request", reason);
+		++disconnects;
+	};
+	client.request(new HttpRequest("http://127.0.0.1:" ~ to!string(server.listen(0, "127.0.0.1"))));
+	socketManager.loop();
+	assert(responses == 1 && disconnects == 1);
+	assert(socketManager.size() == initialSockets);
 }
 
 debug(ae_unittest) unittest // An unsolicited second response is a protocol error
