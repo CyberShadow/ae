@@ -2807,6 +2807,9 @@ static if (eventLoopMechanism == EventLoopMechanism.iocp)
 	/// _onConnected() firing handleAccept and the next _armConnect(), the
 	/// server is briefly un-listening (clients get ERROR_PIPE_BUSY and
 	/// must retry). Pre-arming N instances is a future-work item.
+	///
+	/// An instance whose client connects and disconnects before the server
+	/// waits for it is recycled without delivering the client to handleAccept.
 	public class NamedPipeServer : IocpParticipant
 	{
 		string pipeName;
@@ -2896,37 +2899,51 @@ static if (eventLoopMechanism == EventLoopMechanism.iocp)
 		private void _armConnect()
 		{
 			import std.conv : to;
-			_connectOp.overlapped = OVERLAPPED.init;
-			_connectOp.kind = IocpOpKind.pipeConnect;
-			_pending = true;
-			socketManager.retainIocpOp(&_connectOp, this);
-			BOOL ok = ConnectNamedPipe(_pendingHandle, &_connectOp.overlapped);
-			if (ok)
-				return;
-			auto err = GetLastError();
-			switch (err)
+			while (true)
 			{
-				case ERROR_IO_PENDING:
+				_connectOp.overlapped = OVERLAPPED.init;
+				_connectOp.kind = IocpOpKind.pipeConnect;
+				_pending = true;
+				socketManager.retainIocpOp(&_connectOp, this);
+				BOOL ok = ConnectNamedPipe(_pendingHandle, &_connectOp.overlapped);
+				if (ok)
 					return;
-				case ERROR_PIPE_CONNECTED:
-					_connectOp.overlapped = OVERLAPPED.init;
-					if (!PostQueuedCompletionStatus(socketManager.getIocpPort(), 0,
-						cast(ULONG_PTR)cast(void*)this, &_connectOp.overlapped))
-					{
-						auto postErr = GetLastError();
+				auto err = GetLastError();
+				switch (err)
+				{
+					case ERROR_IO_PENDING:
+						return;
+					case ae.sys.windows.iocp.ERROR_NO_DATA:
+						socketManager.rollbackIocpSubmission(&_connectOp, this);
+						if (!DisconnectNamedPipe(_pendingHandle))
+						{
+							auto disconnectErr = GetLastError();
+							_pending = false;
+							throw new Exception(
+								"DisconnectNamedPipe failed on " ~ pipeName
+								~ ": " ~ disconnectErr.to!string);
+						}
+						continue;
+					case ERROR_PIPE_CONNECTED:
+						_connectOp.overlapped = OVERLAPPED.init;
+						if (!PostQueuedCompletionStatus(socketManager.getIocpPort(), 0,
+							cast(ULONG_PTR)cast(void*)this, &_connectOp.overlapped))
+						{
+							auto postErr = GetLastError();
+							socketManager.rollbackIocpSubmission(&_connectOp, this);
+							_pending = false;
+							throw new Exception(
+								"ConnectNamedPipe failed on " ~ pipeName
+								~ ": " ~ postErr.to!string);
+						}
+						return;
+					default:
 						socketManager.rollbackIocpSubmission(&_connectOp, this);
 						_pending = false;
 						throw new Exception(
 							"ConnectNamedPipe failed on " ~ pipeName
-							~ ": " ~ postErr.to!string);
-					}
-					return;
-				default:
-					socketManager.rollbackIocpSubmission(&_connectOp, this);
-					_pending = false;
-					throw new Exception(
-						"ConnectNamedPipe failed on " ~ pipeName
-						~ ": " ~ err.to!string);
+							~ ": " ~ err.to!string);
+				}
 			}
 		}
 
@@ -3617,6 +3634,64 @@ static if (eventLoopMechanism == EventLoopMechanism.iocp)
 			assert(CloseHandle(client),
 				"CloseHandle failed for ERROR_PIPE_CONNECTED test client");
 		}
+	}
+
+	// An instance abandoned before ConnectNamedPipe accepts the next client.
+	debug(ae_unittest) unittest
+	{
+		import std.format : format;
+		import std.utf : toUTF16z;
+
+		auto baseline = socketManager.iocpRetentions.length;
+		auto name = format(`\\.\pipe\ae-abandoned-connect-%s`, GetCurrentProcessId());
+		auto pending = CreateNamedPipeW(name.toUTF16z,
+			PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+			PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+			PIPE_UNLIMITED_INSTANCES, 4096, 4096, 0, null);
+		assert(pending != INVALID_HANDLE_VALUE, "could not create pre-connect pipe instance");
+
+		auto first = CreateFileW(name.toUTF16z, GENERIC_READ | GENERIC_WRITE,
+			0, null, OPEN_EXISTING, 0, null);
+		assert(first != INVALID_HANDLE_VALUE, "could not open first pipe client");
+		assert(CloseHandle(first));
+
+		auto server = new NamedPipeServer(name);
+		auto port = socketManager.getIocpPort();
+		assert(CreateIoCompletionPort(pending, port, cast(ULONG_PTR)cast(void*)server, 0) == port);
+		server._pendingHandle = pending;
+		server._listening = true;
+		socketManager.addParticipant(server);
+
+		int accepted, closed, reads;
+		server.handleClose = { closed++; };
+		server.handleAccept = (WindowsPipeConnection incoming) {
+			accepted++;
+			incoming.handleReadData = (Data data) {
+				assert(data.unsafeContents == cast(immutable ubyte[])"X");
+				reads++;
+				incoming.disconnect();
+				server.close();
+			};
+		};
+
+		server._armConnect();
+		assert(server._pending);
+		auto retained = &server._connectOp.overlapped in socketManager.iocpRetentions;
+		assert(retained !is null && retained.owner is server && !retained.draining);
+		assert(accepted == 0);
+
+		auto second = new WindowsPipeConnection;
+		second.handleConnect = { second.send(Data(cast(immutable ubyte[])"X")); };
+		second.handleReadData = (Data) { assert(false, "unexpected response from server"); };
+		second.handleDisconnect = (string reason, DisconnectType type) {
+			assert(type == DisconnectType.graceful, reason);
+		};
+		second.connect(name);
+		loopWithWatchdog("recycled pipe instance did not serve its next client");
+
+		assert(accepted == 1 && reads == 1 && closed == 1);
+		assert(second.state == ConnectionState.disconnected);
+		assert(socketManager.iocpRetentions.length == baseline);
 	}
 
 	// Regression: a forced WindowsPipeConnection close must retire and drain
