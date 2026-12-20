@@ -5363,7 +5363,7 @@ public:
 		debug (ASOCKETS) stderr.writefln("Disconnecting @ %s: %s", cast(void*)this, reason);
 
 		if ((state == ConnectionState.connecting && conn) || state == ConnectionState.connected)
-			close();
+			close(state == ConnectionState.connected && type == DisconnectType.requested);
 		else
 		{
 			// A connect can still be waiting for the previous IOCP socket to drain.
@@ -5376,9 +5376,17 @@ public:
 		updateFlags();
 	}
 
-	private final void close()
+	private final void close(bool requested = false)
 	{
 		assert(conn, "Attempting to close an unregistered socket");
+		static if (eventLoopMechanism == EventLoopMechanism.iocp)
+			if (requested && _iocpRecvOp.kind == IocpOpKind.socketRecv &&
+				(&_iocpRecvOp.overlapped in socketManager.iocpRetentions))
+			{
+				// Closing with a pending zero-byte receive can reset the peer.
+				// Start the send-side shutdown before closing cancels the receive.
+				conn.shutdown(SocketShutdown.SEND);
+			}
 		socketManager.unregister(this);
 		conn.close();
 		conn = null;
@@ -5674,7 +5682,7 @@ protected:
 		if (state == ConnectionState.disconnecting)
 		{
 			debug (ASOCKETS) stderr.writefln("Closing @ %s (Delayed disconnect - buffer flushed)", cast(void*)this);
-			close();
+			close(true);
 		}
 	}
 
@@ -9169,6 +9177,41 @@ debug(ae_unittest) unittest // Replacing a read handler and closing still sends 
 	loopWithWatchdog("Peer did not observe close after read handler replacement");
 	assert(clientDisconnects == [DisconnectType.requested]);
 	assert(peerDisconnects == [DisconnectType.graceful]);
+}
+
+debug(ae_unittest) unittest // Closing an accepted connection with read interest sends EOF
+{
+	auto server = new TcpServer;
+	TcpConnection accepted;
+	server.handleAccept = (TcpConnection connection) {
+		accepted = connection;
+		accepted.handleReadData = (Data data) {
+			assert(data.toGC() == "Q");
+			accepted.send(Data("A".asBytes));
+		};
+		server.close();
+	};
+	auto port = server.listen(0, "127.0.0.1");
+
+	auto client = new TcpConnection;
+	bool receivedReply, receivedEof;
+	client.handleConnect = { client.send(Data("Q".asBytes)); };
+	client.handleReadData = (Data data) {
+		assert(data.toGC() == "A");
+		receivedReply = true;
+		static if (eventLoopMechanism == EventLoopMechanism.iocp)
+			assert(accepted._iocpRecvPending,
+				"Accepted connection did not rearm its receive after reading the request");
+		accepted.disconnect();
+	};
+	client.handleDisconnect = (string reason, DisconnectType type) {
+		assert(receivedReply, "Client disconnected before receiving the reply");
+		assert(type == DisconnectType.graceful, "Expected graceful EOF, got: " ~ reason);
+		receivedEof = true;
+	};
+	client.connect("127.0.0.1", port);
+	loopWithWatchdog("Client did not observe close from accepted connection");
+	assert(receivedEof);
 }
 
 // Regression: connectHandler that calls send() then disconnect() must still
