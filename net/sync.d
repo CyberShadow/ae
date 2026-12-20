@@ -266,6 +266,12 @@ public:
 	}
 
 	/// A coalescing wake-up registered with the owning thread's event loop.
+	/// On Windows, fire() may be called from threads unknown to the D runtime,
+	/// such as Win32 thread-pool callbacks or console control handlers.
+	/// Keep the anchor open and the Wake reachable while any caller can run,
+	/// including handlers still in flight after their registration is removed.
+	/// thisThread satisfies this for the process lifetime.
+	/// fire() never runs the callback inline.
 	static final class Wake
 	{
 	private:
@@ -823,4 +829,47 @@ debug(ae_unittest) unittest
 	enum attributes = functionAttributes!(ThreadAnchor.Wake.fire);
 	enum required = FunctionAttribute.nothrow_ | FunctionAttribute.nogc;
 	static assert((attributes & required) == required);
+}
+
+debug(ae_unittest) version (Windows) unittest
+{
+	import core.sys.windows.windows;
+	import core.time : seconds;
+	import ae.net.asockets : onNextTick;
+	import ae.sys.timing : setTimeout;
+
+	static extern(Windows) DWORD fireWake(void* context) nothrow @nogc
+	{
+		Sleep(50);
+		(cast(ThreadAnchor.Wake)context).fire();
+		return 0;
+	}
+
+	auto owner = GetCurrentThreadId();
+	int calls;
+	auto keepLoopAlive = setTimeout({
+		assert(false, "loop keepalive expired before native wake");
+	}, 30.seconds);
+	scope(exit) if (keepLoopAlive.isWaiting()) keepLoopAlive.cancel();
+
+	auto wake = thisThread.addWake({
+		assert(GetCurrentThreadId() == owner, "native wake ran off the loop thread");
+		calls++;
+		onNextTick(socketManager, { keepLoopAlive.cancel(); });
+	});
+	auto thread = CreateThread(null, 0, &fireWake, cast(void*)wake, 0, null);
+	assert(thread !is null, "could not start native wake thread");
+	scope(exit)
+	{
+		assert(WaitForSingleObject(thread, 5_000) == WAIT_OBJECT_0);
+		assert(CloseHandle(thread));
+	}
+
+	auto watchdog = setTimeout({
+		assert(false, "wake from CreateThread did not reach the event loop");
+	}, 10.seconds);
+	watchdog.daemon = true;
+	scope(exit) if (watchdog.isWaiting()) watchdog.cancel();
+	socketManager.loop();
+	assert(calls == 1, "expected exactly one native wake callback");
 }
