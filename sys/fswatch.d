@@ -84,10 +84,8 @@ else static if (backend == Backend.iocp)
 	static assert(isIocpEventLoop,
 		"ae.sys.fswatch on Windows requires the IOCP event loop (version=IOCP, the default).");
 
-	import ae.net.asockets : IocpParticipant, IocpOp, IocpOpKind;
-	import core.sys.windows.windows;
-	import ae.sys.windows.text : fromWString;
-	import ae.sys.windows.iocp : CancelIoEx, ERROR_NOTIFY_ENUM_DIR;
+	import ae.sys.windows.dirwatch : DirectoryWatcher;
+	import std.utf : toUTF16;
 }
 else static if (backend == Backend.polling)
 {
@@ -96,213 +94,12 @@ else static if (backend == Backend.polling)
 	import std.file : timeLastModified, getSize, dirEntries, SpanMode;
 }
 
-// ---- Windows IocpParticipant --------------------------------------------
-// (Defined before ParentWatch so the field declaration resolves without a forward reference.)
+// ---- Internal data model ------------------------------------------------
 
 static if (backend == Backend.iocp)
-{
-	private final class DirWatch : IocpParticipant
-	{
-		private ParentWatch _parent;
-		private HANDLE _dirHandle;
-		private IocpOp _op;
-		private ubyte[4096] _buf;
-		private bool _cancelling;
-
-		this(ParentWatch parent, string path)
-		{
-			import std.utf : toUTF16z;
-			_parent = parent;
-			_dirHandle = CreateFileW(
-				path.toUTF16z(),
-				FILE_LIST_DIRECTORY,
-				FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-				null,
-				OPEN_EXISTING,
-				FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED,
-				null);
-			enforce(_dirHandle != INVALID_HANDLE_VALUE, "CreateFileW failed for directory: " ~ path);
-
-			_op.kind = IocpOpKind.dirChange;
-
-			auto port = socketManager.getIocpPort();
-			auto rc = CreateIoCompletionPort(_dirHandle, port, cast(ULONG_PTR)cast(void*)this, 0);
-			assert(rc == port, "CreateIoCompletionPort failed for directory watch");
-
-			socketManager.addParticipant(this);
-			if (!_armRead())
-			{
-				_doTeardown();
-				throw new Exception("ReadDirectoryChangesW failed for directory: " ~ path);
-			}
-		}
-
-		// Initiates cancellation. The ABORTED completion will arrive asynchronously
-		// via iocpOnComplete, which closes the handle and removes the participant.
-		// The participant stays in the list until then so the loop stays alive.
-		void cancel()
-		{
-			_cancelling = true;
-			socketManager.retireIocpOps(this);
-			if (!CancelIoEx(_dirHandle, &_op.overlapped))
-			{
-				auto err = GetLastError();
-				enforce(err == ERROR_NOT_FOUND, "CancelIoEx(directory watch) failed");
-			}
-		}
-
-		override bool iocpHasNonDaemonWork()
-		{
-			// Keep the loop alive until the ABORTED completion is processed.
-			return _parent !is null;
-		}
-
-		override void iocpOnComplete(IocpOp* op, DWORD bytes, uint status)
-		{
-			if (status == ERROR_OPERATION_ABORTED || _cancelling)
-			{
-				// Normal teardown after cancel(): close handle, leave registry.
-				_doTeardown();
-				return;
-			}
-
-			if (status == ERROR_NOTIFY_ENUM_DIR || (status == 0 && bytes == 0))
-			{
-				// Kernel buffer overflow: fire all handlers, then re-arm.
-				_fireAllHandlers();
-				if (!_armRead())
-					_handleWatchDeath();
-				return;
-			}
-
-			if (status != 0)
-			{
-				// Implicit watch death: directory removed, volume unmounted, etc.
-				_handleWatchDeath();
-				return;
-			}
-
-			if (_parent is null)
-				return;
-
-			// Walk FILE_NOTIFY_INFORMATION records.
-			size_t offset = 0;
-			while (true)
-			{
-				auto info = cast(FILE_NOTIFY_INFORMATION*)&_buf[offset];
-				auto leafW = info.FileName()[0 .. info.FileNameLength / wchar.sizeof];
-				auto leaf = fromWString(leafW);
-				_fireLeafHandlers(leaf);
-
-				if (info.NextEntryOffset == 0)
-					break;
-				offset += info.NextEntryOffset;
-			}
-			if (!_armRead())
-				_handleWatchDeath();
-		}
-
-		override void iocpUserPost(DWORD bytes) { assert(false); }
-
-		// Returns true if the read was successfully posted (or cancel is in progress),
-		// false if ReadDirectoryChangesW failed synchronously (caller must handle error).
-		private bool _armRead()
-		{
-			if (_cancelling)
-			{
-				// cancel() was called while a completion was being dispatched,
-				// so CancelIoEx had no in-flight op to abort. Tear down now.
-				_doTeardown();
-				return true;
-			}
-
-			enum DWORD filter =
-				FILE_NOTIFY_CHANGE_FILE_NAME
-				| FILE_NOTIFY_CHANGE_DIR_NAME
-				| FILE_NOTIFY_CHANGE_ATTRIBUTES
-				| FILE_NOTIFY_CHANGE_SIZE
-				| FILE_NOTIFY_CHANGE_LAST_WRITE
-				| FILE_NOTIFY_CHANGE_CREATION
-				| FILE_NOTIFY_CHANGE_SECURITY;
-
-			_op.overlapped = OVERLAPPED.init;
-			_op.kind = IocpOpKind.dirChange;
-			socketManager.retainIocpOp(&_op, this);
-			DWORD got = 0;
-			BOOL ok = ReadDirectoryChangesW(
-				_dirHandle, _buf.ptr, cast(DWORD)_buf.length,
-				FALSE, filter, &got, &_op.overlapped, null);
-
-			if (ok)
-				return true;
-			auto err = GetLastError();
-			if (err == ERROR_IO_PENDING)
-				return true;
-			socketManager.rollbackIocpSubmission(&_op, this);
-			return false;
-		}
-
-		private void _doTeardown()
-		{
-			if (_dirHandle) { CloseHandle(_dirHandle); _dirHandle = null; }
-			_parent = null;
-			socketManager.removeParticipant(this);
-		}
-
-		private void _fireAllHandlers()
-		{
-			if (_parent is null) return;
-			foreach (ids; _parent.idsByLeaf.values)
-				foreach (id; ids.dup)
-					if (auto pe = id in fsWatcher.entries)
-						pe.handler();
-		}
-
-		private void _fireLeafHandlers(string leaf)
-		{
-			if (_parent is null) return;
-			foreach (id; _parent.idsByLeaf.get(leaf, []).dup)
-				if (auto pe = id in fsWatcher.entries)
-					pe.handler();
-			foreach (id; _parent.idsByLeaf.get("", []).dup)
-				if (auto pe = id in fsWatcher.entries)
-					pe.handler();
-		}
-
-		private void _handleWatchDeath()
-		{
-			auto parent = _parent;
-			if (parent is null) return;
-
-			// Collect handlers before removing entries.
-			void delegate()[] allHandlers;
-			foreach (ids; parent.idsByLeaf)
-				foreach (id; ids)
-					if (auto pe = id in fsWatcher.entries)
-						allHandlers ~= pe.handler;
-
-			// Remove from registry.
-			foreach (ids; parent.idsByLeaf)
-				foreach (id; ids)
-					fsWatcher.entries.remove(id);
-			parent.idsByLeaf = null;
-			fsWatcher.parents.remove(parent.parentPath);
-			_parent = null;
-
-			if (_dirHandle)
-			{
-				CloseHandle(_dirHandle);
-				_dirHandle = null;
-			}
-			socketManager.removeParticipant(this);
-
-			foreach (h; allHandlers)
-				h();
-		}
-	}
-}
-
-// ---- Internal data model ------------------------------------------------
+	private alias WatchLeaf = wstring;
+else
+	private alias WatchLeaf = string;
 
 private final class ParentWatch
 {
@@ -310,18 +107,18 @@ private final class ParentWatch
 
 	// Maps leaf name to registered descriptor IDs.
 	// Empty-string key = directory-mode (match any event on this watch).
-	size_t[][string] idsByLeaf;
+	size_t[][WatchLeaf] idsByLeaf;
 
 	static if (backend == Backend.inotify)
 		INotify.WatchDescriptor inotifyWd;
 	else static if (backend == Backend.iocp)
-		DirWatch dirWatch;
+		DirectoryWatcher dirWatch;
 }
 
 private struct WatchEntry
 {
 	ParentWatch parent;
-	string leaf;
+	WatchLeaf leaf;
 	void delegate() handler;
 
 	static if (backend == Backend.polling)
@@ -380,6 +177,11 @@ struct FsWatcher
 				"Parent directory does not exist: " ~ parentPath);
 		}
 
+		static if (backend == Backend.iocp)
+			auto watchLeaf = leaf.toUTF16();
+		else
+			auto watchLeaf = leaf;
+
 		// Get or create the ParentWatch for this directory.
 		auto pparent = parentPath in parents;
 		ParentWatch parent;
@@ -395,8 +197,8 @@ struct FsWatcher
 
 		// Allocate a new descriptor.
 		auto id = nextId++;
-		entries[id] = WatchEntry(parent, leaf, handler);
-		parent.idsByLeaf[leaf] ~= id;
+		entries[id] = WatchEntry(parent, watchLeaf, handler);
+		parent.idsByLeaf[watchLeaf] ~= id;
 		_onWatchAdded(&entries[id]);
 		return WatchDescriptor(id);
 	}
@@ -519,12 +321,55 @@ private:
 
 		void _installOsWatch(ParentWatch parent, string parentPath)
 		{
-			parent.dirWatch = new DirWatch(parent, parentPath);
+			alias Filter = DirectoryWatcher.Filter;
+			enum filter = cast(Filter)(Filter.fileName | Filter.dirName | Filter.attributes
+				| Filter.size | Filter.lastWrite | Filter.creation | Filter.security);
+
+			auto watcher = new DirectoryWatcher(parentPath, filter);
+			watcher.handleChanges = (scope const(DirectoryWatcher.Change)[] changes) {
+				foreach (ref const change; changes)
+				{
+					if (auto ids = change.name in parent.idsByLeaf)
+						foreach (id; (*ids).dup)
+							if (auto pe = id in entries)
+								pe.handler();
+					foreach (id; parent.idsByLeaf.get(""w, []).dup)
+						if (auto pe = id in entries)
+							pe.handler();
+				}
+			};
+			watcher.handleOverflow = {
+				foreach (ids; parent.idsByLeaf.values)
+					foreach (id; ids.dup)
+						if (auto pe = id in entries)
+							pe.handler();
+			};
+			watcher.handleEnd = (uint) { _handleWatchDeath(parent); };
+			watcher.start();
+			parent.dirWatch = watcher;
 		}
 
 		void _teardownOsWatch(ParentWatch parent)
 		{
-			parent.dirWatch.cancel();
+			parent.dirWatch.close();
+		}
+
+		void _handleWatchDeath(ParentWatch parent)
+		{
+			// Remove registrations before calling handlers that may re-enter.
+			void delegate()[] allHandlers;
+			foreach (ids; parent.idsByLeaf)
+				foreach (id; ids)
+				{
+					allHandlers ~= entries[id].handler;
+					entries.remove(id);
+				}
+
+			parent.idsByLeaf = null;
+			parents.remove(parent.parentPath);
+
+			foreach (h; allHandlers)
+				h();
 		}
 	}
 	else static if (backend == Backend.polling)
@@ -866,7 +711,7 @@ debug(ae_unittest) unittest
 		write(buildPath(directory, "priming"), "");
 		Sleep(100);
 		foreach (i; 0 .. 2000)
-			write(buildPath(directory, "noise-" ~ i.to!string), "");
+			write(buildPath(directory, "overflow-noise-" ~ i.to!string), "");
 		Sleep(100);
 	}
 	else
