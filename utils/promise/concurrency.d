@@ -32,7 +32,7 @@ Promise!(T, E) threadAsync(T, E = Exception)(
 )
 if (!is(T == return))
 {
-	return threadAsync(
+	return threadAsync!(T, E)(
 		{ return value; },
 		resolutionThread,
 	);
@@ -45,7 +45,7 @@ Promise!(T, E) threadAsync(T, E = Exception)(
 )
 if (!is(T == return))
 {
-	auto p = new Promise!T;
+	auto p = new Promise!(T, E);
 	auto mainThread = resolutionThread ? resolutionThread : new ThreadAnchor(No.daemon);
 	Thread t;
 	t = new Thread({
@@ -57,7 +57,7 @@ if (!is(T == return))
 				p.fulfill(result.tupleof);
 			});
 		}
-		catch (Exception e)
+		catch (E e)
 			mainThread.runAsync({
 				t.join();
 				p.reject(e);
@@ -75,7 +75,7 @@ Promise!(T, E) threadAsync(T, E = Exception)(T function() value)
 if (!is(T == return))
 {
 	import std.functional : toDelegate;
-	return threadAsync(value.toDelegate);
+	return threadAsync!(T, E)(value.toDelegate);
 }
 
 debug(ae_unittest) unittest
@@ -90,6 +90,27 @@ debug(ae_unittest) unittest
 
 	socketManager.loop();
 	assert(ok == 3, [cast(char)('0'+ok)]);
+}
+
+debug(ae_unittest) unittest
+{
+	import ae.net.asockets : socketManager;
+
+	static class Narrow : Exception
+	{
+		this() { super("narrow"); }
+	}
+
+	static int fail() { throw new Narrow; }
+
+	Narrow lazyRejection, functionRejection;
+	threadAsync!(int, Narrow)(fail()).then((int) { assert(false); },
+		(Narrow e) { lazyRejection = e; });
+	threadAsync!(int, Narrow)(&fail).then((int) { assert(false); },
+		(Narrow e) { functionRejection = e; });
+
+	socketManager.loop();
+	assert(lazyRejection && functionRejection);
 }
 
 // ****************************************************************************
