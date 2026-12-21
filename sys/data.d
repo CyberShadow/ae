@@ -87,10 +87,15 @@ private:
 	// No pure due to https://issues.dlang.org/show_bug.cgi?id=23959
 	static T[] allocateMemory(U)(out Memory memory, size_t initialSize, size_t capacity, scope void delegate(Unqual!U[] contents) /*pure*/ @safe nothrow @nogc fill)
 	{
-		if (capacity * T.sizeof < OSAllocator.pageSize)
-			memory = unmanagedNew!CMemory(initialSize * T.sizeof, capacity * T.sizeof);
+		debug (AE_DEBUG_DATA_GUARD)
+			memory = unmanagedNew!GuardMemory(initialSize * T.sizeof, capacity * T.sizeof);
 		else
-			memory = unmanagedNew!OSMemory(initialSize * T.sizeof, capacity * T.sizeof);
+		{
+			if (capacity * T.sizeof < OSAllocator.pageSize)
+				memory = unmanagedNew!CMemory(initialSize * T.sizeof, capacity * T.sizeof);
+			else
+				memory = unmanagedNew!OSMemory(initialSize * T.sizeof, capacity * T.sizeof);
+		}
 		fill(cast(Unqual!U[])memory.contents);
 		return cast(T[])memory.contents;
 	}
@@ -1517,6 +1522,111 @@ private struct CAllocator
 /// Used for small objects.
 alias CMemory = DynamicMemory!CAllocator;
 
+debug (AE_DEBUG_DATA_GUARD)
+{
+	// AE_DEBUG_DATA_GUARD: fault on stale access to freed Data memory.
+	//
+	// Every Data allocation, however small, gets its own page mapping,
+	// with the payload placed so that it ends right before an inaccessible
+	// guard page (overruns past the capacity fault too; capacity is rounded
+	// up to 16 bytes for alignment). On free, the mapping is never unmapped:
+	// its physical memory is released and the whole range becomes
+	// inaccessible but stays reserved, so the address is never reused and
+	// any later read or write through a retained slice faults at the access
+	// site.
+	//
+	// Freed ranges thus cost only address space and kernel mapping entries.
+	// On Linux, each live allocation uses up to two mappings (payload and
+	// guard page), and adjacent freed ranges merge. If the process exceeds
+	// `vm.max_map_count` (65530 in the kernel default; systemd raises it to
+	// 1048576), allocations fail with an out-of-memory error; raise the
+	// limit in that case. On Windows, reservations are made with 64 KiB
+	// granularity.
+	//
+	// To get a stack trace for a fault on Linux, call druntime's
+	// `etc.linux.memoryerror.registerMemoryErrorHandler()` at startup: the
+	// fault is then thrown as an `InvalidPointerError` whose trace points at
+	// the access. Alternatively, build with `-g`, enable core dumps, and use
+	// `bt` in GDB.
+
+	private alias GuardMemory = DynamicMemory!GuardAllocator;
+
+	private struct GuardAllocator
+	{
+		import core.stdc.stdlib : abort;
+		version (linux)
+			import core.sys.linux.sys.mman : MAP_ANON, MAP_NORESERVE;
+
+		static size_t roundUp(size_t n, size_t alignment) @nogc nothrow
+		{
+			return (n + alignment - 1) & ~(alignment - 1);
+		}
+
+		static void* allocate(ref size_t size) @nogc nothrow
+		{
+			auto pageSize = OSAllocator.pageSize;
+			if (size > size_t.max - 2 * pageSize)
+				return null;
+			auto capacity = roundUp(size, 16);
+			auto payload = roundUp(capacity, pageSize);
+			auto length = payload + pageSize;
+
+			version (Windows)
+			{
+				auto base = VirtualAlloc(null, length, MEM_RESERVE, PAGE_NOACCESS);
+				if (base is null)
+					return null;
+				if (VirtualAlloc(base, payload, MEM_COMMIT, PAGE_READWRITE) is null)
+				{
+					if (!VirtualFree(base, 0, MEM_RELEASE))
+						abort();
+					return null;
+				}
+			}
+			else
+			{
+				auto base = mmap(null, length, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+				if (base == MAP_FAILED)
+					return null;
+				if (mprotect(base, payload, PROT_READ | PROT_WRITE) != 0)
+				{
+					if (munmap(base, length) != 0)
+						abort();
+					return null;
+				}
+			}
+
+			size = capacity;
+			return base + payload - capacity;
+		}
+
+		static void deallocate(void* p, size_t size) @nogc nothrow
+		{
+			auto pageSize = OSAllocator.pageSize;
+			auto payload = roundUp(size, pageSize);
+			auto base = p + size - payload;
+
+			version (Windows)
+			{
+				if (!VirtualFree(base, payload, MEM_DECOMMIT))
+					abort();
+			}
+			else
+			{
+				// Replace the mapping in one syscall, so no thread can
+				// access discarded pages between dropping and protecting them.
+				enum flags = MAP_PRIVATE | MAP_ANON | MAP_FIXED;
+				version (linux)
+					enum guardFlags = flags | MAP_NORESERVE;
+				else
+					enum guardFlags = flags;
+				if (mmap(base, payload + pageSize, PROT_NONE, guardFlags, -1, 0) != base)
+					abort();
+			}
+		}
+	}
+}
+
 // ************************************************************************
 
 debug(DATA_REFCOUNT) import ae.utils.exception, ae.sys.memory, core.stdc.stdio;
@@ -1604,5 +1714,112 @@ public:
 
 		fprintf(stderr, "============================================================\n\n");
 		fflush(stderr);
+	}
+}
+
+// ************************************************************************
+
+debug (AE_DEBUG_DATA_GUARD)
+{
+	version (Posix)
+	{
+		debug (ae_unittest) private void expectDataGuardFault(scope void delegate() access, string message)
+		{
+			import core.sys.posix.signal : signal, SIG_DFL, SIG_ERR, SIGSEGV;
+			import core.sys.posix.sys.resource : RLIMIT_CORE, rlimit, setrlimit;
+			import core.sys.posix.sys.wait : waitpid, WIFSIGNALED, WTERMSIG;
+			import core.sys.posix.unistd : fork, _exit;
+
+			auto child = fork();
+			assert(child >= 0, "fork failed");
+			if (child == 0)
+			{
+				rlimit noCore;
+				if (setrlimit(RLIMIT_CORE, &noCore) != 0)
+					_exit(2);
+				// The unittest runner can install its own SIGSEGV reporter.
+				if (signal(SIGSEGV, SIG_DFL) == SIG_ERR)
+					_exit(2);
+				access();
+				_exit(0);
+			}
+
+			int status;
+			auto waited = waitpid(child, &status, 0);
+			assert(waited == child, "waitpid failed");
+			assert(WIFSIGNALED(status) && WTERMSIG(status) == SIGSEGV, message);
+		}
+
+		debug(ae_unittest) unittest
+		{
+			import core.volatile : volatileLoad;
+
+			foreach (size; [size_t(1), OSAllocator.pageSize + 1])
+			{
+				auto data = Data(size);
+				ubyte* address;
+				// Deliberately retain a pointer beyond the borrow and the owning Data.
+				data.enter((scope contents) @trusted {
+					address = cast(ubyte*)cast(size_t)contents.ptr;
+				});
+				data.clear();
+				expectDataGuardFault({ volatileLoad(address); }, "Stale Data read did not fault");
+			}
+		}
+
+		debug(ae_unittest) unittest
+		{
+			import core.volatile : volatileStore;
+
+			auto data = Data(1);
+			auto address = data.unsafeContents.ptr;
+			data.clear();
+			expectDataGuardFault({ volatileStore(address, ubyte(42)); }, "Stale Data write did not fault");
+		}
+
+		debug(ae_unittest) unittest
+		{
+			import core.volatile : volatileLoad;
+
+			foreach (size; [size_t(1), OSAllocator.pageSize + 1])
+			{
+				auto data = Data(size);
+				data.length = data.capacity;
+				auto end = data.unsafeContents.ptr + data.length;
+				expectDataGuardFault({ volatileLoad(end); }, "Read one byte past Data capacity did not fault");
+			}
+		}
+
+		debug(ae_unittest) unittest
+		{
+			import core.volatile : volatileLoad;
+
+			auto data = Data([ubyte(42)]);
+			auto oldAddress = data.unsafeContents.ptr;
+			auto tail = new ubyte[data.capacity];
+			tail[] = 7;
+			data ~= tail;
+			assert(data.unsafeContents.ptr != oldAddress);
+			assert(data.length == tail.length + 1);
+			assert(data.unsafeContents[0] == 42);
+			assert(data.unsafeContents[1 .. $] == tail);
+			expectDataGuardFault({ volatileLoad(oldAddress); }, "Read through a borrow invalidated by append did not fault");
+		}
+	}
+
+	debug(ae_unittest) unittest
+	{
+		auto data = Data(1, 16);
+		data.unsafeContents[0] = 1;
+		auto address = data.unsafeContents.ptr;
+		data ~= [ubyte(2), 3];
+		assert(data.unsafeContents.ptr == address);
+		assert(data.unsafeContents == [ubyte(1), 2, 3]);
+
+		auto slice = data[1 .. $];
+		auto joined = slice ~ Data([ubyte(4)]);
+		auto copy = joined.toGC();
+		joined.clear();
+		assert(copy == [ubyte(2), 3, 4]);
 	}
 }
