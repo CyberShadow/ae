@@ -131,6 +131,7 @@ pragma(lib, "Mswsock");
 enum WSA_IO_PENDING             = 997;
 enum ERROR_NETNAME_DELETED      = 64;
 enum ERROR_NO_DATA              = 232;
+enum ERROR_NOTIFY_ENUM_DIR      = 1022;
 
 // AcceptEx constants
 enum WSA_FLAG_OVERLAPPED        = 0x01;

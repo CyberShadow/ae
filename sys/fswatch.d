@@ -87,7 +87,7 @@ else static if (backend == Backend.iocp)
 	import ae.net.asockets : IocpParticipant, IocpOp, IocpOpKind;
 	import core.sys.windows.windows;
 	import ae.sys.windows.text : fromWString;
-	import ae.sys.windows.iocp : CancelIoEx;
+	import ae.sys.windows.iocp : CancelIoEx, ERROR_NOTIFY_ENUM_DIR;
 }
 else static if (backend == Backend.polling)
 {
@@ -166,6 +166,15 @@ static if (backend == Backend.iocp)
 				return;
 			}
 
+			if (status == ERROR_NOTIFY_ENUM_DIR || (status == 0 && bytes == 0))
+			{
+				// Kernel buffer overflow: fire all handlers, then re-arm.
+				_fireAllHandlers();
+				if (!_armRead())
+					_handleWatchDeath();
+				return;
+			}
+
 			if (status != 0)
 			{
 				// Implicit watch death: directory removed, volume unmounted, etc.
@@ -175,15 +184,6 @@ static if (backend == Backend.iocp)
 
 			if (_parent is null)
 				return;
-
-			if (bytes == 0)
-			{
-				// Kernel buffer overflow: fire all handlers, then re-arm.
-				_fireAllHandlers();
-				if (!_armRead())
-					_handleWatchDeath();
-				return;
-			}
 
 			// Walk FILE_NOTIFY_INFORMATION records.
 			size_t offset = 0;
@@ -818,4 +818,61 @@ debug(ae_unittest) unittest
 	// With no live watches, loop() must return without hanging.
 	socketManager.loop();
 	// If we get here, the test passed.
+}
+
+// An overflow must leave the leaf watch registered for future changes.
+debug(ae_unittest) unittest
+{
+	import ae.net.asockets : loopWithWatchdog;
+	import std.conv : to;
+	import std.file : append, mkdir, rmdir, rmdirRecurse, write;
+	import std.path : buildPath;
+
+	enum directory = "tmp-fswatch-overflow";
+	enum leaf = buildPath(directory, "watched");
+	mkdir(directory);
+	scope(exit) rmdirRecurse(directory);
+	auto baseline = fsWatcher.parents.length;
+
+	int calls;
+	FsWatcher.WatchDescriptor wd;
+	wd = fsWatcher.watch(leaf, () {
+		calls++;
+		assert(fsWatcher.parents.length == baseline + 1,
+			"overflow removed the watched parent");
+		if (calls == 1)
+		{
+			static if (backend == Backend.iocp)
+			{
+				assert(!leaf.exists, "the overflow callback must precede leaf creation");
+				append(leaf, "second change");
+			}
+			else
+				rmdir(leaf);
+		}
+		else
+		{
+			assert(leaf.exists == (backend == Backend.iocp));
+			fsWatcher.unwatch(wd);
+		}
+	});
+
+	static if (backend == Backend.iocp)
+	{
+		import core.sys.windows.windows : Sleep;
+
+		// Complete the outstanding read, then overflow the OS buffer before
+		// the loop dispatches that completion and issues another read.
+		write(buildPath(directory, "priming"), "");
+		Sleep(100);
+		foreach (i; 0 .. 2000)
+			write(buildPath(directory, "noise-" ~ i.to!string), "");
+		Sleep(100);
+	}
+	else
+		mkdir(leaf);
+
+	loopWithWatchdog("leaf watch did not deliver a change after rescan");
+	assert(calls == 2);
+	assert(fsWatcher.parents.length == baseline);
 }
