@@ -2375,7 +2375,7 @@ static if (eventLoopMechanism == EventLoopMechanism.iocp)
 			import std.conv : to;
 
 			assert(_state == ConnectionState.disconnected,
-			       "connect on a " ~ _state.to!string ~ " pipe");
+				"connect on a " ~ _state.to!string ~ " pipe");
 			assert(!socketManager.hasIocpOps(this),
 				"previous IOCP generation has not drained");
 			_state = ConnectionState.connecting;
@@ -2432,7 +2432,7 @@ static if (eventLoopMechanism == EventLoopMechanism.iocp)
 		override void send(scope Data[] data, int priority = IConnection.DEFAULT_PRIORITY)
 		{
 			assert(_state == ConnectionState.connected,
-			       "send on a " ~ _state.to!string ~ " pipe");
+				"send on a " ~ _state.to!string ~ " pipe");
 			_outQueue[priority] ~= data;
 			if (!_writePending && !_drainScheduled)
 			{
@@ -2454,7 +2454,7 @@ static if (eventLoopMechanism == EventLoopMechanism.iocp)
 			DisconnectType type = DisconnectType.requested)
 		{
 			assert(_state.disconnectable,
-			       "disconnect on a " ~ _state.to!string ~ " pipe");
+				"disconnect on a " ~ _state.to!string ~ " pipe");
 			if ((_writePending || _drainScheduled) && type == DisconnectType.requested)
 			{
 				// Flush in-flight write and any queued sends, then close.
@@ -2856,7 +2856,7 @@ static if (eventLoopMechanism == EventLoopMechanism.iocp)
 			_pendingHandle = CreateNamedPipeW(pipeName.toUTF16z,
 				PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
 				PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT
-				    | PIPE_REJECT_REMOTE_CLIENTS,
+					| PIPE_REJECT_REMOTE_CLIENTS,
 				PIPE_UNLIMITED_INSTANCES,
 				outBufferSize, inBufferSize, 0,
 				securityAttributes);
@@ -2898,7 +2898,7 @@ static if (eventLoopMechanism == EventLoopMechanism.iocp)
 			}
 
 			if (_pendingHandle !is null
-			    && _pendingHandle != INVALID_HANDLE_VALUE)
+				&& _pendingHandle != INVALID_HANDLE_VALUE)
 			{
 				CloseHandle(_pendingHandle);
 				_pendingHandle = null;
@@ -2972,7 +2972,7 @@ static if (eventLoopMechanism == EventLoopMechanism.iocp)
 				_pendingHandle = CreateNamedPipeW(pipeName.toUTF16z,
 					PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
 					PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT
-					    | PIPE_REJECT_REMOTE_CLIENTS,
+						| PIPE_REJECT_REMOTE_CLIENTS,
 					PIPE_UNLIMITED_INSTANCES,
 					outBufferSize, inBufferSize, 0,
 					securityAttributes);
@@ -3005,7 +3005,7 @@ static if (eventLoopMechanism == EventLoopMechanism.iocp)
 				// statuses indicate unexpected errors. Either way, clean up.
 				_listening = false;
 				if (_pendingHandle !is null
-				    && _pendingHandle != INVALID_HANDLE_VALUE)
+					&& _pendingHandle != INVALID_HANDLE_VALUE)
 				{
 					CloseHandle(_pendingHandle);
 					_pendingHandle = null;
@@ -3194,11 +3194,11 @@ static if (eventLoopMechanism == EventLoopMechanism.iocp)
 		HANDLE makePipePair(out HANDLE clientOut)
 		{
 			auto name = format(`\\.\pipe\ae-iocp-wpc-%s-%s`,
-			                   GetCurrentProcessId(), pipeSeq++).toUTF16z;
+				GetCurrentProcessId(), pipeSeq++).toUTF16z;
 			auto srv = CreateNamedPipeW(name,
 				PIPE_ACCESS_DUPLEX_ | FILE_FLAG_OVERLAPPED_,
 				PIPE_TYPE_BYTE_ | PIPE_READMODE_BYTE_ | PIPE_WAIT_
-				    | PIPE_REJECT_REMOTE_CLIENTS,
+					| PIPE_REJECT_REMOTE_CLIENTS,
 				PIPE_UNLIMITED_INSTANCES_, 65536, 65536, 0, null);
 			assert(srv != INVALID_HANDLE_VALUE, "CreateNamedPipeW failed");
 			auto cli = CreateFileW(name,
@@ -3239,7 +3239,7 @@ static if (eventLoopMechanism == EventLoopMechanism.iocp)
 			socketManager.loop();
 
 			assert(received == "highmediumlow",
-			       "priority ordering wrong: got `" ~ received ~ "`");
+				"priority ordering wrong: got `" ~ received ~ "`");
 			assert(senderDone,   "sender never disconnected");
 			assert(receiverDone, "receiver never disconnected");
 		}
@@ -3270,7 +3270,7 @@ static if (eventLoopMechanism == EventLoopMechanism.iocp)
 			socketManager.loop();
 
 			assert(received == "aaabbbccc",
-			       "queued-sends ordering wrong: got `" ~ received ~ "`");
+				"queued-sends ordering wrong: got `" ~ received ~ "`");
 			assert(receiverDone, "receiver never disconnected");
 		}
 
@@ -3302,13 +3302,13 @@ static if (eventLoopMechanism == EventLoopMechanism.iocp)
 			// disconnect(requested) while drain is scheduled but not yet started.
 			sender.disconnect("flush-test", DisconnectType.requested);
 			assert(sender.state == ConnectionState.disconnecting
-			    || sender.state == ConnectionState.disconnected,
-			       "expected disconnecting or disconnected after flush-disconnect");
+				|| sender.state == ConnectionState.disconnected,
+				"expected disconnecting or disconnected after flush-disconnect");
 
 			socketManager.loop();
 
 			assert(received == "xyz",
-			       "mid-send disconnect did not flush data: got `" ~ received ~ "`");
+				"mid-send disconnect did not flush data: got `" ~ received ~ "`");
 			assert(senderDone,   "sender never disconnected");
 			assert(receiverDone, "receiver never disconnected");
 		}
@@ -3327,7 +3327,7 @@ static if (eventLoopMechanism == EventLoopMechanism.iocp)
 		string makeName()
 		{
 			return format(`\\.\pipe\ae-iocp-nps-%s-%s`,
-			              GetCurrentProcessId(), seq++);
+				GetCurrentProcessId(), seq++);
 		}
 
 		// --- Subtest 1: deferred-connect round-trip --------------------------
@@ -3356,7 +3356,7 @@ static if (eventLoopMechanism == EventLoopMechanism.iocp)
 
 			auto client = new WindowsPipeConnection();
 			assert(client.state == ConnectionState.disconnected,
-			       "no-arg ctor did not start in disconnected state");
+				"no-arg ctor did not start in disconnected state");
 
 			client.handleConnect = () {
 				clientConnectFired = true;
