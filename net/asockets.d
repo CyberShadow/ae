@@ -1337,6 +1337,22 @@ static if (eventLoopMechanism == EventLoopMechanism.iocp)
 			takeIocpRetention(&op.overlapped, owner);
 		}
 
+		// The operation must already be retained by owner.
+		package(ae) void postSyntheticIocpCompletion(IocpOp* op, Object owner, uint win32Error)
+		{
+			import std.conv : to;
+
+			// NTSTATUS_FROM_WIN32 preserves the Win32 code in FACILITY_NTWIN32.
+			op.overlapped.Internal = win32Error ? (0xC0070000 | (win32Error & 0xFFFF)) : 0;
+			if (!PostQueuedCompletionStatus(getIocpPort(), 0,
+				cast(ULONG_PTR)cast(void*)owner, &op.overlapped))
+			{
+				auto err = GetLastError();
+				rollbackIocpSubmission(op, owner);
+				throw new Exception("PostQueuedCompletionStatus failed: " ~ err.to!string);
+			}
+		}
+
 		package(ae) void retireIocpOps(Object owner)
 		{
 			enforce(owner !is null, "null IOCP retirement owner");
@@ -2284,6 +2300,8 @@ static if (eventLoopMechanism == EventLoopMechanism.iocp)
 	/// Full IConnection implementation for Windows pipe HANDLEs.
 	/// The caller is responsible for opening the HANDLE with
 	/// FILE_FLAG_OVERLAPPED (e.g. via CreateNamedPipeW + CreateFileW).
+	/// Setting handlers does not invoke other handlers synchronously.
+	/// Read failures, including immediate EOF, are reported from the event loop.
 	public class WindowsPipeConnection : IocpParticipant, IConnection
 	{
 		// --- State machine ---------------------------------------------------
@@ -2495,7 +2513,7 @@ static if (eventLoopMechanism == EventLoopMechanism.iocp)
 				if (status == ERROR_OPERATION_ABORTED || _state == ConnectionState.disconnected)
 					return;
 				if (status == ERROR_BROKEN_PIPE || status == ERROR_HANDLE_EOF
-				    || status == ERROR_PIPE_NOT_CONNECTED || bytes == 0)
+					|| status == ERROR_PIPE_NOT_CONNECTED || (status == 0 && bytes == 0))
 				{
 					_doClose("EOF", DisconnectType.graceful);
 					return;
@@ -2554,15 +2572,8 @@ static if (eventLoopMechanism == EventLoopMechanism.iocp)
 			auto err = GetLastError();
 			if (err == ERROR_IO_PENDING)
 				return;
-			socketManager.rollbackIocpSubmission(&_readOp, this);
-			_readPending = false;
-			if (err == ERROR_BROKEN_PIPE || err == ERROR_HANDLE_EOF
-			    || err == ERROR_PIPE_NOT_CONNECTED)
-			{
-				_doClose("EOF", DisconnectType.graceful);
-				return;
-			}
-			_doClose("ReadFile failed", DisconnectType.error);
+			scope (failure) _readPending = false;
+			socketManager.postSyntheticIocpCompletion(&_readOp, this, err);
 		}
 
 		private void _drainQueue()
@@ -2926,16 +2937,8 @@ static if (eventLoopMechanism == EventLoopMechanism.iocp)
 						continue;
 					case ERROR_PIPE_CONNECTED:
 						_connectOp.overlapped = OVERLAPPED.init;
-						if (!PostQueuedCompletionStatus(socketManager.getIocpPort(), 0,
-							cast(ULONG_PTR)cast(void*)this, &_connectOp.overlapped))
-						{
-							auto postErr = GetLastError();
-							socketManager.rollbackIocpSubmission(&_connectOp, this);
-							_pending = false;
-							throw new Exception(
-								"ConnectNamedPipe failed on " ~ pipeName
-								~ ": " ~ postErr.to!string);
-						}
+						scope (failure) _pending = false;
+						socketManager.postSyntheticIocpCompletion(&_connectOp, this, 0);
 						return;
 					default:
 						socketManager.rollbackIocpSubmission(&_connectOp, this);
@@ -3028,6 +3031,147 @@ static if (eventLoopMechanism == EventLoopMechanism.iocp)
 	}
 
 	// -----------------------------------------------------------------------
+	// Reproduce a synchronous broken-pipe read with a native client that has
+	// closed after connecting but before the connection installs read interest.
+	debug(ae_unittest) private WindowsPipeConnection openAbandonedTestPipe()
+	{
+		import std.format : format;
+		import std.utf : toUTF16z;
+
+		static int sequence;
+		auto name = format(`\\.\pipe\ae-abandoned-read-%s-%s`,
+			GetCurrentProcessId(), sequence++);
+		auto handle = CreateNamedPipeW(name.toUTF16z,
+			PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+			PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+			1, 4096, 4096, 0, null);
+		assert(handle != INVALID_HANDLE_VALUE, "could not create pipe for broken-read test");
+		auto client = CreateFileW(name.toUTF16z, GENERIC_READ | GENERIC_WRITE,
+			0, null, OPEN_EXISTING, 0, null);
+		assert(client != INVALID_HANDLE_VALUE, "could not open client for broken-read test");
+		OVERLAPPED connectOp;
+		auto connected = ConnectNamedPipe(handle, &connectOp);
+		assert(!connected && GetLastError() == ERROR_PIPE_CONNECTED);
+		assert(CloseHandle(client));
+		return new WindowsPipeConnection(handle);
+	}
+
+	debug(ae_unittest) unittest
+	{
+		auto baseline = socketManager.iocpRetentions.length;
+		auto connection = openAbandonedTestPipe();
+		auto op = &connection._readOp;
+		connection._readDataHandler = (Data) { assert(false, "read error delivered data"); };
+		connection._readPending = true;
+		socketManager.retainIocpOp(op, connection);
+		int disconnects;
+		connection.handleDisconnect = (string reason, DisconnectType type) {
+			assert(type == DisconnectType.error && reason == "ReadFile failed", reason);
+			disconnects++;
+		};
+
+		socketManager.postSyntheticIocpCompletion(op, connection, ERROR_ACCESS_DENIED);
+		loopWithWatchdog("non-EOF read error was not delivered by the loop");
+		assert(disconnects == 1 && connection.state == ConnectionState.disconnected);
+		assert(socketManager.iocpRetentions.length == baseline);
+	}
+
+	debug(ae_unittest) unittest
+	{
+		auto baseline = socketManager.iocpRetentions.length;
+		auto connection = openAbandonedTestPipe();
+		connection.handleReadData = (Data) { assert(false, "closed client sent data"); };
+
+		int disconnects;
+		connection.handleDisconnect = (string reason, DisconnectType type) {
+			assert(type == DisconnectType.graceful && reason == "EOF", reason);
+			disconnects++;
+		};
+		assert(connection.state == ConnectionState.connected,
+			"setting the read handler closed the pipe before its disconnect handler could run");
+		assert(disconnects == 0);
+
+		loopWithWatchdog("broken-pipe EOF was not delivered by the loop");
+		assert(disconnects == 1, "expected one disconnect after installing the handler");
+		assert(connection.state == ConnectionState.disconnected);
+		assert(socketManager.iocpRetentions.length == baseline);
+	}
+
+	debug(ae_unittest) unittest
+	{
+		auto baseline = socketManager.iocpRetentions.length;
+		auto connection = openAbandonedTestPipe();
+		connection.handleReadData = (Data) { assert(false, "closed client sent data"); };
+
+		int disconnects;
+		connection.handleDisconnect = (string, DisconnectType type) {
+			assert(type == DisconnectType.requested);
+			disconnects++;
+		};
+
+		connection.disconnect();
+		assert(disconnects == 1, "requested disconnect did not reach the handler");
+		loopWithWatchdog("pending EOF did not drain after requested disconnect");
+		assert(disconnects == 1, "pending EOF delivered a second disconnect");
+		assert(socketManager.iocpRetentions.length == baseline);
+	}
+
+	debug(ae_unittest) unittest
+	{
+		import std.format : format;
+		import std.utf : toUTF16z;
+
+		auto name = format(`\\.\pipe\ae-early-accepted-close-%s`, GetCurrentProcessId());
+		auto baseline = socketManager.iocpRetentions.length;
+		auto server = new NamedPipeServer(name);
+		auto next = new WindowsPipeConnection;
+		int accepts, earlyDisconnects, echoes;
+		server.handleAccept = (WindowsPipeConnection incoming) {
+			switch (++accepts)
+			{
+				case 1:
+					incoming.handleReadData = (Data) { assert(false, "first client sent data"); };
+					incoming.handleDisconnect = (string reason, DisconnectType type) {
+						assert(type == DisconnectType.graceful && reason == "EOF", reason);
+						earlyDisconnects++;
+						next.connect(name);
+					};
+					break;
+				case 2:
+					incoming.handleReadData = (Data data) {
+						assert(data.unsafeContents == cast(immutable ubyte[])"X");
+						incoming.send(Data(cast(immutable ubyte[])"X"));
+					};
+					incoming.handleDisconnect = (string reason, DisconnectType type) {
+						assert(type == DisconnectType.graceful, reason);
+						server.close();
+					};
+					break;
+				default:
+					assert(false, "expected only two accepted clients");
+			}
+		};
+		next.handleConnect = { next.send(Data(cast(immutable ubyte[])"X")); };
+		next.handleReadData = (Data data) {
+			assert(data.unsafeContents == cast(immutable ubyte[])"X");
+			echoes++;
+			next.disconnect();
+		};
+		next.handleDisconnect = (string reason, DisconnectType type) {
+			assert(type == DisconnectType.requested, reason);
+		};
+
+		server.listen();
+		auto first = CreateFileW(name.toUTF16z, GENERIC_READ | GENERIC_WRITE,
+			0, null, OPEN_EXISTING, 0, null);
+		assert(first != INVALID_HANDLE_VALUE, "could not open first pipe client");
+		assert(CloseHandle(first));
+
+		loopWithWatchdog("server did not serve the next client after early disconnect");
+		assert(accepts == 2 && earlyDisconnects == 1 && echoes == 1);
+		assert(socketManager.iocpRetentions.length == baseline);
+	}
+
 	// WindowsPipeConnection unittests
 	// -----------------------------------------------------------------------
 
@@ -8899,6 +9043,9 @@ debug(ae_unittest) version (Windows) unittest
 		enum ULONG_PTR unmapped = 0xDEADBEEF;
 
 		assert(normalizeIocpStatus(success) == 0);
+		foreach (error; [ERROR_BROKEN_PIPE, ae.sys.windows.iocp.ERROR_NO_DATA, ERROR_ACCESS_DENIED])
+			assert(normalizeIocpStatus(0xC0070000u | error) == error,
+				format("encoded Win32 error %s did not round-trip", error));
 		assert(normalizeIocpStatus(cancelled) == ERROR_OPERATION_ABORTED);
 		assert(normalizeIocpStatus(unmapped) == ERROR_MR_MID_NOT_FOUND,
 			format("unmapped raw IOCP status 0x%08X", unmapped));
