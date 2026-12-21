@@ -24,7 +24,9 @@ import ae.utils.meta;
 import ae.utils.promise;
 
 /// Evaluate `value` in a new thread.
-/// The promise is resolved in the current (calling) thread.
+/// The promise is resolved on the resolution thread, which defaults to the
+/// calling thread. Throwables of type `E` reject the promise. Any other
+/// throwable escaping `value` is rethrown from the resolution thread's event loop.
 // TODO: is using lazy OK for this? https://issues.dlang.org/show_bug.cgi?id=23923
 Promise!(T, E) threadAsync(T, E = Exception)(
 	lazy T value,
@@ -49,6 +51,13 @@ if (!is(T == return))
 	auto mainThread = resolutionThread ? resolutionThread : new ThreadAnchor(No.daemon);
 	Thread t;
 	t = new Thread({
+		scope(failure)
+		{
+			mainThread.runAsync({ t.join(); });
+			if (resolutionThread is null)
+				mainThread.close();
+		}
+
 		try
 		{
 			auto result = value().voidStruct;
@@ -111,6 +120,28 @@ debug(ae_unittest) unittest
 
 	socketManager.loop();
 	assert(lazyRejection && functionRejection);
+}
+
+debug(ae_unittest) unittest
+{
+	import ae.net.asockets : socketManager;
+
+	auto workerError = new Error("boom");
+	bool fulfilled, rejected;
+	threadAsync(() { throw workerError; }).then(
+		{ fulfilled = true; },
+		(e) { rejected = true; },
+	);
+
+	Error caught;
+	try
+		socketManager.loop();
+	catch (Error e)
+		caught = e;
+	assert(caught is workerError, "the worker Error did not reach the resolution thread");
+
+	socketManager.loop();
+	assert(!fulfilled && !rejected, "the promise settled after a worker Error");
 }
 
 // ****************************************************************************
