@@ -281,9 +281,9 @@ private:
 		auto response = so.deserializeTo!JsonRpcResponse;
 		response.source = message;
 
-		if (!response.id)
+		if (!response.id || response.id.type == SO.Type.null_)
 		{
-			// Response without ID indicates peer couldn't parse request
+			// Response with a null or missing ID indicates peer couldn't parse request
 			string reason = "Peer error without request ID";
 			if (response.isError)
 				reason = response.error.get.message;
@@ -919,4 +919,15 @@ debug(ae_unittest) unittest
 	assert(conn.sent == ["[" ~ expected.join(",") ~ `,{"jsonrpc":"2.0","result":0,"id":3},`
 		~ invalid("Can't parse JsonRpcRequest from numeric", "null") ~ "]"], conn.sent.toJson());
 	assert(!conn.disconnected, conn.disconnectReason);
+}
+
+debug(ae_unittest) unittest
+{
+	import std.algorithm.searching : canFind;
+
+	// A peer which couldn't parse a request sends its error with a null id
+	auto conn = new MockConnection;
+	auto codec = new JsonRpcCodec(conn);
+	conn.readHandler(Data(`{"jsonrpc":"2.0","error":{"code":-32700,"message":"Parse error"},"id":null}`.asBytes));
+	assert(conn.disconnected && conn.disconnectReason.canFind("Parse error"), conn.disconnectReason);
 }
