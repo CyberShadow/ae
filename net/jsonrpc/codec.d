@@ -90,9 +90,10 @@ class JsonRpcCodec
 	/// Handler for incoming requests.
 	/// Returns a promise that resolves to the response.
 	/// Called once per request (multiple times for batches).
-	/// A handler which throws affects only its own request, which is
-	/// answered with an error: a `JsonRpcException` sends its `error`,
-	/// anything else an internal error with its message.
+	/// A handler which fails (throws, or returns a rejected promise)
+	/// affects only its own request, which is answered with an error:
+	/// a `JsonRpcException` sends its `error`, anything else an internal
+	/// error with its message.
 	/// Notifications get no response.
 	Promise!JsonRpcResponse delegate(JsonRpcRequest request) handleRequest;
 
@@ -143,7 +144,7 @@ private:
 	Promise!JsonRpcResponse callHandler(JsonRpcRequest request)
 	{
 		try
-			return handleRequest(request);
+			return handleRequest(request).except((Exception e) => errorResponse(request.id, e));
 		catch (Exception e)
 			return resolve(errorResponse(request.id, e));
 	}
@@ -719,5 +720,46 @@ debug(ae_unittest) unittest
 	receive(`{"jsonrpc":"2.0","method":"throw"}`);
 	assert(conn.sent.length == 0, conn.sent.toJson());
 	receive(`[{"jsonrpc":"2.0","method":"throwRpc"}]`);
+	assert(conn.sent.length == 0, conn.sent.toJson());
+}
+
+debug(ae_unittest) unittest
+{
+	import ae.net.asockets : socketManager;
+	import ae.utils.promise : reject, resolve;
+
+	auto conn = new MockConnection;
+	auto codec = new JsonRpcCodec(conn);
+	codec.handleRequest = (JsonRpcRequest request) {
+		if (request.method == "reject")
+			return reject!JsonRpcResponse(new Exception("boom"));
+		if (request.method == "rejectRpc")
+			return reject!JsonRpcResponse(cast(Exception) new JsonRpcException(-32001, "custom"));
+		return resolve(JsonRpcResponse.success(request.id, 0));
+	};
+
+	void receive(string message)
+	{
+		conn.sent = null;
+		conn.readHandler(Data(message.asBytes));
+		socketManager.loop();
+	}
+
+	enum rejected = `{"jsonrpc":"2.0","error":{"code":-32603,"message":"boom"},"id":1}`;
+	enum rejectedRpc = `{"jsonrpc":"2.0","error":{"code":-32001,"message":"custom"},"id":2}`;
+	enum good = `{"jsonrpc":"2.0","result":0,"id":3}`;
+
+	receive(`{"jsonrpc":"2.0","method":"reject","id":1}`);
+	assert(conn.sent == [rejected], conn.sent.toJson());
+	receive(`{"jsonrpc":"2.0","method":"rejectRpc","id":2}`);
+	assert(conn.sent == [rejectedRpc], conn.sent.toJson());
+	receive(`[{"jsonrpc":"2.0","method":"reject","id":1},`
+		~ `{"jsonrpc":"2.0","method":"rejectRpc","id":2},`
+		~ `{"jsonrpc":"2.0","method":"good","id":3}]`);
+	assert(conn.sent == ["[" ~ rejected ~ "," ~ rejectedRpc ~ "," ~ good ~ "]"], conn.sent.toJson());
+
+	receive(`{"jsonrpc":"2.0","method":"reject"}`);
+	assert(conn.sent.length == 0, conn.sent.toJson());
+	receive(`[{"jsonrpc":"2.0","method":"rejectRpc"}]`);
 	assert(conn.sent.length == 0, conn.sent.toJson());
 }
