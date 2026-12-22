@@ -1232,3 +1232,10 @@ debug(ae_unittest) unittest
 	assert(result.keys[0] !is null);
 	assert(result[""] !is null);
 }
+
+debug(ae_unittest) unittest
+{
+	static struct S { string[string] m; }
+	auto result = parseBson!S(toBson(S(["a": "b"])));
+	assert(result.m == ["a": "b"]);
+}

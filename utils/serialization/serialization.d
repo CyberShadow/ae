@@ -752,6 +752,24 @@ struct CustomSerializer(alias Transform = NoSerializeTransform, SerializerOption
 			}
 		}
 
+		// Null keys become empty strings (matching old behavior), and no null
+		// handling is instantiated, so sinks need not handle null events in key
+		// position. A transform of the key type applies to keys too.
+		static struct StringKeyReader(K)
+		{
+			K key;
+
+			void readValue(Sink)(Sink sink)
+			{
+				import ae.utils.array : nonNull;
+				auto text = key.nonNull;
+				static if (Transform!(read, typeof(text)).hasTransform)
+					Transform!(read, typeof(text)).serialize(sink, text);
+				else
+					sink.handle(String!(typeof(text))(text));
+			}
+		}
+
 		static struct AAReader(T, K, V)
 		{
 			T aa;
@@ -761,11 +779,8 @@ struct CustomSerializer(alias Transform = NoSerializeTransform, SerializerOption
 				{
 					static if (isSomeString!K)
 					{
-						// Null string keys become empty strings (matching old behavior)
-						import ae.utils.array : nonNull;
-						auto nonNullKey = k.nonNull;
-						alias KeyReader   = Reader!(typeof(nonNullKey));
-						auto keyReader   = KeyReader  (&nonNullKey);
+						alias KeyReader   = StringKeyReader!K;
+						auto keyReader   = KeyReader  (k);
 					}
 					else
 					{
@@ -791,10 +806,8 @@ struct CustomSerializer(alias Transform = NoSerializeTransform, SerializerOption
 					auto k = key;
 					static if (isSomeString!(typeof(k)))
 					{
-						import ae.utils.array : nonNull;
-						auto nonNullKey = k.nonNull;
-						alias KeyReader   = Reader!(typeof(nonNullKey));
-						auto keyReader   = KeyReader  (&nonNullKey);
+						alias KeyReader   = StringKeyReader!(typeof(k));
+						auto keyReader   = KeyReader  (k);
 					}
 					else
 					{
@@ -2856,4 +2869,96 @@ debug(ae_unittest) unittest
 	assert(encoded.text == "x" && encoded.usedMutable);
 	foreach (text; [coerced.value.text, untyped.value.text, encoded.text])
 		assert(GC.addrOf(text.ptr) !is null);
+}
+
+// A map-like type with one entry.
+debug(ae_unittest) private struct OneEntryMap
+{
+	string key;
+
+	@property string[] keys() { return [key]; }
+	@property int[] values() { return [1]; }
+	int opApply(scope int delegate(string, int) dg) { return dg(key, 1); }
+}
+
+// Null string keys are emitted as empty strings.
+debug(ae_unittest) unittest
+{
+	static struct NameSink
+	{
+		size_t* count;
+
+		void handle(V)(V v)
+		{
+			static if (isProtocolString!V)
+			{
+				assert(v.text[] !is null && v.text.length == 0);
+				(*count)++;
+			}
+			else
+				static assert(false, V.stringof);
+		}
+	}
+
+	static struct KeySink
+	{
+		size_t count;
+
+		void handle(V)(V v)
+		{
+			static if (isProtocolMap!V)
+				v.reader(&this);
+			else static if (isProtocolField!V)
+				v.nameReader(NameSink(&count));
+			else
+				assert(false, V.stringof);
+		}
+	}
+
+	enum asNull = SerializerOptions.NullHandling.asNull;
+	int[string] aa = [cast(string) null: 1];
+
+	static void check(alias S, T)(T value)
+	{
+		KeySink sink;
+		S.Impl!Object.read(&sink, value);
+		assert(sink.count == 1);
+	}
+
+	alias AllAsNull = CustomSerializer!(NoSerializeTransform, SerializerOptions(asNull, asNull, asNull));
+	check!Serializer(aa);
+	check!AllAsNull(aa);
+	check!Serializer(OneEntryMap(null));
+	check!AllAsNull(OneEntryMap(null));
+}
+
+debug(ae_unittest) private template PrefixStrings(alias read, T)
+{
+	enum hasTransform = is(T == string);
+
+	static void serialize(Sink)(Sink sink, auto ref T value)
+	{
+		assert(value !is null);
+		sink.handle(String!string("p_" ~ value));
+	}
+}
+
+// A transform of the key type applies to keys too.
+debug(ae_unittest) unittest
+{
+	import ae.utils.serialization.json : JsonWriter;
+	import ae.utils.textout : StringBuilder;
+
+	static void check(T)(T value, string expected)
+	{
+		JsonWriter!StringBuilder writer;
+		CustomSerializer!PrefixStrings.Impl!Object.read(&writer, value);
+		auto result = writer.finish();
+		assert(result == expected, result);
+	}
+
+	check(["item": 1], `{"p_item":1}`);
+	check(OneEntryMap("item"), `{"p_item":1}`);
+	check([cast(string) null: 1], `{"p_":1}`);
+	check(OneEntryMap(null), `{"p_":1}`);
 }

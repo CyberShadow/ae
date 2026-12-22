@@ -477,3 +477,10 @@ debug(ae_unittest) unittest
 	// TOMLDocument exposes an unordered table.
 	testFieldSkipping!readInto(doc.table.keys);
 }
+
+debug(ae_unittest) unittest
+{
+	static struct S { string[string] m; }
+	auto result = parseToml!S(toTomlDoc(S(["a": "b"])).toString());
+	assert(result.m == ["a": "b"]);
+}
