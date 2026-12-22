@@ -70,6 +70,10 @@ private string normalizeJsonId(ref SO id)
 /// codec.sendRequest(request);  // Send outgoing requests
 /// ---
 ///
+/// Malformed messages are answered with an error if they can only be requests,
+/// i.e. there is a `handleRequest` and no request is awaiting a response.
+/// Otherwise, they close the connection.
+///
 /// When the connection is closed (by the peer, or by the codec itself
 /// due to a protocol error), all requests still awaiting a response are
 /// rejected.
@@ -183,23 +187,40 @@ private:
 		processMessage(message);
 	}
 
+	/// Whether a malformed message can only be a bad request, to be answered with an error.
+	/// While awaiting a response, it could be that response, which then would never arrive.
+	bool canAnswerMalformed() const nothrow
+	{
+		return handleRequest !is null && pendingRequests.length == 0;
+	}
+
 	void processMessage(string message) nothrow
 	{
 		try
 		{
-			const(char)[] text = message;
-			auto so = text.jsonParse!SO;
-			bool isBatch = so.type == SO.Type.array;
+			SO so;
+			try
+			{
+				const(char)[] text = message;
+				so = text.jsonParse!SO;
+			}
+			catch (Exception e)
+			{
+				if (!canAnswerMalformed)
+					throw e;
+				auto response = JsonRpcResponse.failure(SO(null), JsonRpcErrorCode.parseError, "Parse error: " ~ e.msg);
+				conn.send(Data(formatMessage(response).asBytes));
+				return;
+			}
+
+			// An empty array is not a batch, but a single invalid request
+			bool isBatch = so.type == SO.Type.array && so.length > 0;
 
 			// Peek at the first element to distinguish request from response
-			SO* first = isBatch
-				? (so.length > 0 ? &so[0] : null)
-				: (so.type == SO.Type.object ? &so : null);
+			SO* first = isBatch ? &so[0] : &so;
+			bool has(string key) { return first.type == SO.Type.object && key in *first; }
 
-			if (first is null)
-				return;
-
-			if (first.type == SO.Type.object && ("method" in *first))
+			if (has("method") || (canAnswerMalformed && !has("result") && !has("error")))
 				processRequests(so, isBatch, message);
 			else
 				processResponse(so, message);
@@ -930,4 +951,71 @@ debug(ae_unittest) unittest
 	auto codec = new JsonRpcCodec(conn);
 	conn.readHandler(Data(`{"jsonrpc":"2.0","error":{"code":-32700,"message":"Parse error"},"id":null}`.asBytes));
 	assert(conn.disconnected && conn.disconnectReason.canFind("Parse error"), conn.disconnectReason);
+}
+
+debug(ae_unittest) unittest
+{
+	import std.algorithm.searching : canFind;
+	import ae.net.asockets : socketManager;
+	import ae.utils.promise : resolve;
+
+	static immutable malformed = [`{bad`, ``, `[]`, `1`, `{}`, `[1]`, `[1,{"method":"good","id":3}]`];
+	enum error = `{"jsonrpc":"2.0","error":{"code":-32600,"message":"Invalid Request: `;
+	enum noId = `"},"id":null}`;
+	enum numeric = error ~ "Can't parse JsonRpcRequest from numeric" ~ noId;
+
+	Promise!JsonRpcResponse handler(JsonRpcRequest request)
+	{
+		assert(request.method == "good");
+		return resolve(JsonRpcResponse.success(request.id, 0));
+	}
+
+	// A server answers malformed messages, and keeps the connection
+	{
+		auto conn = new MockConnection;
+		auto codec = new JsonRpcCodec(conn);
+		codec.handleRequest = &handler;
+		foreach (message; malformed)
+		{
+			conn.readHandler(Data(message.asBytes));
+			socketManager.loop();
+		}
+		assert(!conn.disconnected, conn.disconnectReason);
+		assert(conn.sent.length == malformed.length, conn.sent.toJson());
+		foreach (sent; conn.sent[0 .. 2])
+		{
+			auto response = parseResponse(sent);
+			assert(response.error.get.code == JsonRpcErrorCode.parseError, sent);
+			assert(response.id.type == SO.Type.null_, sent);
+		}
+		assert(conn.sent[2 .. $] == [
+			error ~ "Can't parse JsonRpcRequest from array" ~ noId,
+			numeric,
+			error ~ "No method" ~ noId,
+			"[" ~ numeric ~ "]",
+			"[" ~ numeric ~ `,{"jsonrpc":"2.0","result":0,"id":3}]`,
+		], conn.sent.toJson());
+
+		// Responses are never answered
+		conn.sent = null;
+		conn.readHandler(Data(`[{"jsonrpc":"2.0","result":0,"id":1}]`.asBytes));
+		assert(conn.disconnected && conn.sent.length == 0, conn.sent.toJson());
+	}
+
+	// When it could be an awaited response, the connection is closed
+	foreach (message; malformed)
+	{
+		auto conn = new MockConnection;
+		auto codec = new JsonRpcCodec(conn);
+		codec.handleRequest = &handler;
+		JsonRpcRequest request;
+		request.method = "m";
+		bool rejected;
+		codec.sendRequest(request).then((JsonRpcResponse r) { assert(false); }, (Exception e) { rejected = true; });
+		conn.sent = null;
+		conn.readHandler(Data(message.asBytes));
+		socketManager.loop();
+		assert(conn.disconnected && rejected, message);
+		assert(conn.sent.length == 0, conn.sent.toJson());
+	}
 }
