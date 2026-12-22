@@ -2517,6 +2517,18 @@ debug(ae_unittest) unittest
 	}
 }
 
+// SerializerOptions: asNull does not apply to static arrays, which cannot be null
+debug(ae_unittest) unittest
+{
+	static struct S { int[1] x; }
+	enum serOpts = SerializerOptions(
+		SerializerOptions.NullHandling.asNull,
+		SerializerOptions.NullHandling.asNull,
+		SerializerOptions.NullHandling.asNull);
+	auto json = toJson!(JsonOptions.init, serOpts)(S());
+	assert(json == `{"x":[0]}`, json);
+}
+
 debug(ae_unittest) unittest
 {
 	static void readInto(Sink)(Sink sink)

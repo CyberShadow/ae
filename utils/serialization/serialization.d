@@ -671,7 +671,7 @@ struct CustomSerializer(alias Transform = NoSerializeTransform, SerializerOption
 			else
 			static if (is(T U : U[]))
 			{
-				static if (options.nullArrayHandling == SerializerOptions.NullHandling.asNull)
+				static if (!isStaticArray!T && options.nullArrayHandling == SerializerOptions.NullHandling.asNull)
 					if (v is null)
 					{
 						sink.handle(Null());
