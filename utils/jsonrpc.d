@@ -19,6 +19,7 @@ module ae.utils.jsonrpc;
 import std.algorithm.iteration : map;
 import std.array : join;
 import std.conv : to;
+import std.exception : enforce;
 import std.typecons : Nullable;
 
 import ae.utils.serialization.json;
@@ -355,14 +356,18 @@ JsonRpcResponse parseResponse(C)(C[] json)
 /// `jsonrpc` is always written as `JSONRPC_VERSION`, whatever the message holds,
 /// and no string member of the envelope is written as null.
 /// Payloads (`params`, `result` and error `data`) are written as they are.
+/// Throws if a request has no `method`.
 string formatMessage(T)(T message) if (is(T == JsonRpcRequest) || is(T == JsonRpcResponse))
 {
+	static if (is(T == JsonRpcRequest))
+		enforce(message.method !is null, "JSON-RPC request has no method");
 	message.jsonrpc = JSONRPC_VERSION;
 	enum options = SerializerOptions(SerializerOptions.NullHandling.asEmpty); // nullStringHandling
 	return message.toJson!(JsonOptions.init, options);
 }
 
-/// Format a batch of requests or responses as JSON
+/// Format a batch of requests or responses as JSON.
+/// Throws if `formatMessage` refuses any item.
 string formatBatch(T)(T[] items) if (is(T == JsonRpcRequest) || is(T == JsonRpcResponse))
 {
 	return "[" ~ items.map!(item => formatMessage(item)).join(",") ~ "]";

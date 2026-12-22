@@ -112,19 +112,22 @@ class JsonRpcCodec
 
 	/// Send a request and return a promise for the response.
 	/// Automatically assigns a request ID for correlation.
+	/// Throws if `formatMessage` refuses the request.
 	Promise!JsonRpcResponse sendRequest(JsonRpcRequest request)
 	{
-		auto id = nextId++;
-		request.id = SO(id);
+		request.id = SO(nextId);
+		auto message = formatMessage(request); // may throw; register nothing before this
+		nextId++;
 
 		auto responsePromise = new Promise!JsonRpcResponse;
 		pendingRequests[toJson(request.id)] = responsePromise;
-		conn.send(Data(formatMessage(request).asBytes));
+		conn.send(Data(message.asBytes));
 
 		return responsePromise;
 	}
 
 	/// Send a notification (no response expected).
+	/// Throws if `formatMessage` refuses the request.
 	void sendNotification(JsonRpcRequest request)
 	{
 		if (request.id)
@@ -762,4 +765,53 @@ debug(ae_unittest) unittest
 	assert(conn.sent.length == 0, conn.sent.toJson());
 	receive(`[{"jsonrpc":"2.0","method":"rejectRpc"}]`);
 	assert(conn.sent.length == 0, conn.sent.toJson());
+}
+
+debug(ae_unittest) unittest
+{
+	import std.exception : assertThrown;
+
+	auto conn = new MockConnection;
+	auto codec = new JsonRpcCodec(conn);
+
+	// A request without a method is not sent, and leaves nothing pending
+	auto request = parseRequest(`{"jsonrpc":"2.0","method":null,"id":7}`);
+	assertThrown(codec.sendRequest(request));
+	assert(codec.pendingRequests.length == 0);
+	request.id = SO.init;
+	assertThrown(codec.sendNotification(request));
+	assertThrown(formatBatch([request]));
+	assert(conn.sent.length == 0, conn.sent.toJson());
+}
+
+debug(ae_unittest) unittest
+{
+	import ae.net.asockets : socketManager;
+
+	// A relay forwarding what a peer sent: a request which can't be
+	// forwarded fails on its own.
+	auto conn = new MockConnection;
+	auto codec = new JsonRpcCodec(conn);
+	auto upstreamConn = new MockConnection;
+	auto upstream = new JsonRpcCodec(upstreamConn);
+	codec.handleRequest = (JsonRpcRequest request) => upstream.sendRequest(request);
+
+	enum error = `{"jsonrpc":"2.0","error":{"code":-32603,"message":"JSON-RPC request has no method"},"id":2}`;
+
+	conn.readHandler(Data(`{"jsonrpc":"2.0","method":null,"id":2}`.asBytes));
+	socketManager.loop();
+	assert(conn.sent == [error], conn.sent.toJson());
+
+	conn.sent = null;
+	conn.readHandler(Data(`{"jsonrpc":"2.0","method":null}`.asBytes));
+	socketManager.loop();
+	assert(conn.sent.length == 0, conn.sent.toJson());
+	assert(upstreamConn.sent.length == 0, upstreamConn.sent.toJson());
+
+	conn.readHandler(Data((`[{"jsonrpc":"2.0","method":null,"id":2},`
+		~ `{"jsonrpc":"2.0","method":"good","id":1}]`).asBytes));
+	assert(upstreamConn.sent == [`{"jsonrpc":"2.0","method":"good","id":1}`], upstreamConn.sent.toJson());
+	upstreamConn.readHandler(Data(`{"jsonrpc":"2.0","result":0,"id":1}`.asBytes));
+	socketManager.loop();
+	assert(conn.sent == ["[" ~ error ~ `,{"jsonrpc":"2.0","result":0,"id":1}]`], conn.sent.toJson());
 }
