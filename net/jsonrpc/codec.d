@@ -114,7 +114,7 @@ class JsonRpcCodec
 
 		auto responsePromise = new Promise!JsonRpcResponse;
 		pendingRequests[toJson(request.id)] = responsePromise;
-		conn.send(Data(request.toJson().asBytes));
+		conn.send(Data(formatMessage(request).asBytes));
 
 		return responsePromise;
 	}
@@ -124,7 +124,7 @@ class JsonRpcCodec
 	{
 		if (request.id)
 			assert(false, "Notification must not have an ID");
-		conn.send(Data(request.toJson().asBytes));
+		conn.send(Data(formatMessage(request).asBytes));
 	}
 
 private:
@@ -217,11 +217,11 @@ private:
 				{
 					string responseJson;
 					if (isBatch)
-						responseJson = actualResponses.toJson();
+						responseJson = formatBatch(actualResponses);
 					else
 					{
 						assert(actualResponses.length == 1);
-						responseJson = actualResponses[0].toJson();
+						responseJson = formatMessage(actualResponses[0]);
 					}
 					conn.send(Data(responseJson.asBytes));
 				}
@@ -610,4 +610,53 @@ debug(ae_unittest) unittest
 	conn.readHandler(Data(("[" ~ batch.join(",") ~ "]").asBytes));
 	socketManager.loop();
 	assert(conn.sent == ["[" ~ expected.join(",") ~ "]"], conn.sent.toJson());
+}
+
+debug(ae_unittest) unittest
+{
+	import std.typecons : Nullable;
+	import ae.net.asockets : socketManager;
+	import ae.utils.promise : resolve;
+
+	static struct Payload { string s; Nullable!string n; }
+
+	auto conn = new MockConnection;
+	auto codec = new JsonRpcCodec(conn);
+
+	// Relayed requests are sent as JSON-RPC 2.0; nulls in payloads stay null
+	codec.sendRequest(parseRequest(`{"jsonrpc":"1.0","method":"m","params":[null,{"s":null}],"id":7}`));
+	codec.sendNotification(parseRequest(`{"jsonrpc":null,"method":"n"}`));
+	assert(conn.sent == [
+		`{"jsonrpc":"2.0","method":"m","params":[null,{"s":null}],"id":1}`,
+		`{"jsonrpc":"2.0","method":"n"}`,
+	], conn.sent.toJson());
+
+	auto batch = [parseRequest(`{"jsonrpc":"1.0","method":"a"}`), parseRequest(`{"jsonrpc":null,"method":"b"}`)];
+	assert(formatBatch(batch) == `[{"jsonrpc":"2.0","method":"a"},{"jsonrpc":"2.0","method":"b"}]`,
+		formatBatch(batch));
+
+	// So are relayed and constructed responses
+	codec.handleRequest = (JsonRpcRequest request) {
+		if (request.method == "relay")
+		{
+			auto response = parseResponse(
+				`{"jsonrpc":null,"error":{"code":1,"message":null,"data":{"d":null}},"id":9}`);
+			response.id = request.id;
+			return resolve(response);
+		}
+		return resolve(JsonRpcResponse.success(request.id, Payload()));
+	};
+	enum relay = `{"jsonrpc":"2.0","method":"relay","id":1}`;
+	enum payload = `{"jsonrpc":"2.0","method":"payload","id":2}`;
+	enum relayed = `{"jsonrpc":"2.0","error":{"code":1,"message":"","data":{"d":null}},"id":1}`;
+	enum constructed = `{"jsonrpc":"2.0","result":{"s":null,"n":null},"id":2}`;
+
+	conn.sent = null;
+	conn.readHandler(Data(relay.asBytes));
+	socketManager.loop();
+	conn.readHandler(Data(payload.asBytes));
+	socketManager.loop();
+	conn.readHandler(Data(("[" ~ relay ~ "," ~ payload ~ "]").asBytes));
+	socketManager.loop();
+	assert(conn.sent == [relayed, constructed, "[" ~ relayed ~ "," ~ constructed ~ "]"], conn.sent.toJson());
 }

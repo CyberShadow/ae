@@ -16,11 +16,13 @@
 
 module ae.utils.jsonrpc;
 
+import std.algorithm.iteration : map;
+import std.array : join;
 import std.conv : to;
 import std.typecons : Nullable;
 
 import ae.utils.serialization.json;
-import ae.utils.serialization.serialization : Exclude;
+import ae.utils.serialization.serialization : Exclude, SerializerOptions;
 import ae.utils.serialization.store : SerializedObject;
 
 alias SO = SerializedObject!(immutable(char));
@@ -349,10 +351,21 @@ JsonRpcResponse parseResponse(C)(C[] json)
 	return json.jsonParse!JsonRpcResponse;
 }
 
+/// Format an outgoing request or response as JSON.
+/// `jsonrpc` is always written as `JSONRPC_VERSION`, whatever the message holds,
+/// and no string member of the envelope is written as null.
+/// Payloads (`params`, `result` and error `data`) are written as they are.
+string formatMessage(T)(T message) if (is(T == JsonRpcRequest) || is(T == JsonRpcResponse))
+{
+	message.jsonrpc = JSONRPC_VERSION;
+	enum options = SerializerOptions(SerializerOptions.NullHandling.asEmpty); // nullStringHandling
+	return message.toJson!(JsonOptions.init, options);
+}
+
 /// Format a batch of requests or responses as JSON
 string formatBatch(T)(T[] items) if (is(T == JsonRpcRequest) || is(T == JsonRpcResponse))
 {
-	return items.toJson();
+	return "[" ~ items.map!(item => formatMessage(item)).join(",") ~ "]";
 }
 
 // ************************************************************************
