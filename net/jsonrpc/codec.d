@@ -216,27 +216,36 @@ private:
 				return;
 
 			JsonRpcRequest[] requests;
+			Promise!JsonRpcResponse[] responsePromises;
+
+			void processRequest(ref SO so, string source)
+			{
+				JsonRpcRequest request;
+				try
+					request = so.deserializeTo!JsonRpcRequest;
+				catch (Exception e)
+				{
+					// Always answered: without a valid request, a missing id doesn't mean a notification
+					JsonRpcRequest invalid;
+					invalid.id = so.type == SO.Type.object && "id" in so ? so["id"] : SO(null);
+					requests ~= invalid;
+					responsePromises ~= resolve(JsonRpcResponse.failure(invalid.id,
+						JsonRpcErrorCode.invalidRequest, "Invalid Request: " ~ e.msg));
+					return;
+				}
+				request.source = source;
+				requests ~= request;
+				responsePromises ~= callHandler(request);
+			}
+
 			if (isBatch)
 			{
 				auto fragments = message.jsonParse!(JSONFragment[]);
 				foreach (i; 0 .. so.length)
-				{
-					auto request = so[i].deserializeTo!JsonRpcRequest;
-					request.source = fragments[i].json;
-					requests ~= request;
-				}
+					processRequest(so[i], fragments[i].json);
 			}
 			else
-			{
-				auto request = so.deserializeTo!JsonRpcRequest;
-				request.source = message;
-				requests ~= request;
-			}
-
-			// Dispatch all requests
-			Promise!JsonRpcResponse[] responsePromises;
-			foreach (request; requests)
-				responsePromises ~= callHandler(request);
+				processRequest(so, message);
 
 			// Wait for all responses, then send
 			all(responsePromises).then((JsonRpcResponse[] responses) {
@@ -881,4 +890,58 @@ debug(ae_unittest) unittest
 	upstreamConn.readHandler(Data(`{"jsonrpc":"2.0","result":0,"id":1}`.asBytes));
 	socketManager.loop();
 	assert(conn.sent == ["[" ~ error ~ `,{"jsonrpc":"2.0","result":0,"id":1}]`], conn.sent.toJson());
+}
+
+debug(ae_unittest) unittest
+{
+	import std.array : join;
+	import ae.net.asockets : socketManager;
+	import ae.utils.promise : resolve;
+
+	// Requests which can't be decoded are answered, and don't reach the handler
+	auto conn = new MockConnection;
+	auto codec = new JsonRpcCodec(conn);
+	string[] dispatched;
+	codec.handleRequest = (JsonRpcRequest request) {
+		dispatched ~= request.method;
+		return resolve(JsonRpcResponse.success(request.id, 0));
+	};
+
+	static string invalid(string reason, string id)
+	{
+		return `{"jsonrpc":"2.0","error":{"code":-32600,"message":"Invalid Request: ` ~ reason ~ `"},"id":` ~ id ~ `}`;
+	}
+
+	static immutable requests = [
+		`{"jsonrpc":"2.0","method":1,"id":1}`,
+		`{"jsonrpc":"2.0","method":{"a":[]},"id":"x"}`,
+		`{"jsonrpc":"2.0","method":1,"params":"bar"}`,
+		`{"jsonrpc":2,"method":"m","id":2}`,
+	];
+	static immutable numeric = "Can't parse string from numeric";
+	static immutable string[] expected = [
+		invalid(numeric, "1"),
+		invalid("Can't parse string from object", `"x"`),
+		invalid(numeric, "null"),
+		invalid(numeric, "2"),
+	];
+
+	foreach (i, request; requests)
+	{
+		conn.sent = null;
+		conn.readHandler(Data(request.asBytes));
+		socketManager.loop();
+		assert(conn.sent == [expected[i]], conn.sent.toJson());
+	}
+	assert(dispatched.length == 0);
+
+	// In a batch, the valid requests are still dispatched
+	conn.sent = null;
+	conn.readHandler(Data(("[" ~ requests.join(",")
+		~ `,{"jsonrpc":"2.0","method":"good","id":3},{"jsonrpc":"2.0","method":"notify"},7]`).asBytes));
+	socketManager.loop();
+	assert(dispatched == ["good", "notify"]);
+	assert(conn.sent == ["[" ~ expected.join(",") ~ `,{"jsonrpc":"2.0","result":0,"id":3},`
+		~ invalid("Can't parse JsonRpcRequest from numeric", "null") ~ "]"], conn.sent.toJson());
+	assert(!conn.disconnected, conn.disconnectReason);
 }
