@@ -271,10 +271,17 @@ debug(ae_unittest) private class MockConnection : IConnection
 	DisconnectHandler disconnectHandler;
 	string disconnectReason;
 	bool disconnected;
+	string[] sent;
 
 	@property ConnectionState state() { return ConnectionState.connected; }
 
-	void send(scope Data[] data, int priority = DEFAULT_PRIORITY) {}
+	void send(scope Data[] data, int priority = DEFAULT_PRIORITY)
+	{
+		string message;
+		foreach (datum; data)
+			message ~= datum.toGC.asText;
+		sent ~= message;
+	}
 	alias send = IConnection.send;
 
 	void disconnect(string reason = defaultDisconnectReason, DisconnectType type = DisconnectType.requested)
@@ -499,4 +506,61 @@ debug(ae_unittest) unittest
 	socketManager.loop();
 	assert(dispatched && !conn.disconnected, conn.disconnectReason);
 	assert(param !is null && param.length == 0, "JSON-RPC lost empty param");
+}
+
+debug(ae_unittest) unittest
+{
+	import ae.net.asockets : socketManager;
+	import ae.net.jsonrpc.binding : jsonRpcDispatcher;
+	import ae.utils.promise : reject;
+
+	interface Api
+	{
+		Promise!int thrown();
+		Promise!int rejected();
+		Promise!int direct();
+		Promise!int relayed();
+	}
+
+	static class Impl : Api
+	{
+		Promise!int thrown() { throw new JsonRpcException(-32001, null); }
+		Promise!int rejected() { return reject!int(cast(Exception) new JsonRpcException(JsonRpcError(-32002))); }
+		Promise!int direct() { throw new JsonRpcException(JsonRpcError(5)); }
+		Promise!int relayed()
+		{
+			auto peer = parseResponse(`{"id":1,"error":{"code":-32700,"message":null}}`);
+			throw new JsonRpcException(peer.error.get);
+		}
+	}
+
+	auto dispatcher = jsonRpcDispatcher!Api(new Impl);
+	auto conn = new MockConnection;
+	auto codec = new JsonRpcCodec(conn);
+	codec.handleRequest = &dispatcher.dispatch;
+
+	foreach (method; ["thrown", "rejected", "direct", "relayed"])
+	{
+		conn.readHandler(Data((`{"jsonrpc":"2.0","method":"` ~ method ~ `","id":1}`).asBytes));
+		socketManager.loop();
+	}
+	assert(conn.sent == [
+		`{"jsonrpc":"2.0","error":{"code":-32001,"message":"Server error"},"id":1}`,
+		`{"jsonrpc":"2.0","error":{"code":-32002,"message":"Server error"},"id":1}`,
+		`{"jsonrpc":"2.0","error":{"code":5,"message":"Unknown error"},"id":1}`,
+		`{"jsonrpc":"2.0","error":{"code":-32700,"message":"Parse error"},"id":1}`,
+	], conn.sent.toJson());
+
+	conn.sent = null;
+	conn.readHandler(Data((`[{"jsonrpc":"2.0","method":"thrown","id":1},`
+		~ `{"jsonrpc":"2.0","method":"rejected","id":2},`
+		~ `{"jsonrpc":"2.0","method":"direct","id":3},`
+		~ `{"jsonrpc":"2.0","method":"relayed","id":4}]`).asBytes));
+	socketManager.loop();
+	assert(conn.sent == [
+		`[{"jsonrpc":"2.0","error":{"code":-32001,"message":"Server error"},"id":1},`
+		~ `{"jsonrpc":"2.0","error":{"code":-32002,"message":"Server error"},"id":2},`
+		~ `{"jsonrpc":"2.0","error":{"code":5,"message":"Unknown error"},"id":3},`
+		~ `{"jsonrpc":"2.0","error":{"code":-32700,"message":"Parse error"},"id":4}]`,
+	], conn.sent.toJson());
 }

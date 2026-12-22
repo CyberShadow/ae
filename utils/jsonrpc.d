@@ -68,6 +68,11 @@ string getDefaultErrorMessage(int code)
 	}
 }
 
+private string orDefaultErrorMessage(string message, int code)
+{
+	return message.length ? message : getDefaultErrorMessage(code);
+}
+
 // ************************************************************************
 
 /// JSON-RPC 2.0 Error object
@@ -84,21 +89,21 @@ struct JsonRpcError
 	@JSONOptional
 	SO data;
 
-	/// Create an error with a standard error code
-	static JsonRpcError fromCode(JsonRpcErrorCode code, string message = null)
+	/// Create an error; an empty message is replaced with the default one for the code
+	static JsonRpcError fromCode(int code, string message = null)
 	{
 		JsonRpcError err;
 		err.code = code;
-		err.message = message.length ? message : getDefaultErrorMessage(code);
+		err.message = orDefaultErrorMessage(message, code);
 		return err;
 	}
 
 	/// Create an error with additional data
-	static JsonRpcError fromCode(T)(JsonRpcErrorCode code, string message, T data)
+	static JsonRpcError fromCode(T)(int code, string message, T data)
 	{
 		JsonRpcError err;
 		err.code = code;
-		err.message = message.length ? message : getDefaultErrorMessage(code);
+		err.message = orDefaultErrorMessage(message, code);
 		err.data = SO.from(data);
 		return err;
 	}
@@ -115,12 +120,7 @@ class JsonRpcException : Exception
 		super(error.message, file, line);
 	}
 
-	this(int code, string message, string file = __FILE__, size_t line = __LINE__)
-	{
-		this(JsonRpcError(code, message), file, line);
-	}
-
-	this(JsonRpcErrorCode code, string message = null, string file = __FILE__, size_t line = __LINE__)
+	this(int code, string message = null, string file = __FILE__, size_t line = __LINE__)
 	{
 		this(JsonRpcError.fromCode(code, message), file, line);
 	}
@@ -219,9 +219,11 @@ struct JsonRpcResponse
 		return r;
 	}
 
-	/// Create an error response
+	/// Create an error response.
+	/// An empty error message is replaced with the default one for the code.
 	static JsonRpcResponse failure(SO id, JsonRpcError error)
 	{
+		error.message = orDefaultErrorMessage(error.message, error.code);
 		JsonRpcResponse r;
 		r.id = id;
 		r.error = error;
@@ -412,6 +414,16 @@ debug(ae_unittest) unittest
 	auto err = JsonRpcError.fromCode(JsonRpcErrorCode.invalidParams, "Missing required field", ["field": "name"]);
 	assert(err.code == JsonRpcErrorCode.invalidParams);
 	assert(err.data);
+}
+
+debug(ae_unittest) unittest
+{
+	// An integer code without a message gets the default message
+	assert(JsonRpcError.fromCode(-32001).message == "Server error");
+	assert(JsonRpcError.fromCode(5, "", 1).message == "Unknown error");
+	auto exception = new JsonRpcException(-32001, null);
+	assert(exception.msg == "Server error");
+	assert(exception.error.message == "Server error");
 }
 
 debug(ae_unittest) unittest
