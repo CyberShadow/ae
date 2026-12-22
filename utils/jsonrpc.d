@@ -356,15 +356,18 @@ JsonRpcResponse parseResponse(C)(C[] json)
 /// `jsonrpc` is always written as `JSONRPC_VERSION`, whatever the message holds,
 /// and no string member of the envelope is written as null.
 /// Payloads (`params`, `result` and error `data`) are written as they are.
-/// Throws if a request has no `method`, or if a response does not have
-/// exactly one of `result` and `error`.
+/// Throws if a request has no `method`, or if a response has no `id`
+/// or does not have exactly one of `result` and `error`.
 string formatMessage(T)(T message) if (is(T == JsonRpcRequest) || is(T == JsonRpcResponse))
 {
 	static if (is(T == JsonRpcRequest))
 		enforce(message.method !is null, "JSON-RPC request has no method");
 	else
+	{
 		enforce(!!message.result != !message.error.isNull,
 			"JSON-RPC response must have exactly one of result and error");
+		enforce(!!message.id, "JSON-RPC response has no id");
+	}
 	message.jsonrpc = JSONRPC_VERSION;
 	enum options = SerializerOptions(SerializerOptions.NullHandling.asEmpty); // nullStringHandling
 	return message.toJson!(JsonOptions.init, options);

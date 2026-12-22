@@ -808,6 +808,7 @@ debug(ae_unittest) unittest
 			case "good": break;
 			case "both": response.error = JsonRpcError(1, "x"); break;
 			case "neither": response.result = SO.init; break;
+			case "noId": response.id = SO.init; break;
 			case "init": response = JsonRpcResponse.init; break;
 			default: assert(false);
 		}
@@ -816,11 +817,12 @@ debug(ae_unittest) unittest
 
 	enum good = `{"jsonrpc":"2.0","result":0,"id":1}`;
 	enum notOne = `"error":{"code":-32603,"message":"JSON-RPC response must have exactly one of result and error"}`;
-	static immutable methods = ["both", "neither", "init"];
+	static immutable methods = ["both", "neither", "noId", "init"];
 	static immutable expected = [
 		`{"jsonrpc":"2.0",` ~ notOne ~ `,"id":2}`,
 		`{"jsonrpc":"2.0",` ~ notOne ~ `,"id":3}`,
-		`{"jsonrpc":"2.0",` ~ notOne ~ `,"id":4}`,
+		`{"jsonrpc":"2.0","error":{"code":-32603,"message":"JSON-RPC response has no id"},"id":4}`,
+		`{"jsonrpc":"2.0",` ~ notOne ~ `,"id":5}`,
 	];
 
 	string[] batch = [`{"jsonrpc":"2.0","method":"good","id":1}`];
