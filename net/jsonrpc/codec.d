@@ -90,10 +90,10 @@ class JsonRpcCodec
 	/// Handler for incoming requests.
 	/// Returns a promise that resolves to the response.
 	/// Called once per request (multiple times for batches).
-	/// A handler which fails (throws, or returns a rejected promise)
-	/// affects only its own request, which is answered with an error:
-	/// a `JsonRpcException` sends its `error`, anything else an internal
-	/// error with its message.
+	/// A handler which fails (throws, returns a rejected promise, or
+	/// returns a response which `formatMessage` refuses) affects only its
+	/// own request, which is answered with an error: a `JsonRpcException`
+	/// sends its `error`, anything else an internal error with its message.
 	/// Notifications get no response.
 	Promise!JsonRpcResponse delegate(JsonRpcRequest request) handleRequest;
 
@@ -150,6 +150,15 @@ private:
 			return handleRequest(request).except((Exception e) => errorResponse(request.id, e));
 		catch (Exception e)
 			return resolve(errorResponse(request.id, e));
+	}
+
+	/// Format a handler's response, substituting an internal error for one which can't be sent.
+	static string formatResponse(SO requestId, JsonRpcResponse response)
+	{
+		try
+			return formatMessage(response);
+		catch (Exception e)
+			return formatMessage(errorResponse(requestId, e));
 	}
 
 	void onDisconnect(string reason, DisconnectType type)
@@ -231,21 +240,21 @@ private:
 
 			// Wait for all responses, then send
 			all(responsePromises).then((JsonRpcResponse[] responses) {
-				// Filter out notification responses
-				JsonRpcResponse[] actualResponses;
+				// Notifications get no response
+				string[] messages;
 				foreach (i, response; responses)
 					if (!requests[i].isNotification)
-						actualResponses ~= response;
+						messages ~= formatResponse(requests[i].id, response);
 
-				if (actualResponses.length > 0)
+				if (messages.length > 0)
 				{
 					string responseJson;
 					if (isBatch)
-						responseJson = formatBatch(actualResponses);
+						responseJson = joinBatch(messages);
 					else
 					{
-						assert(actualResponses.length == 1);
-						responseJson = formatMessage(actualResponses[0]);
+						assert(messages.length == 1);
+						responseJson = messages[0];
 					}
 					conn.send(Data(responseJson.asBytes));
 				}
@@ -781,6 +790,62 @@ debug(ae_unittest) unittest
 	request.id = SO.init;
 	assertThrown(codec.sendNotification(request));
 	assertThrown(formatBatch([request]));
+	assert(conn.sent.length == 0, conn.sent.toJson());
+}
+
+debug(ae_unittest) unittest
+{
+	import std.array : join;
+	import ae.net.asockets : socketManager;
+	import ae.utils.promise : resolve;
+
+	auto conn = new MockConnection;
+	auto codec = new JsonRpcCodec(conn);
+	codec.handleRequest = (JsonRpcRequest request) {
+		auto response = JsonRpcResponse.success(request.id, 0);
+		switch (request.method)
+		{
+			case "good": break;
+			case "both": response.error = JsonRpcError(1, "x"); break;
+			case "neither": response.result = SO.init; break;
+			case "init": response = JsonRpcResponse.init; break;
+			default: assert(false);
+		}
+		return resolve(response);
+	};
+
+	enum good = `{"jsonrpc":"2.0","result":0,"id":1}`;
+	enum notOne = `"error":{"code":-32603,"message":"JSON-RPC response must have exactly one of result and error"}`;
+	static immutable methods = ["both", "neither", "init"];
+	static immutable expected = [
+		`{"jsonrpc":"2.0",` ~ notOne ~ `,"id":2}`,
+		`{"jsonrpc":"2.0",` ~ notOne ~ `,"id":3}`,
+		`{"jsonrpc":"2.0",` ~ notOne ~ `,"id":4}`,
+	];
+
+	string[] batch = [`{"jsonrpc":"2.0","method":"good","id":1}`];
+	foreach (i, method; methods)
+	{
+		auto request = `{"jsonrpc":"2.0","method":"` ~ method ~ `","id":` ~ toJson(i + 2) ~ `}`;
+		batch ~= request;
+		conn.sent = null;
+		conn.readHandler(Data(request.asBytes));
+		socketManager.loop();
+		assert(conn.sent == [expected[i]], conn.sent.toJson());
+	}
+
+	// In a batch, only the bad responses are replaced
+	conn.sent = null;
+	conn.readHandler(Data(("[" ~ batch.join(",") ~ "]").asBytes));
+	socketManager.loop();
+	assert(conn.sent == ["[" ~ good ~ "," ~ expected.join(",") ~ "]"], conn.sent.toJson());
+
+	// Notifications get no response, even from a handler returning an invalid one
+	conn.sent = null;
+	conn.readHandler(Data(`{"jsonrpc":"2.0","method":"init"}`.asBytes));
+	socketManager.loop();
+	conn.readHandler(Data(`[{"jsonrpc":"2.0","method":"init"}]`.asBytes));
+	socketManager.loop();
 	assert(conn.sent.length == 0, conn.sent.toJson());
 }
 
