@@ -2529,6 +2529,15 @@ debug(ae_unittest) unittest
 	assert(json == `{"x":[0]}`, json);
 }
 
+// Static arrays cannot be read from null
+debug(ae_unittest) unittest
+{
+	import std.exception : collectExceptionMsg;
+
+	auto msg = collectExceptionMsg(jsonParse!(int[1])("null"));
+	assert(msg == "Can't parse int[1] from null", msg);
+}
+
 debug(ae_unittest) unittest
 {
 	static void readInto(Sink)(Sink sink)

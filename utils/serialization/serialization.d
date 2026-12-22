@@ -278,6 +278,9 @@ private enum acceptsAggregateText(T, S) =
 	isAggregate!T && is(typeof(to!T(TextView!S.init)))
 	&& is(typeof((TextView!S text) { T value = void; value.__ctor(text); }));
 
+// Static arrays can be initialized from null, but it fails at run time.
+private enum acceptsNull(T) = !isStaticArray!T && is(typeof({T tv = null;}));
+
 private enum isNumericDestination(T) = isNumeric!T && !is(T == enum);
 
 package T retainText(T, S)(S text) if (!isProtocolText!S)
@@ -1109,7 +1112,7 @@ template CustomDeserializer(alias Transform, alias anchor)
 		{
 			static if (isProtocolNull!V)
 			{
-				static if (is(typeof({T tv = null;})))
+				static if (acceptsNull!T)
 				{
 					T tv = null;
 					handleValue(tv);
