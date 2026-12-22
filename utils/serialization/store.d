@@ -240,6 +240,7 @@ struct SerializedObject(C = immutable(char))
 	{
 		type = Type.array;
 		import std.range, std.array;
+		import std.algorithm.iteration : map;
 		_array = v.map!(e => SerializedObject!C(e)).array;
 	}
 
@@ -829,4 +830,20 @@ debug(ae_unittest) unittest
 	auto retained = SO.from(42);
 	assert(retained._numeric == "42");
 	assert(GC.addrOf(retained._numeric.ptr) !is null);
+}
+
+debug(ae_unittest) unittest
+{
+	alias SO = SerializedObject!(immutable char);
+
+	assert(SO([1, 2]).deserializeTo!(int[]) == [1, 2]);
+
+	SO assigned;
+	assigned = [1, 2];
+	assert(assigned.deserializeTo!(int[]) == [1, 2]);
+
+	assert(SO(["a": [1, 2]]).deserializeTo!(int[][string]) == ["a": [1, 2]]);
+
+	auto empty = SO((new int[1])[0 .. 0]);
+	assert(empty.type == SO.Type.array && empty.length == 0);
 }
