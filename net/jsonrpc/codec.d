@@ -17,7 +17,7 @@
 
 module ae.net.jsonrpc.codec;
 
-import std.exception : assumeUnique;
+import std.exception : assumeUnique, enforce;
 
 import ae.net.asockets : IConnection, DisconnectType;
 debug(ae_unittest) import ae.net.asockets : ConnectionState;
@@ -222,7 +222,10 @@ private:
 			{
 				JsonRpcRequest request;
 				try
+				{
 					request = so.deserializeTo!JsonRpcRequest;
+					enforce(request.method !is null, "No method");
+				}
 				catch (Exception e)
 				{
 					// Always answered: without a valid request, a missing id doesn't mean a notification
@@ -862,43 +865,11 @@ debug(ae_unittest) unittest
 
 debug(ae_unittest) unittest
 {
-	import ae.net.asockets : socketManager;
-
-	// A relay forwarding what a peer sent: a request which can't be
-	// forwarded fails on its own.
-	auto conn = new MockConnection;
-	auto codec = new JsonRpcCodec(conn);
-	auto upstreamConn = new MockConnection;
-	auto upstream = new JsonRpcCodec(upstreamConn);
-	codec.handleRequest = (JsonRpcRequest request) => upstream.sendRequest(request);
-
-	enum error = `{"jsonrpc":"2.0","error":{"code":-32603,"message":"JSON-RPC request has no method"},"id":2}`;
-
-	conn.readHandler(Data(`{"jsonrpc":"2.0","method":null,"id":2}`.asBytes));
-	socketManager.loop();
-	assert(conn.sent == [error], conn.sent.toJson());
-
-	conn.sent = null;
-	conn.readHandler(Data(`{"jsonrpc":"2.0","method":null}`.asBytes));
-	socketManager.loop();
-	assert(conn.sent.length == 0, conn.sent.toJson());
-	assert(upstreamConn.sent.length == 0, upstreamConn.sent.toJson());
-
-	conn.readHandler(Data((`[{"jsonrpc":"2.0","method":null,"id":2},`
-		~ `{"jsonrpc":"2.0","method":"good","id":1}]`).asBytes));
-	assert(upstreamConn.sent == [`{"jsonrpc":"2.0","method":"good","id":1}`], upstreamConn.sent.toJson());
-	upstreamConn.readHandler(Data(`{"jsonrpc":"2.0","result":0,"id":1}`.asBytes));
-	socketManager.loop();
-	assert(conn.sent == ["[" ~ error ~ `,{"jsonrpc":"2.0","result":0,"id":1}]`], conn.sent.toJson());
-}
-
-debug(ae_unittest) unittest
-{
 	import std.array : join;
 	import ae.net.asockets : socketManager;
 	import ae.utils.promise : resolve;
 
-	// Requests which can't be decoded are answered, and don't reach the handler
+	// Invalid requests are answered, and don't reach the handler
 	auto conn = new MockConnection;
 	auto codec = new JsonRpcCodec(conn);
 	string[] dispatched;
@@ -917,6 +888,8 @@ debug(ae_unittest) unittest
 		`{"jsonrpc":"2.0","method":{"a":[]},"id":"x"}`,
 		`{"jsonrpc":"2.0","method":1,"params":"bar"}`,
 		`{"jsonrpc":2,"method":"m","id":2}`,
+		`{"jsonrpc":"2.0","method":null,"id":4}`,
+		`{"jsonrpc":"2.0","method":null}`,
 	];
 	static immutable numeric = "Can't parse string from numeric";
 	static immutable string[] expected = [
@@ -924,6 +897,8 @@ debug(ae_unittest) unittest
 		invalid("Can't parse string from object", `"x"`),
 		invalid(numeric, "null"),
 		invalid(numeric, "2"),
+		invalid("No method", "4"),
+		invalid("No method", "null"),
 	];
 
 	foreach (i, request; requests)
