@@ -26,7 +26,7 @@ import ae.utils.array : asBytes;
 import ae.utils.serialization.json;
 import ae.utils.serialization.store : SerializedObject;
 import ae.utils.jsonrpc;
-import ae.utils.promise : Promise, all;
+import ae.utils.promise : Promise, all, resolve;
 import ae.utils.text : asText;
 
 private alias SO = SerializedObject!(immutable(char));
@@ -90,6 +90,10 @@ class JsonRpcCodec
 	/// Handler for incoming requests.
 	/// Returns a promise that resolves to the response.
 	/// Called once per request (multiple times for batches).
+	/// A handler which throws affects only its own request, which is
+	/// answered with an error: a `JsonRpcException` sends its `error`,
+	/// anything else an internal error with its message.
+	/// Notifications get no response.
 	Promise!JsonRpcResponse delegate(JsonRpcRequest request) handleRequest;
 
 	/// Create a codec wrapping the given connection.
@@ -128,6 +132,22 @@ class JsonRpcCodec
 	}
 
 private:
+	/// The response for a request whose handler failed
+	static JsonRpcResponse errorResponse(SO requestId, Exception e)
+	{
+		if (auto rpcException = cast(JsonRpcException) e)
+			return JsonRpcResponse.failure(requestId, rpcException.error);
+		return JsonRpcResponse.failure(requestId, JsonRpcErrorCode.internalError, e.msg);
+	}
+
+	Promise!JsonRpcResponse callHandler(JsonRpcRequest request)
+	{
+		try
+			return handleRequest(request);
+		catch (Exception e)
+			return resolve(errorResponse(request.id, e));
+	}
+
 	void onDisconnect(string reason, DisconnectType type)
 	{
 		auto pending = pendingRequests;
@@ -203,7 +223,7 @@ private:
 			// Dispatch all requests
 			Promise!JsonRpcResponse[] responsePromises;
 			foreach (request; requests)
-				responsePromises ~= handleRequest(request);
+				responsePromises ~= callHandler(request);
 
 			// Wait for all responses, then send
 			all(responsePromises).then((JsonRpcResponse[] responses) {
@@ -659,4 +679,45 @@ debug(ae_unittest) unittest
 	conn.readHandler(Data(("[" ~ relay ~ "," ~ payload ~ "]").asBytes));
 	socketManager.loop();
 	assert(conn.sent == [relayed, constructed, "[" ~ relayed ~ "," ~ constructed ~ "]"], conn.sent.toJson());
+}
+
+debug(ae_unittest) unittest
+{
+	import ae.net.asockets : socketManager;
+	import ae.utils.promise : resolve;
+
+	auto conn = new MockConnection;
+	auto codec = new JsonRpcCodec(conn);
+	codec.handleRequest = (JsonRpcRequest request) {
+		if (request.method == "throw")
+			throw new Exception("boom");
+		if (request.method == "throwRpc")
+			throw new JsonRpcException(-32001, "custom");
+		return resolve(JsonRpcResponse.success(request.id, 0));
+	};
+
+	void receive(string message)
+	{
+		conn.sent = null;
+		conn.readHandler(Data(message.asBytes));
+		socketManager.loop();
+	}
+
+	enum thrown = `{"jsonrpc":"2.0","error":{"code":-32603,"message":"boom"},"id":1}`;
+	enum thrownRpc = `{"jsonrpc":"2.0","error":{"code":-32001,"message":"custom"},"id":2}`;
+	enum good = `{"jsonrpc":"2.0","result":0,"id":3}`;
+
+	receive(`{"jsonrpc":"2.0","method":"throw","id":1}`);
+	assert(conn.sent == [thrown], conn.sent.toJson());
+	receive(`{"jsonrpc":"2.0","method":"throwRpc","id":2}`);
+	assert(conn.sent == [thrownRpc], conn.sent.toJson());
+	receive(`[{"jsonrpc":"2.0","method":"throw","id":1},`
+		~ `{"jsonrpc":"2.0","method":"throwRpc","id":2},`
+		~ `{"jsonrpc":"2.0","method":"good","id":3}]`);
+	assert(conn.sent == ["[" ~ thrown ~ "," ~ thrownRpc ~ "," ~ good ~ "]"], conn.sent.toJson());
+
+	receive(`{"jsonrpc":"2.0","method":"throw"}`);
+	assert(conn.sent.length == 0, conn.sent.toJson());
+	receive(`[{"jsonrpc":"2.0","method":"throwRpc"}]`);
+	assert(conn.sent.length == 0, conn.sent.toJson());
 }
