@@ -201,31 +201,36 @@ struct JsonRpcResponse
 	@Exclude
 	string source;
 
-	/// Create a success response
+	/// Create a success response.
+	/// A missing (`none`) id or result is sent as null.
 	static JsonRpcResponse success(T)(SO id, T result)
 	{
+		static if (is(T == SO))
+			if (!result)
+				return success(id); // SO.from can't replay `none`
 		JsonRpcResponse r;
-		r.id = id;
-		r.result = SO.from(result);
+		r.id = orNull(id);
+		r.result = orNull(SO.from(result));
 		return r;
 	}
 
-	/// Create a success response with no result (for void methods)
+	/// Create a success response with a null result (for void methods)
 	static JsonRpcResponse success(SO id)
 	{
 		JsonRpcResponse r;
-		r.id = id;
+		r.id = orNull(id);
 		r.result = SO(null);
 		return r;
 	}
 
 	/// Create an error response.
-	/// An empty error message is replaced with the default one for the code.
+	/// An empty error message is replaced with the default one for the code,
+	/// and a missing (`none`) id is sent as null.
 	static JsonRpcResponse failure(SO id, JsonRpcError error)
 	{
 		error.message = orDefaultErrorMessage(error.message, error.code);
 		JsonRpcResponse r;
-		r.id = id;
+		r.id = orNull(id);
 		r.error = error;
 		return r;
 	}
@@ -249,6 +254,14 @@ struct JsonRpcResponse
 		if (isError)
 			throw new JsonRpcException(error.get);
 		return result.deserializeTo!T;
+	}
+
+	// Annotated, and without `SO(null)`, so as not to strip attributes from `success`
+	private static SO orNull(SO value) pure nothrow @nogc
+	{
+		if (!value)
+			value.type = SO.Type.null_;
+		return value;
 	}
 }
 
@@ -424,6 +437,23 @@ debug(ae_unittest) unittest
 	auto exception = new JsonRpcException(-32001, null);
 	assert(exception.msg == "Server error");
 	assert(exception.error.message == "Server error");
+}
+
+debug(ae_unittest) unittest
+{
+	// The result is a snapshot of the value, not a view of its storage
+	auto payload = SO(["value": SO(1)]);
+	auto response = JsonRpcResponse.success(SO(1), payload);
+	payload["value"] = SO(2);
+	assert(response.result.toJson() == `{"value":1}`);
+}
+
+debug(ae_unittest) pure nothrow unittest
+{
+	// success keeps the attributes which are inferred for the value's type
+	auto number = JsonRpcResponse.success(SO.init, 1);
+	assert(number.id.type == SO.Type.null_);
+	() @nogc { auto text = JsonRpcResponse.success(SO.init, "text"); }();
 }
 
 debug(ae_unittest) unittest

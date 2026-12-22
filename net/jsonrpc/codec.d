@@ -564,3 +564,50 @@ debug(ae_unittest) unittest
 		~ `{"jsonrpc":"2.0","error":{"code":-32700,"message":"Parse error"},"id":4}]`,
 	], conn.sent.toJson());
 }
+
+debug(ae_unittest) unittest
+{
+	import std.array : join;
+	import std.typecons : tuple;
+	import ae.net.asockets : socketManager;
+	import ae.utils.promise : resolve;
+
+	auto conn = new MockConnection;
+	auto codec = new JsonRpcCodec(conn);
+	codec.handleRequest = (JsonRpcRequest request) {
+		switch (request.method)
+		{
+			case "emptyTuple": return resolve(JsonRpcResponse.success(request.id, tuple()));
+			case "noResult": return resolve(JsonRpcResponse.success(request.id, SO.init));
+			case "successNoId": return resolve(JsonRpcResponse.success(SO.init, 1));
+			case "voidNoId": return resolve(JsonRpcResponse.success(SO.init));
+			case "failureNoId": return resolve(JsonRpcResponse.failure(SO.init, JsonRpcErrorCode.parseError));
+			default: assert(false);
+		}
+	};
+
+	static immutable methods = ["emptyTuple", "noResult", "successNoId", "voidNoId", "failureNoId"];
+	static immutable expected = [
+		`{"jsonrpc":"2.0","result":null,"id":1}`,
+		`{"jsonrpc":"2.0","result":null,"id":1}`,
+		`{"jsonrpc":"2.0","result":1,"id":null}`,
+		`{"jsonrpc":"2.0","result":null,"id":null}`,
+		`{"jsonrpc":"2.0","error":{"code":-32700,"message":"Parse error"},"id":null}`,
+	];
+
+	string[] batch;
+	foreach (i, method; methods)
+	{
+		auto request = `{"jsonrpc":"2.0","method":"` ~ method ~ `","id":1}`;
+		batch ~= request;
+		conn.sent = null;
+		conn.readHandler(Data(request.asBytes));
+		socketManager.loop();
+		assert(conn.sent == [expected[i]], conn.sent.toJson());
+	}
+
+	conn.sent = null;
+	conn.readHandler(Data(("[" ~ batch.join(",") ~ "]").asBytes));
+	socketManager.loop();
+	assert(conn.sent == ["[" ~ expected.join(",") ~ "]"], conn.sent.toJson());
+}
