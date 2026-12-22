@@ -1533,6 +1533,48 @@ debug(ae_unittest) unittest
 	assert(result.age == 30);
 }
 
+// Replaying a SerializedObject through filters into a JsonWriter.
+debug(ae_unittest) unittest
+{
+	import ae.utils.serialization.json : JsonWriter, jsonParse;
+	import ae.utils.textout : StringBuilder;
+
+	enum input = `{"a":[1,{"b":2}]}`;
+	auto source = input.jsonParse!(SerializedObject!(immutable char));
+
+	static void check(alias wrap, Source)(ref Source source, string expected)
+	{
+		JsonWriter!StringBuilder writer;
+		auto filter = wrap(&writer);
+		source.read(&filter);
+		auto result = writer.finish();
+		assert(result == expected, result);
+	}
+
+	check!(sink => recursionLimiter(sink, 10))(source, input);
+	check!(sink => untypedScalars(sink))(source, `{"a":["1",{"b":"2"}]}`);
+	check!(sink => typeCoercer(sink, false, false, true))(source, `{"a":["1",{"b":"2"}]}`);
+}
+
+// Serializing a recursive type into a JsonWriter.
+debug(ae_unittest) unittest
+{
+	import ae.utils.serialization.json : JsonWriter, toJson;
+	import ae.utils.textout : StringBuilder;
+
+	static struct Config { string s; Config[] c; Config[string] m; }
+	auto config = Config("x", [Config("y")]);
+	enum expected = `{"s":"x","c":[{"s":"y","c":[],"m":{}}],"m":{}}`;
+
+	JsonWriter!StringBuilder writer;
+	auto filter = recursionLimiter(&writer, 10);
+	Serializer.Impl!Object.read(&filter, config);
+	auto result = writer.finish();
+	assert(result == expected, result);
+
+	assert(toJson(config) == expected);
+}
+
 // --- TaggedUnionFilter tests ---
 
 private

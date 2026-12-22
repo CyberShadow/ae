@@ -460,9 +460,10 @@ auto rewrapMap(OrigMap, NewReader)(OrigMap orig, NewReader newReader)
 private struct Bound(alias method, Ctx)
 {
 	Ctx ctx;
-	auto opCall(Args...)(auto ref Args args)
+	// Not `auto`: sources over recursive types instantiate this recursively.
+	void opCall(Args...)(auto ref Args args)
 	{
-		return __traits(child, ctx, method)(args);
+		__traits(child, ctx, method)(args);
 	}
 }
 

@@ -1047,6 +1047,15 @@ struct JsonWriter(Output = StringBuilder, JsonOptions options = JsonOptions.init
 				static assert(false, "ObjectFieldSink: expected Field, got " ~ V.stringof);
 		}
 
+		// Independent of the event type, so that filters over recursive
+		// sources reuse the same instantiations at each depth.
+		static struct ValueSink
+		{
+			JsonWriter* w;
+			void handle(VV)(VV vv) { w.handle(vv); }
+			void putRawJson(C)(C[] raw) { w.output.put(raw); }
+		}
+
 		void handleFieldImpl(NameReader, ValueReader)(NameReader nameReader, ValueReader valueReader)
 		{
 			if (writer.needComma)
@@ -1055,14 +1064,6 @@ struct JsonWriter(Output = StringBuilder, JsonOptions options = JsonOptions.init
 			writeName(nameReader);
 			writer.output.put(':');
 
-			// Wrap the writer pointer in a fresh struct to break the forward
-			// reference cycle between ObjectFieldSink and JsonWriter.handle.
-			static struct ValueSink
-			{
-				typeof(writer) w;
-				void handle(VV)(VV vv) { w.handle(vv); }
-				void putRawJson(C)(C[] raw) { w.output.put(raw); }
-			}
 			ValueSink vs = {w: writer};
 			valueReader(&vs);
 
