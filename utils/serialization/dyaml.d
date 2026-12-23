@@ -28,6 +28,7 @@ import dyaml.dumper;
 import dyaml.loader;
 import dyaml.node;
 
+import ae.utils.array : nonNull;
 import ae.utils.serialization.serialization;
 
 // ---------------------------------------------------------------------------
@@ -59,7 +60,7 @@ struct YamlParser
 			sink.handle(Numeric!(typeof(s))(s));
 			break;
 		case NodeType.string:
-			auto s = node.as!string;
+			auto s = node.as!string.nonNull;
 			sink.handle(String!(typeof(s))(s));
 			break;
 		case NodeType.sequence:
@@ -123,7 +124,7 @@ private struct NameReader
 	void opCall(Sink)(Sink sink)
 	{
 		import ae.utils.serialization.serialization : String;
-		auto s = key.as!string;
+		auto s = key.as!string.nonNull;
 		sink.handle(String!(typeof(s))(s));
 	}
 }
@@ -432,4 +433,44 @@ debug(ae_unittest) unittest
 	}
 
 	testFieldSkipping!readInto();
+}
+
+// Present but empty text is not null.
+debug(ae_unittest) unittest
+{
+	foreach (text; [`v: ""`, `v: ''`, "v: |\n", "v: |-\n", "v: >-\n", "v: !!str", `v: !!str ""`])
+	{
+		auto value = parseYaml!(string[string])(text)["v"];
+		assert(value !is null && value.length == 0, text);
+	}
+
+	foreach (text; [`"": ""`, `{? "" : ""}`])
+	{
+		auto map = parseYaml!(string[string])(text);
+		assert(map.keys[0] !is null && map[""] !is null, text);
+	}
+
+	foreach (text; [`[""]`, `[!!str ""]`, `[&a "", *a]`])
+	{
+		auto values = parseYaml!(string[])(text);
+		assert(values.length > 0, text);
+		foreach (value; values)
+			assert(value !is null, text);
+	}
+
+	assert(parseYaml!string(`""`) !is null);
+}
+
+// Nulls still arrive as nulls.
+debug(ae_unittest) unittest
+{
+	import ae.utils.serialization.store : SerializedObject;
+
+	alias SO = SerializedObject!(immutable char);
+	foreach (text; [`{a: "", v: }`, `{a: "", v: ~}`, `{a: "", v: null}`])
+	{
+		auto document = parseYaml!SO(text);
+		assert(document["v"].type == SO.Type.null_, text);
+		assert(document["a"].deserializeTo!string !is null, text);
+	}
 }

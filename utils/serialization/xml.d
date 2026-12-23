@@ -748,3 +748,11 @@ debug(ae_unittest) unittest
 	assert(parseXml!Root("<root><a> </a></root>").a !is null);
 	assert(parseXml!Root("<root><a> </a></root>").a.length == 0);
 }
+
+// Present but empty attributes are not null.
+debug(ae_unittest) unittest
+{
+	static struct Root { string a; }
+	assert(parseXml!Root(`<root a=""/>`).a !is null);
+	assert(parseXml!Root(`<root a=''></root>`).a !is null);
+}

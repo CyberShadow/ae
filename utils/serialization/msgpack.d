@@ -960,3 +960,17 @@ debug(ae_unittest) unittest
 	}
 	assert(allocated[0] == allocated[1]);
 }
+
+// Present but empty strings are not null.
+debug(ae_unittest) unittest
+{
+	static immutable ubyte[][] encodings = [
+		[0xA0], [0xD9, 0], [0xDA, 0, 0], [0xDB, 0, 0, 0, 0],
+	];
+	foreach (data; encodings)
+		assert(parseMsgpack!string(data) !is null);
+
+	static immutable ubyte[] map = [0x81, 0xA0, 0xA0];
+	auto result = parseMsgpack!(string[string])(map);
+	assert(result.keys[0] !is null && result[""] !is null);
+}

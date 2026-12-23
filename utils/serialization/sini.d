@@ -534,3 +534,11 @@ debug(ae_unittest) unittest
 	static struct Row { int count; bool enabled; }
 	assert(parseSiniString!Row("count = 42\nenabled = true\n") == Row(42, true));
 }
+
+// Present but empty values are not null.
+debug(ae_unittest) unittest
+{
+	foreach (ini; ["v=", "v =   ", "v=\r\n"])
+		assert(parseSiniString!(string[string])(ini)["v"] !is null, ini);
+	assert(parseSiniString!(string[string][string])("[s]\nv=\n")["s"]["v"] !is null);
+}

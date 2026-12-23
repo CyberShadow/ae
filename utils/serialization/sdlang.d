@@ -39,6 +39,7 @@ import sdlang.ast;
 import sdlang.parser;
 import sdlang.token;
 
+import ae.utils.array : nonNull;
 import ae.utils.serialization.serialization;
 
 // ---------------------------------------------------------------------------
@@ -106,7 +107,7 @@ private void emitValue(Sink)(Value val, Sink sink)
 		else if (val.peek!float || val.peek!double || val.peek!real)
 			sink.handle(Numeric!string(s));
 		else
-			sink.handle(String!string(s));
+			sink.handle(String!string(s.nonNull));
 	}
 }
 
@@ -159,7 +160,7 @@ private struct ConstStringReader
 	string s;
 	void opCall(Sink)(Sink sink)
 	{
-		sink.handle(String!string(s));
+		sink.handle(String!string(s.nonNull));
 	}
 }
 
@@ -559,4 +560,52 @@ SDL");
 	}
 
 	testFieldSkipping!readInto();
+}
+
+// Present but empty text is not null.
+debug(ae_unittest) unittest
+{
+	foreach (text; [`v ""`, "v ``"])
+	{
+		auto value = parseSdlang!(string[string])(text)["v"];
+		assert(value !is null && value.length == 0, text);
+	}
+
+	static struct Repeated { string[] v; }
+	auto repeated = parseSdlang!Repeated(`v "" ""`).v;
+	assert(repeated.length == 2 && repeated[0] !is null && repeated[1] !is null);
+
+	foreach (text; [`v a=""`, "v a=``"])
+		assert(parseSdlang!(string[string][string])(text)["v"]["a"] !is null, text);
+
+	// Positional values of complex tags have blank keys.
+	auto positional = parseSdlang!(string[string][string])(`v "" a="x"`)["v"];
+	foreach (key, value; positional)
+		assert(key !is null && value !is null);
+	assert(positional.length == 2);
+
+	// Anonymous tags have blank names.
+	auto anonymous = parseSdlang!(string[string])(`""`);
+	assert(anonymous.keys[0] !is null && anonymous[""] !is null);
+
+	assert(parseSdlang!(string[string][string])("v {\n\tw \"\"\n}")["v"]["w"] !is null);
+	assert(parseSdlang!(string[string])(`ns:v ""`)["ns:v"] !is null);
+}
+
+// Nulls still arrive as nulls.
+debug(ae_unittest) unittest
+{
+	import ae.utils.serialization.store : SerializedObject;
+
+	alias SO = SerializedObject!(immutable char);
+	foreach (text; ["a \"\"\nv null", "a \"\"\nv"])
+	{
+		auto document = parseSdlang!SO(text);
+		assert(document["v"].type == SO.Type.null_, text);
+		assert(document["a"].deserializeTo!string !is null, text);
+	}
+
+	auto attributes = parseSdlang!SO(`v a="" b=null`)["v"];
+	assert(attributes["b"].type == SO.Type.null_);
+	assert(attributes["a"].deserializeTo!string !is null);
 }

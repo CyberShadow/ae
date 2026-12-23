@@ -442,3 +442,12 @@ debug(ae_unittest) unittest
 		assert(parser.p == input.length);
 	}
 }
+
+// Present but empty strings are not null.
+debug(ae_unittest) unittest
+{
+	string[string] result;
+	auto parser = BencodeParser!(immutable char)("d0:0:e", 0);
+	parser.read(deserializer(&result));
+	assert(result.keys[0] !is null && result[""] !is null);
+}

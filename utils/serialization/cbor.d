@@ -856,3 +856,14 @@ debug(ae_unittest) unittest
 	const(ubyte)[] data = [0x40];
 	assert(parseCbor!string(data) !is null);
 }
+
+// Present but empty text strings are not null.
+debug(ae_unittest) unittest
+{
+	static immutable ubyte[] text = [0x60];
+	assert(parseCbor!string(text) !is null);
+
+	static immutable ubyte[] map = [0xA1, 0x60, 0x60];
+	auto result = parseCbor!(string[string])(map);
+	assert(result.keys[0] !is null && result[""] !is null);
+}

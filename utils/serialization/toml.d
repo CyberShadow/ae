@@ -25,6 +25,7 @@ import std.conv;
 
 import toml : TOMLDocument, TOMLValue, TOML_TYPE, parseTOML;
 
+import ae.utils.array : nonNull;
 import ae.utils.serialization.serialization;
 
 // ---------------------------------------------------------------------------
@@ -51,7 +52,7 @@ private void emitValue(Sink)(TOMLValue val, Sink sink)
 	final switch (val.type)
 	{
 	case TOML_TYPE.STRING:
-		auto s = val.str;
+		auto s = val.str.nonNull;
 		sink.handle(String!(typeof(s))(s));
 		break;
 	case TOML_TYPE.INTEGER:
@@ -125,7 +126,7 @@ private struct ConstStringReader
 	string s;
 	void opCall(Sink)(Sink sink)
 	{
-		sink.handle(String!string(s));
+		sink.handle(String!string(s.nonNull));
 	}
 }
 
@@ -483,4 +484,28 @@ debug(ae_unittest) unittest
 	static struct S { string[string] m; }
 	auto result = parseToml!S(toTomlDoc(S(["a": "b"])).toString());
 	assert(result.m == ["a": "b"]);
+}
+
+// Present but empty text is not null.
+debug(ae_unittest) unittest
+{
+	foreach (text; [`v = ""`, `v = ''`, "v = \"\"\"\n\"\"\"", "v = '''\n'''"])
+	{
+		auto value = parseToml!(string[string])(text)["v"];
+		assert(value !is null && value.length == 0, text);
+	}
+
+	foreach (text; [`"" = ""`, `'' = ''`])
+	{
+		auto map = parseToml!(string[string])(text);
+		assert(map.keys[0] !is null && map[""] !is null, text);
+	}
+
+	auto array = parseToml!(string[][string])(`v = [""]`)["v"];
+	assert(array.length == 1 && array[0] !is null);
+
+	assert(parseToml!(string[string][string])(`v = {a = ""}`)["v"]["a"] !is null);
+
+	auto table = parseToml!(string[string][string])("[\"\"]\nx = \"\"");
+	assert(table.keys[0] !is null && table[""]["x"] !is null);
 }
