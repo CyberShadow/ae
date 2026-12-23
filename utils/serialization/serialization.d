@@ -1606,9 +1606,11 @@ template CustomDeserializer(alias Transform, alias anchor)
 			{
 				T* p;
 
+				// `new U[1]` because `new U` is not valid, or does not give a
+				// `U*`, for arrays, associative arrays and other types.
 				void handleValue(ref U v)
 				{
-					*p = new U;
+					*p = (new U[1]).ptr;
 					copyEmplace(v, **p);
 				}
 
@@ -1618,7 +1620,7 @@ template CustomDeserializer(alias Transform, alias anchor)
 						*p = null;
 					else
 					{
-						*p = new U;
+						*p = (new U[1]).ptr;
 						auto inner = makeSink!U(*p);
 						inner.handle(v);
 					}
@@ -3191,4 +3193,100 @@ debug(ae_unittest) unittest
 
 	int[1] zero = [0];
 	assert(SO.from((int[]).init).deserializeTo!(int[1]) == zero);
+}
+
+// Pointers to arrays, associative arrays and other types without `new U`
+debug(ae_unittest) unittest
+{
+	import ae.utils.serialization.json : jsonParse;
+	import std.typecons : Nullable;
+
+	static assert({ auto p = jsonParse!(string*)(`"x"`); return p !is null && *p == "x"; }());
+
+	static void check(T)(string emptyDocument, string document, T value)
+	{
+		static struct S { T* field; }
+
+		assert(jsonParse!(T*)("null") is null);
+		assert(jsonParse!S(`{"field":null}`).field is null);
+		assert(jsonParse!(T*[])("[null]")[0] is null);
+		assert(jsonParse!(Nullable!(T*))("null").isNull);
+
+		static void verify(T* p, T expected)
+		{
+			assert(p !is null && *p !is null && *p == expected);
+		}
+
+		void parse(string json, T expected)
+		{
+			verify(jsonParse!(T*)(json), expected);
+			verify(jsonParse!S(`{"field":` ~ json ~ `}`).field, expected);
+			verify(jsonParse!(T*[])(`[` ~ json ~ `]`)[0], expected);
+			verify(jsonParse!(Nullable!(T*))(json).get, expected);
+		}
+
+		parse(emptyDocument, T.init);
+		parse(document, value);
+	}
+
+	check!string(`""`, `"x"`, "x");
+	check!(int[])("[]", "[1]", [1]);
+	check!(int[string])("{}", `{"a":1}`, ["a": 1]);
+
+	int[3] three = [1, 2, 3];
+	assert(*jsonParse!(int[3]*)("[1,2,3]") == three);
+	assert(jsonParse!(int[3]*)("null") is null);
+}
+
+// Pointers to null, empty and other values survive a round trip.
+debug(ae_unittest) unittest
+{
+	import ae.utils.serialization.store : SerializedObject;
+	import std.typecons : Nullable, nullable;
+
+	static void check(T)(T* value)
+	{
+		static struct S
+		{
+			T* field;
+			T*[] elements;
+			Nullable!(T*) optional;
+		}
+
+		alias SO = SerializedObject!(immutable char);
+
+		void verify(T* p)
+		{
+			if (value is null)
+				assert(p is null);
+			else
+				assert(p !is null && (*p is null) == (*value is null) && *p == *value);
+		}
+
+		verify(SO.from(value).deserializeTo!(T*));
+
+		auto s = SO.from(S(value, [value], nullable(value))).deserializeTo!S;
+		verify(s.field);
+		verify(s.elements[0]);
+		assert(s.optional.isNull == (value is null));
+		if (!s.optional.isNull)
+			verify(s.optional.get);
+	}
+
+	static void checkAll(T)(T empty, T value)
+	{
+		T nullValue;
+		assert(empty !is null && empty.length == 0);
+		check!T(null);
+		check(&nullValue);
+		check(&empty);
+		check(&value);
+	}
+
+	int[string] emptyMap = ["a": 1];
+	emptyMap.remove("a");
+
+	checkAll!string("", "x");
+	checkAll!(int[])((new int[1])[0 .. 0], [1]);
+	checkAll!(int[string])(emptyMap, ["a": 1]);
 }
