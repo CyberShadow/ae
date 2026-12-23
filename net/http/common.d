@@ -790,6 +790,15 @@ public:
 			if (method != "GET")
 				return;
 
+			if (auto ifRange = "If-Range" in requestHeaders)
+			{
+				// Entity tags must match strongly (weak ones start with "W/"), dates exactly.
+				auto validator = (*ifRange).startsWith(`"`) ? "ETag" : "Last-Modified";
+				auto current = validator in headers;
+				if (!current || *current != *ifRange)
+					return;
+			}
+
 			auto range = parseByteRange(requestHeaders.getAll("Range").join(", "));
 			if (range.isNull)
 				return;
@@ -919,10 +928,12 @@ debug(ae_unittest) unittest
 		return content.idup;
 	}
 
-	static HttpResponse makeResponse(string content)
+	static HttpResponse makeResponse(string content, string etag = `"v1"`)
 	{
 		auto response = new HttpResponse;
 		response.status = HttpStatusCode.OK;
+		response.headers["ETag"] = etag;
+		response.headers["Last-Modified"] = "Tue, 15 Nov 1994 12:45:26 GMT";
 		response.data = DataVec(Data(content.representation));
 		return response;
 	}
@@ -984,6 +995,24 @@ debug(ae_unittest) unittest
 
 	// Repeated Range fields amount to more than one range.
 	checkFull(content, request(content, Headers(["Range" : ["bytes=0-1", "bytes=5-6"]])));
+
+	static Headers conditional(string ifRange)
+	{
+		return Headers(["Range" : "bytes=0-9", "If-Range" : ifRange]);
+	}
+
+	foreach (validator; [`"v1"`, "Tue, 15 Nov 1994 12:45:26 GMT"])
+		assert(request(content, conditional(validator)).status == HttpStatusCode.PartialContent, validator);
+	foreach (validator; [`"v0"`, `W/"v1"`, "Tue, 15 Nov 1994 12:45:27 GMT", ""])
+		checkFull(content, request(content, conditional(validator)));
+
+	{
+		// Weak tags never match, not even each other.
+		auto response = makeResponse(content, `W/"v1"`);
+		auto requestHeaders = conditional(`W/"v1"`);
+		response.sliceData("GET", requestHeaders);
+		checkFull(content, response);
+	}
 
 	checkFull(content, request(content, Headers(["Range" : "bytes=0-9"]), "HEAD"));
 }
