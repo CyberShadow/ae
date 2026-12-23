@@ -2962,3 +2962,36 @@ debug(ae_unittest) unittest
 	check([cast(string) null: 1], `{"p_":1}`);
 	check(OneEntryMap(null), `{"p_":1}`);
 }
+
+// Shared by the tests of the null handling of sinks, sources and filters.
+debug(ae_unittest) package struct NullFixture
+{
+	static struct Nested
+	{
+		string s;
+		int[] a;
+		int[string] m;
+		int* p;
+		Nullable!string n, ns;
+	}
+
+	string s, e;
+	int[] a, ea;
+	int[string] m, em;
+	int* p;
+	Nullable!string n, ns;
+	Nested x;
+
+	static NullFixture make()
+	{
+		NullFixture f;
+		f.e = "";
+		f.ea = (new int[1])[0 .. 0];
+		f.em["k"] = 1;
+		f.em.remove("k");
+		f.ns = nullable(string.init);
+		f.x.ns = nullable(string.init);
+		assert(f.e !is null && f.ea !is null && f.em !is null);
+		return f;
+	}
+}

@@ -1432,7 +1432,12 @@ template JsonDeserializeTransform(T)
 }
 
 /// JSON-aware serializer (handles toJSON hooks).
-alias JsonCustomSerializer = CustomSerializer!JsonSerializeTransform;
+/// Null strings in D values become `null`, matching the old `ae.utils.json`
+/// behavior.
+alias JsonCustomSerializer = CustomSerializer!(JsonSerializeTransform, jsonSerializerOptions);
+
+/// Default null handling of the high-level JSON functions.
+enum jsonSerializerOptions = SerializerOptions(SerializerOptions.NullHandling.asNull);
 
 /// JSON-aware deserializer (handles fromJSON hooks).
 template JsonCustomDeserializer(alias anchor)
@@ -1475,7 +1480,7 @@ template jsonParse(T, JsonOptions options = JsonOptions.init)
 }
 
 /// Serialize a D value to a JSON string.
-string toJson(JsonOptions options = JsonOptions.init, SerializerOptions serOptions = SerializerOptions.init, T)(auto ref T v)
+string toJson(JsonOptions options = JsonOptions.init, SerializerOptions serOptions = jsonSerializerOptions, T)(auto ref T v)
 {
 	JsonWriter!(StringBuilder, options) writer;
 	CustomSerializer!(JsonSerializeTransform, serOptions).Impl!Object.read(&writer, v);
@@ -3064,4 +3069,24 @@ debug(ae_unittest) unittest
 	const(char)[] empty = `""`.dup;
 	assert(jsonParse!(const(char)[])(empty) !is null);
 	assert(jsonParse!(const(char)[])("null".dup) is null);
+}
+
+// Writing null strings, arrays and AAs
+debug(ae_unittest) unittest
+{
+	import std.algorithm.iteration : filter;
+	import std.array : array;
+	import std.ascii : isWhite;
+	import std.utf : byCodeUnit;
+	static import ae.utils.json;
+
+	auto fixture = NullFixture.make();
+
+	// The high-level functions write null strings as null.
+	enum expected = `{"s":null,"e":"","a":[],"ea":[],"m":{},"em":{},"p":null,"n":null,"ns":null,`
+		~ `"x":{"s":null,"a":[],"m":{},"p":null,"n":null,"ns":null}}`;
+	assert(toJson(fixture) == expected, toJson(fixture));
+	assert(ae.utils.json.toJson(fixture) == expected, ae.utils.json.toJson(fixture));
+	auto pretty = toPrettyJson(fixture).byCodeUnit.filter!(c => !isWhite(c)).array;
+	assert(pretty == expected, pretty);
 }
