@@ -787,18 +787,15 @@ public:
 			}
 
 			headers["Accept-Ranges"] = "bytes";
-			auto prange = "Range" in requestHeaders;
-			if (!prange || !(*prange).startsWith("bytes="))
+
+			auto range = parseByteRange(requestHeaders.getAll("Range").join(", "));
+			if (range.isNull)
 				return;
 
-			auto ranges = (*prange)[6..$].split(",")[0].split("-").map!(s => s.length ? s.to!size_t : size_t.max)().array();
-			enforce(ranges.length == 2, "Bad range request");
-			ranges[1]++;
 			auto datum = this.data.bytes;
 			auto datumLength = datum.length;
-			if (ranges[1] == size_t.min) // was not specified (size_t.max overflowed into 0)
-				ranges[1] = datumLength;
-			if (ranges[0] >= datumLength || ranges[0] >= ranges[1] || ranges[1] > datumLength)
+			auto slice = range.get.resolve(datumLength);
+			if (slice.isNull)
 			{
 				setStatus(HttpStatusCode.RequestedRangeNotSatisfiable);
 				// The error body replaces the selected representation.
@@ -810,8 +807,10 @@ public:
 			else
 			{
 				setStatus(HttpStatusCode.PartialContent);
-				this.data = datum[ranges[0]..ranges[1]];
-				headers["Content-Range"] = "bytes %d-%d/%d".format(ranges[0], ranges[0] + this.data.bytes.length - 1, datumLength);
+				auto start = cast(size_t)slice.get.start;
+				auto end = start + cast(size_t)slice.get.length;
+				this.data = datum[start .. end];
+				headers["Content-Range"] = "bytes %d-%d/%d".format(start, end - 1, datumLength);
 			}
 		}
 	}
@@ -906,6 +905,83 @@ debug(ae_unittest) @safe pure nothrow @nogc unittest
 	];
 	foreach (header; ignored)
 		assert(parseByteRange(header).isNull);
+}
+
+debug(ae_unittest) unittest
+{
+	static string makeContent(size_t size)
+	{
+		auto content = new char[size];
+		foreach (i, ref c; content)
+			c = cast(char)('a' + i % 26);
+		return content.idup;
+	}
+
+	static HttpResponse makeResponse(string content)
+	{
+		auto response = new HttpResponse;
+		response.status = HttpStatusCode.OK;
+		response.data = DataVec(Data(content.representation));
+		return response;
+	}
+
+	static HttpResponse request(string content, Headers requestHeaders)
+	{
+		auto response = makeResponse(content);
+		response.sliceData(requestHeaders);
+		return response;
+	}
+
+	static void checkFull(string content, HttpResponse response)
+	{
+		assert(response.status == HttpStatusCode.OK);
+		assert(response.headers["Accept-Ranges"] == "bytes");
+		assert("Content-Range" !in response.headers);
+		assert(response.data.joinToGC().as!string == content);
+	}
+
+	static void checkPartial(string content, string range, size_t first, size_t last)
+	{
+		auto response = request(content, Headers(["Range" : range]));
+		assert(response.status == HttpStatusCode.PartialContent, range);
+		assert(response.headers["Content-Range"] == "bytes %d-%d/%d".format(first, last, content.length), range);
+		assert(response.data.joinToGC().as!string == content[first .. last + 1], range);
+	}
+
+	static void checkUnsatisfiable(string content, string range)
+	{
+		auto response = request(content, Headers(["Range" : range]));
+		assert(response.status == HttpStatusCode.RequestedRangeNotSatisfiable, range);
+		assert(response.headers["Content-Range"] == "bytes */%d".format(content.length), range);
+		assert(response.data.joinToGC().as!string == response.statusMessage, range);
+	}
+
+	auto content = makeContent(3000);
+
+	checkPartial(content, "bytes=0-", 0, 2999);
+	checkPartial(content, "bytes=0-1023", 0, 1023);
+	checkPartial(content, "bytes=1000-1999", 1000, 1999);
+	checkPartial(content, "bytes=0-2999", 0, 2999);
+	checkPartial(content, "bytes=0-3000", 0, 2999);
+	checkPartial(content, "bytes=2900-99999999999", 2900, 2999);
+	checkPartial(content, "bytes=-500", 2500, 2999);
+	checkPartial(makeContent(100), "bytes=-500", 0, 99);
+	checkPartial(content, "Bytes=0-9", 0, 9);
+	checkPartial(content, "bytes=0-99999999999999999999999", 0, 2999);
+	checkPartial(content, "bytes=-99999999999999999999999", 0, 2999);
+
+	checkUnsatisfiable(content, "bytes=3000-");
+	checkUnsatisfiable(content, "bytes=-0");
+	checkUnsatisfiable(content, "bytes=99999999999999999999999-");
+	foreach (range; ["bytes=0-", "bytes=0-0", "bytes=-500"])
+		checkUnsatisfiable("", range);
+
+	foreach (range; ["bytes=5-2", "bytes=0-1,5-6", "bytes=abc-", "bytes=5", "bytes=1-2-3",
+			"bytes= 0-5", "bytes=", "bytes=-", "items=0-5"])
+		checkFull(content, request(content, Headers(["Range" : range])));
+
+	// Repeated Range fields amount to more than one range.
+	checkFull(content, request(content, Headers(["Range" : ["bytes=0-1", "bytes=5-6"]])));
 }
 
 debug(ae_unittest) unittest

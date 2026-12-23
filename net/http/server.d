@@ -1145,6 +1145,44 @@ debug(ae_unittest) unittest
 	assert(ok);
 }
 
+// A malformed Range header must not bring down the server.
+debug(ae_unittest) unittest
+{
+	auto s = new HttpServer;
+	s.handleRequest = (HttpRequest request, HttpServerConnection conn) {
+		auto response = new HttpResponseEx;
+		conn.sendResponse(response.serveText("Hello"));
+	};
+	auto port = s.listen(0, "127.0.0.1");
+
+	int responses;
+	void sendRequest(string headerLines)
+	{
+		string received;
+		auto c = new TcpConnection;
+		c.handleConnect = {
+			c.send(Data(("GET / HTTP/1.0\r\n" ~ headerLines ~ "\r\n").asBytes));
+		};
+		c.handleReadData = (Data data) {
+			received ~= cast(const(char)[]) data.unsafeContents;
+		};
+		c.handleDisconnect = (string reason, DisconnectType type) {
+			assert(received.startsWith("HTTP/1.0 200 "), received);
+			assert(received.endsWith("\r\n\r\nHello"), received);
+			if (++responses == 1)
+				sendRequest(null);
+			else
+				s.close();
+		};
+		c.connect("127.0.0.1", port);
+	}
+	sendRequest("Range: bytes=\r\n");
+
+	loopWithWatchdog("Timed out receiving responses");
+
+	assert(responses == 2);
+}
+
 // Closing the server after a keep-alive connection was upgraded.
 debug(ae_unittest) unittest
 {
