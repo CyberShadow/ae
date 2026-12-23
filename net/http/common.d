@@ -778,12 +778,22 @@ public:
 			"Content-Length" !in headers)
 		{
 			if ("If-Modified-Since" in requestHeaders &&
-				"Last-Modified" in headers &&
-				headers["Last-Modified"].parseTime!(TimeFormats.HTTP) <= requestHeaders["If-Modified-Since"].parseTime!(TimeFormats.HTTP))
+				"Last-Modified" in headers)
 			{
-				setStatus(HttpStatusCode.NotModified);
-				data = null;
-				return;
+				auto lastModified = headers["Last-Modified"].parseTime!(TimeFormats.HTTP);
+				SysTime since;
+				bool haveSince = true;
+				// A malformed value sent by the client is ignored.
+				try
+					since = requestHeaders["If-Modified-Since"].parseTime!(TimeFormats.HTTP);
+				catch (Exception)
+					haveSince = false;
+				if (haveSince && lastModified <= since)
+				{
+					setStatus(HttpStatusCode.NotModified);
+					data = null;
+					return;
+				}
 			}
 
 			headers["Accept-Ranges"] = "bytes";
@@ -1015,6 +1025,20 @@ debug(ae_unittest) unittest
 	}
 
 	checkFull(content, request(content, Headers(["Range" : "bytes=0-9"]), "HEAD"));
+
+	foreach (since; ["garbage", "Xxx, 99 Foo 1994 12:45:26 GMT, and more"])
+		checkFull(content, request(content, Headers(["If-Modified-Since" : since])));
+	auto notModified = request(content, Headers(["If-Modified-Since" : "Tue, 15 Nov 1994 12:45:26 GMT"]));
+	assert(notModified.status == HttpStatusCode.NotModified);
+	assert(!notModified.data.length);
+
+	{
+		// A malformed date set by the application is still an error.
+		auto response = makeResponse(content);
+		response.headers["Last-Modified"] = "garbage";
+		auto requestHeaders = Headers(["If-Modified-Since" : "garbage"]);
+		assert(collectException(response.sliceData("GET", requestHeaders)));
+	}
 }
 
 debug(ae_unittest) unittest
