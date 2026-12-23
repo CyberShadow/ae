@@ -25,7 +25,7 @@ import std.conv;
 import std.ascii;
 import std.exception;
 import std.datetime;
-import std.typecons : tuple;
+import std.typecons : Nullable, tuple;
 
 import ae.net.asockets : ConnectionAdapter, ConnectionState, DisconnectType, IConnection;
 import ae.net.ietf.headers;
@@ -510,6 +510,97 @@ enum HttpStatusCode : ushort
 	HttpVersionNotSupported      = 505,  ///
 }
 
+/// One byte range of a `Range` request header, independent of the size
+/// of the representation which it applies to.
+/// Either `first-last`, `first-` or `-suffixLength`.
+struct HttpByteRange
+{
+	/// The part of a representation selected by a range.
+	struct Slice
+	{
+		ulong start; /// Offset of the first selected byte.
+		ulong length; /// Number of selected bytes (never zero).
+	}
+
+	bool isSuffix; /// Whether this is a `-suffixLength` range.
+	ulong first; /// First byte position. Unused if `isSuffix`.
+	ulong last = ulong.max; /// Last byte position (inclusive), `ulong.max` if open-ended. Unused if `isSuffix`.
+	ulong suffixLength; /// Number of trailing bytes. Used only if `isSuffix`.
+
+	/// Apply the range to a representation of `size` bytes.
+	/// Returns null if the range is unsatisfiable.
+	Nullable!Slice resolve(ulong size) const @safe pure nothrow @nogc
+	in (isSuffix || first <= last)
+	{
+		Nullable!Slice result;
+		if (isSuffix)
+		{
+			auto length = min(suffixLength, size);
+			if (length)
+				result = Slice(size - length, length);
+		}
+		else
+		if (first < size)
+			result = Slice(first, min(last, size - 1) - first + 1);
+		return result;
+	}
+}
+
+/// Parse the value of a `Range` request header which asks for a single byte range.
+/// Returns null if the header should be ignored: other range units,
+/// malformed values, and requests for more than one range
+/// (which RFC 9110 allows answering with the full representation).
+/// Numbers which do not fit in a `ulong` saturate to `ulong.max`.
+Nullable!HttpByteRange parseByteRange(string header) @safe pure nothrow @nogc
+{
+	static bool parsePosition(string s, out ulong value)
+	{
+		foreach (char c; s)
+		{
+			if (!std.ascii.isDigit(c))
+				return false;
+			uint digit = c - '0';
+			value = value > (ulong.max - digit) / 10 ? ulong.max : value * 10 + digit;
+		}
+		return s.length > 0;
+	}
+
+	Nullable!HttpByteRange result;
+
+	static immutable prefix = "bytes=";
+	if (header.length < prefix.length)
+		return result;
+	foreach (i, char c; prefix)
+		if (std.ascii.toLower(header[i]) != c)
+			return result;
+	auto spec = header[prefix.length .. $];
+
+	size_t dash = 0;
+	while (dash < spec.length && spec[dash] != '-')
+		dash++;
+	if (dash == spec.length)
+		return result;
+	auto firstText = spec[0 .. dash];
+	auto lastText = spec[dash + 1 .. $];
+
+	HttpByteRange range;
+	if (!firstText.length)
+	{
+		range.isSuffix = true;
+		if (!parsePosition(lastText, range.suffixLength))
+			return result;
+	}
+	else
+	{
+		if (!parsePosition(firstText, range.first))
+			return result;
+		if (lastText.length && (!parsePosition(lastText, range.last) || range.first > range.last))
+			return result;
+	}
+	result = range;
+	return result;
+}
+
 /// HTTP reply class
 class HttpResponse : HttpMessage
 {
@@ -779,6 +870,42 @@ debug(ae_unittest) unittest
 		assert(response.headers["Content-Range"] == "bytes 0-1/10");
 		assert(response.data.joinToGC().as!string == "01");
 	}
+}
+
+debug(ae_unittest) @safe pure nothrow @nogc unittest
+{
+	auto fromTo = parseByteRange("bytes=10-19").get;
+	assert(!fromTo.isSuffix && fromTo.first == 10 && fromTo.last == 19);
+	assert(fromTo.resolve(100).get == HttpByteRange.Slice(10, 10));
+	assert(fromTo.resolve(15).get == HttpByteRange.Slice(10, 5));
+	assert(fromTo.resolve(10).isNull);
+
+	auto from = parseByteRange("BYTES=10-").get;
+	assert(!from.isSuffix && from.first == 10 && from.last == ulong.max);
+	assert(from.resolve(ulong.max).get == HttpByteRange.Slice(10, ulong.max - 10));
+
+	auto suffix = parseByteRange("bytes=-500").get;
+	assert(suffix.isSuffix && suffix.suffixLength == 500);
+	assert(suffix.resolve(1000).get == HttpByteRange.Slice(500, 500));
+	assert(suffix.resolve(100).get == HttpByteRange.Slice(0, 100));
+	assert(suffix.resolve(0).isNull);
+	assert(parseByteRange("bytes=-0").get.resolve(100).isNull);
+
+	// Numbers which do not fit in a ulong saturate.
+	assert(parseByteRange("bytes=18446744073709551615-").get.first == ulong.max);
+	assert(parseByteRange("bytes=18446744073709551616-").get.first == ulong.max);
+	assert(parseByteRange("bytes=0-99999999999999999999999").get.last == ulong.max);
+	assert(parseByteRange("bytes=-99999999999999999999999").get.suffixLength == ulong.max);
+	assert(parseByteRange("bytes=0-").get.resolve(ulong.max).get == HttpByteRange.Slice(0, ulong.max));
+	assert(parseByteRange("bytes=-99999999999999999999999").get.resolve(ulong.max).get == HttpByteRange.Slice(0, ulong.max));
+	assert(parseByteRange("bytes=99999999999999999999999-").get.resolve(ulong.max).isNull);
+
+	static immutable ignored = [
+		"bytes=5-2", "bytes=0-1,5-6", "bytes=abc-", "bytes=5", "bytes=1-2-3", "bytes= 0-5",
+		"bytes=0-5 ", "bytes=+1-2", "bytes=1_0-", "bytes=", "bytes=-", "items=0-5", "bytes", "",
+	];
+	foreach (header; ignored)
+		assert(parseByteRange(header).isNull);
 }
 
 debug(ae_unittest) unittest
