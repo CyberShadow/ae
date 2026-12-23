@@ -598,7 +598,9 @@ struct CustomSerializer(alias Transform = NoSerializeTransform, SerializerOption
 			else
 			// Keep pointers before Transform: hasMember sees through pointers,
 			// and the transform must not be invoked on a null pointee.
-			static if (is(T U : U*))
+			// Before DMD 2.097, Nullable's `alias get this` makes a
+			// Nullable pointer match this pattern too.
+			static if (is(T U : U*) && !is(T N == Nullable!N))
 			{
 				if (v is null)
 					sink.handle(Null());
@@ -1807,6 +1809,21 @@ debug(ae_unittest) unittest
 		Serializer.Impl!Object.read(sink, original);
 		assert(result.isNull);
 	}
+}
+
+// An empty Nullable of a pointer serializes as null
+debug(ae_unittest) unittest
+{
+	static void check(T)()
+	{
+		T value;
+		EventRecorder recorder;
+		Serializer.Impl!Object.read(&recorder, value);
+		assert(recorder.log == "null ", recorder.log);
+	}
+
+	check!(Nullable!(string*))();
+	check!(Nullable!(int*))();
 }
 
 // Test pointers
