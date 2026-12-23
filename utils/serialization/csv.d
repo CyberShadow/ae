@@ -152,7 +152,7 @@ struct CsvParser(C = immutable(char), CsvOptions csvOptions = CsvOptions.init)
 
 private struct OuterReaderWithHeaders(Parser)
 {
-	immutable(char)[][] headers;
+	typeof(Parser.s)[] headers;
 	Parser* parser;
 	bool* consumed;
 
@@ -166,7 +166,7 @@ private struct OuterReaderWithHeaders(Parser)
 		{
 			auto row = parser.readRow();
 			if (row.length == 0) continue;
-			RowObjectReader rowReader = {row: row, headers: headers};
+			RowObjectReader!(typeof(Parser.s)) rowReader = {row: row, headers: headers};
 			sink.handle(Map!(typeof(rowReader))(rowReader));
 		}
 	}
@@ -187,16 +187,16 @@ private struct OuterReaderNoHeaders(Parser)
 		{
 			auto row = parser.readRow();
 			if (row.length == 0) continue;
-			RowArrayReader rowReader = {row: row};
+			RowArrayReader!(typeof(Parser.s)) rowReader = {row: row};
 			sink.handle(Array!(typeof(rowReader))(rowReader));
 		}
 	}
 }
 
-private struct RowObjectReader
+private struct RowObjectReader(S)
 {
-	immutable(char)[][] row;
-	immutable(char)[][] headers;
+	S[] row;
+	S[] headers;
 
 	void opCall(Sink)(Sink sink)
 	{
@@ -206,16 +206,16 @@ private struct RowObjectReader
 		{
 			if (i >= row.length) break;
 			auto value = row[i];
-			CsvStringReader!String nr = {s: header};
-			CsvStringReader!UntypedString vr = {s: value};
+			CsvStringReader!(String, S) nr = {s: header};
+			CsvStringReader!(UntypedString, S) vr = {s: value};
 			sink.handle(Field!(typeof(nr), typeof(vr))(nr, vr));
 		}
 	}
 }
 
-private struct RowArrayReader
+private struct RowArrayReader(S)
 {
-	immutable(char)[][] row;
+	S[] row;
 
 	void opCall(Sink)(Sink sink)
 	{
@@ -224,9 +224,9 @@ private struct RowArrayReader
 	}
 }
 
-private struct CsvStringReader(alias Text)
+private struct CsvStringReader(alias Text, S)
 {
-	immutable(char)[] s;
+	S s;
 	void opCall(Sink)(Sink sink)
 	{
 		sink.handle(Text!(typeof(s))(s));
@@ -803,4 +803,60 @@ debug(ae_unittest) unittest
 	auto unnamedCsv = toCsv(unnamed);
 	assert(unnamedCsv == "\"\"\nx\n", unnamedCsv);
 	assert(parseCsv!(string[string][])(unnamedCsv) == unnamed);
+}
+
+// Mutable and const input; retained text must not alias the input.
+debug(ae_unittest) unittest
+{
+	import std.meta : AliasSeq;
+	import ae.utils.textout : StringBuilder;
+
+	static struct Row { string a, b, c; }
+
+	static C[] makeText(C)(string s)
+	{
+		static if (is(C == immutable))
+			return s;
+		else
+			return s.dup;
+	}
+
+	static void overwrite(C)(C[] text)
+	{
+		static if (!is(C == immutable))
+			(cast(char[]) text)[] = 'x';
+	}
+
+	foreach (C; AliasSeq!(char, const(char), immutable(char)))
+	{
+		{
+			enum csv = "a,b,c\nplain,\"quo\"\"ted\",\n";
+			auto text = makeText!C(csv);
+			auto structs = parseCsv!(Row[], CsvOptions.init, C)(text);
+			auto maps = parseCsv!(string[string][], CsvOptions.init, C)(text);
+			CsvWriter!StringBuilder writer;
+			auto parser = CsvParser!C(text);
+			parser.read(&writer);
+			overwrite(text);
+
+			assert(structs == [Row("plain", `quo"ted`, "")]);
+			assert(structs[0].c !is null);
+			assert(maps == [["a": "plain", "b": `quo"ted`, "c": ""]]);
+			assert(writer.output.finish() == csv);
+		}
+		{
+			enum opts = CsvOptions(',', false);
+			enum csv = "plain,\"quo\"\"ted\",\n";
+			auto text = makeText!C(csv);
+			auto rows = parseCsv!(string[][], opts, C)(text);
+			CsvWriter!(StringBuilder, opts) writer;
+			auto parser = CsvParser!(C, opts)(text);
+			parser.read(&writer);
+			overwrite(text);
+
+			assert(rows == [["plain", `quo"ted`, ""]]);
+			assert(rows[0][2] !is null);
+			assert(writer.output.finish() == csv);
+		}
+	}
 }
