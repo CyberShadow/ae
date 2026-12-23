@@ -55,11 +55,9 @@ struct CsvParser(C = immutable(char), CsvOptions csvOptions = CsvOptions.init)
 	C[] s;
 	size_t p;
 
+	/// Read one field, leaving the following delimiter, if any, unconsumed.
 	C[] readField()
 	{
-		if (p >= s.length || s[p] == '\n' || s[p] == '\r')
-			return null;
-
 		if (p < s.length && s[p] == '"')
 		{
 			// Quoted field (RFC 4180)
@@ -82,9 +80,6 @@ struct CsvParser(C = immutable(char), CsvOptions csvOptions = CsvOptions.init)
 					{
 						buf ~= s[start .. p];
 						p++; // skip closing quote
-						// skip delimiter
-						if (p < s.length && s[p] == csvOptions.delimiter)
-							p++;
 						return isSomeString!(C[]) ? buf.nonNull : buf;
 					}
 				}
@@ -99,10 +94,7 @@ struct CsvParser(C = immutable(char), CsvOptions csvOptions = CsvOptions.init)
 			size_t start = p;
 			while (p < s.length && s[p] != csvOptions.delimiter && s[p] != '\n' && s[p] != '\r')
 				p++;
-			auto result = s[start .. p];
-			if (p < s.length && s[p] == csvOptions.delimiter)
-				p++;
-			return result;
+			return s[start .. p];
 		}
 	}
 
@@ -120,8 +112,16 @@ struct CsvParser(C = immutable(char), CsvOptions csvOptions = CsvOptions.init)
 	C[][] readRow()
 	{
 		C[][] fields;
-		while (!atEndOfLine())
-			fields ~= readField();
+		if (!atEndOfLine())
+			while (true)
+			{
+				fields ~= readField();
+				if (p < s.length && s[p] == csvOptions.delimiter)
+					p++; // a field always follows, even if empty
+				else if (atEndOfLine())
+					break;
+				// else: text after a closing quote starts another field
+			}
 		skipNewline();
 		return fields;
 	}
@@ -258,43 +258,36 @@ struct CsvWriter(Output, CsvOptions csvOptions = CsvOptions.init)
 
 				// Write header
 				if (collector.headerNames.length > 0)
-				{
-					foreach (i, h; collector.headerNames)
-					{
-						if (i > 0) output.put(csvOptions.delimiter);
-						writeField(h);
-					}
-					output.put('\n');
-				}
+					writeRow(collector.headerNames);
 
 				// Write rows
-				foreach (ref row; collector.rows)
-				{
-					foreach (i, ref val; row)
-					{
-						if (i > 0) output.put(csvOptions.delimiter);
-						writeField(val);
-					}
-					output.put('\n');
-				}
+				foreach (row; collector.rows)
+					writeRow(row);
 			}
 			else
 			{
 				CsvArrayCollector ac;
 				v.reader(&ac);
-				foreach (ref row; ac.rows)
-				{
-					foreach (i, ref val; row)
-					{
-						if (i > 0) output.put(csvOptions.delimiter);
-						writeField(val);
-					}
-					output.put('\n');
-				}
+				foreach (row; ac.rows)
+					writeRow(row);
 			}
 		}
 		else
 			static assert(false, "CsvWriter: expected Array at top level, got " ~ V.stringof);
+	}
+
+	private void writeRow(const string[] row)
+	{
+		// A lone empty field must be quoted, as blank lines are skipped.
+		if (row.length == 1 && row[0].length == 0)
+			output.put(`""`);
+		else
+			foreach (i, val; row)
+			{
+				if (i > 0) output.put(csvOptions.delimiter);
+				writeField(val);
+			}
+		output.put('\n');
 	}
 
 	private void writeField(const(char)[] field)
@@ -744,4 +737,70 @@ debug(ae_unittest) unittest
 	static struct S { string s; string e = ""; int x; }
 	auto result = toCsv([S()]);
 	assert(result == "s,e,x\n,,0\n", result);
+}
+
+debug(ae_unittest) unittest
+{
+	enum opts = CsvOptions(',', false);
+	static void check(string csv, string[][] expected)
+	{
+		auto rows = parseCsv!(string[][], opts)(csv);
+		assert(rows == expected, csv);
+		foreach (row; rows)
+			foreach (field; row)
+				assert(field !is null, csv);
+	}
+
+	check("a,b,\n", [["a", "b", ""]]);
+	check("a,b,", [["a", "b", ""]]);
+	check("a,b,\r\nc,\r\n", [["a", "b", ""], ["c", ""]]);
+	check(",\n", [["", ""]]);
+	check(",", [["", ""]]);
+	check(",,\n", [["", "", ""]]);
+	check("a,,c\n", [["a", "", "c"]]);
+	check(`a,""` ~ "\n", [["a", ""]]);
+	check(`"a",` ~ "\n", [["a", ""]]);
+	check(`"",`, [["", ""]]);
+	check(`""` ~ "\n", [[""]]);
+	check("\na\n\n\r\nb\n\n", [["a"], ["b"]]);
+	check(`"a"b,c` ~ "\n", [["a", "b", "c"]]);
+	check(`"a"b`, [["a", "b"]]);
+	check(`"a,`, [["a,"]]);
+}
+
+debug(ae_unittest) unittest
+{
+	enum opts = CsvOptions('\t', false);
+	assert(parseCsv!(string[][], opts)("a\t\n\t\r\nb\t") == [["a", ""], ["", ""], ["b", ""]]);
+}
+
+debug(ae_unittest) unittest
+{
+	static struct S { string a = "unset", b = "unset"; }
+	assert(parseCsv!(S[])("a,b\n1,\n") == [S("1", "")]);
+
+	// A trailing delimiter in the header names one more, empty, column.
+	assert(parseCsv!(string[string][])("a,\n1,2\n") == [["a": "1", "": "2"]]);
+}
+
+// The writer can represent every row which has at least one field.
+debug(ae_unittest) unittest
+{
+	enum opts = CsvOptions(',', false);
+	string[][] rows = [[""], ["a", ""], ["", ""], [""]];
+	auto csv = toCsv!opts(rows);
+	assert(csv == "\"\"\na,\n,\n\"\"\n", csv);
+	assert(parseCsv!(string[][], opts)(csv) == rows);
+
+	static struct One { string a; }
+	auto objects = [One(""), One("x"), One("")];
+	auto objectCsv = toCsv(objects);
+	assert(objectCsv == "a\n\"\"\nx\n\"\"\n", objectCsv);
+	assert(parseCsv!(One[])(objectCsv) == objects);
+
+	// Empty header name
+	auto unnamed = [["": "x"]];
+	auto unnamedCsv = toCsv(unnamed);
+	assert(unnamedCsv == "\"\"\nx\n", unnamedCsv);
+	assert(parseCsv!(string[string][])(unnamedCsv) == unnamed);
 }
