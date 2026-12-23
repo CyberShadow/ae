@@ -519,3 +519,19 @@ debug(ae_unittest) unittest
 	auto events = recordEvents(document);
 	assert(events == `{v="" } `, events);
 }
+
+// Parsed empty strings stay strings through nullsAsNull.
+debug(ae_unittest) unittest
+{
+	import ae.utils.serialization.filter : nullsAsNull;
+	import ae.utils.serialization.json : JsonWriter;
+	import ae.utils.serialization.store : SerializedObject;
+	import ae.utils.textout : StringBuilder;
+
+	auto document = parseToml!(SerializedObject!(immutable char))(`v = ""`);
+	JsonWriter!StringBuilder writer;
+	auto filter = nullsAsNull(&writer);
+	document.read(&filter);
+	auto result = writer.finish();
+	assert(result == `{"v":""}`, result);
+}

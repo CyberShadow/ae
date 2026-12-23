@@ -659,6 +659,46 @@ auto untypedScalars(Sink)(Sink sink)
 }
 
 // =========================================================================
+// Filter: NullsAsNull
+// =========================================================================
+
+/// Replaces events which stand for null D strings, arrays and associative
+/// arrays (`NullOf`) with `Null`, so that sinks which would write an empty
+/// value write a null instead.
+struct NullsAsNull(Sink)
+{
+	import core.lifetime : forward;
+
+	Sink downstream;
+
+	auto makeFilter(S)(S sink) { return nullsAsNull(sink); }
+
+	// Forwarding keeps temporaries temporary, so that the filter accepts
+	// exactly what the sink does.
+	void putRawJson(Raw)(auto ref Raw raw)
+	if (is(typeof(downstream.putRawJson(forward!raw))))
+	{
+		downstream.putRawJson(forward!raw);
+	}
+
+	void handle(V)(V v)
+	{
+		static if (isNullOf!V)
+			downstream.handle(Null());
+		else
+			passthrough.handle(v);
+	}
+
+	private mixin RecursivePassthrough passthrough;
+}
+
+/// ditto
+auto nullsAsNull(Sink)(Sink sink)
+{
+	return NullsAsNull!Sink(sink);
+}
+
+// =========================================================================
 // Filter: FieldFilter
 // =========================================================================
 
@@ -1614,6 +1654,140 @@ debug(ae_unittest) unittest
 	});
 	Serializer.Impl!Object.read(&filter, ["k": 1]);
 	assert(recorder.log == "N{} ", recorder.log);
+}
+
+// nullsAsNull turns null values into Null
+debug(ae_unittest) unittest
+{
+	import ae.utils.serialization.json : JsonWriter;
+	import ae.utils.textout : StringBuilder;
+
+	static void check(alias wrap)()
+	{
+		JsonWriter!StringBuilder writer;
+		auto filter = wrap(&writer);
+		NullEvents().read(&filter);
+		auto result = writer.finish();
+		assert(result == `[null,null,null]`, result);
+	}
+
+	check!(sink => nullsAsNull(sink));
+	check!(sink => recursionLimiter(nullsAsNull(sink), 10));
+	check!(sink => nullsAsNull(recursionLimiter(sink, 10)));
+	check!(sink => untypedScalars(nullsAsNull(sink)));
+	check!(sink => nullsAsNull(untypedScalars(sink)));
+}
+
+// nullsAsNull passes raw JSON through
+debug(ae_unittest) unittest
+{
+	import std.typecons : tuple;
+	import ae.utils.serialization.json : JSONFragment, JsonCustomSerializer, JsonWriter;
+	import ae.utils.textout : StringBuilder;
+
+	static void check(T)(T value, string expected)
+	{
+		JsonWriter!StringBuilder writer;
+		auto filter = nullsAsNull(&writer);
+		JsonCustomSerializer.Impl!Object.read(&filter, value);
+		auto result = writer.finish();
+		assert(result == expected, result);
+	}
+
+	// Spaced out, so that re-serializing it would not give the same text.
+	auto fragment = JSONFragment(`{ "x" : 1 }`);
+	check(tuple(fragment, string.init, ""), `[{ "x" : 1 },null,""]`);
+	check(["k": fragment], `{"k":{ "x" : 1 }}`);
+}
+
+// nullsAsNull offers putRawJson exactly when its sink accepts the argument
+debug(ae_unittest) unittest
+{
+	import ae.utils.serialization.json : JSONFragment, JSONFragmentOf, JsonCustomSerializer, JsonParser;
+
+	enum raw = `{ "x" : 1 }`;
+
+	static struct Received
+	{
+		string raw;
+		bool events;
+	}
+
+	static struct RefSink
+	{
+		Received received;
+		void putRawJson(ref string text) { received.raw = text; }
+		void handle(V)(V v) { received.events = true; }
+	}
+
+	static struct ConstRefSink
+	{
+		Received received;
+		void putRawJson(ref const(string) text) { received.raw = text; }
+		void handle(V)(V v) { received.events = true; }
+	}
+
+	static struct CharSink
+	{
+		Received received;
+		void putRawJson(char[] text) { received.raw = text.idup; }
+		void handle(V)(V v) { received.events = true; }
+	}
+
+	static struct ConstCharSink
+	{
+		Received received;
+		void putRawJson(const(char)[] text) { received.raw = text.idup; }
+		void handle(V)(V v) { received.events = true; }
+	}
+
+	// Raw calls and events must match those of the sink without the filter.
+	static void compare(alias feed, Sink)()
+	{
+		Sink direct, filtered;
+		feed(&direct);
+		auto filter = nullsAsNull(&filtered);
+		feed(&filter);
+		assert(filtered.received == direct.received, Sink.stringof);
+	}
+
+	static void check(alias feed)()
+	{
+		compare!(feed, RefSink);
+		compare!(feed, ConstRefSink);
+		compare!(feed, CharSink);
+		compare!(feed, ConstCharSink);
+	}
+
+	check!((sink) {
+		auto fragment = JSONFragment(raw);
+		JsonCustomSerializer.Impl!Object.read(sink, fragment);
+	});
+	check!((sink) {
+		const fragment = JSONFragment(raw);
+		JsonCustomSerializer.Impl!Object.read(sink, fragment);
+	});
+	check!((sink) {
+		auto fragment = JSONFragmentOf!char(raw.dup);
+		JsonCustomSerializer.Impl!Object.read(sink, fragment);
+	});
+	// A parser passes a temporary.
+	check!((sink) {
+		auto parser = JsonParser!(immutable char)(raw, 0);
+		parser.read(sink);
+	});
+
+	// Raw text does arrive through the filter.
+	ConstRefSink sink;
+	auto filter = nullsAsNull(&sink);
+	const fragment = JSONFragment(raw);
+	JsonCustomSerializer.Impl!Object.read(&filter, fragment);
+	assert(sink.received == Received(raw));
+
+	EventRecorder recorder;
+	auto recorderFilter = nullsAsNull(&recorder);
+	JsonCustomSerializer.Impl!Object.read(&recorderFilter, JSONFragment(raw));
+	assert(recorder.log == `{x=1 } `, recorder.log);
 }
 
 // --- TaggedUnionFilter tests ---
