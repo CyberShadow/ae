@@ -91,6 +91,23 @@ private struct StringProvenance
 	}
 }
 
+// Whether an empty array or object stands for a null D value. (Strings carry
+// this in their text.) Affects replay, but is not part of the captured value.
+private struct NullProvenance
+{
+	bool isNull;
+
+	bool opEquals(ref const NullProvenance) const pure nothrow @safe @nogc
+	{
+		return true;
+	}
+
+	size_t toHash() const pure nothrow @safe @nogc
+	{
+		return 0;
+	}
+}
+
 /// A discriminated union type which can be used as both a serialization
 /// sink and source. Similar to `std.json.JSONValue`.
 ///
@@ -121,6 +138,7 @@ struct SerializedObject(C = immutable(char))
 	// all pointer-bearing fields so it can trace them properly.
 	private bool _boolean;
 	private StringProvenance _stringProvenance;
+	private NullProvenance _nullProvenance;
 	private S _numeric;
 	private S _string;
 	package SerializedObject[] _array;
@@ -239,6 +257,7 @@ struct SerializedObject(C = immutable(char))
 		if (is(T U : U[]) && !isSomeString!T)
 	{
 		type = Type.array;
+		_nullProvenance.isNull = false;
 		import std.range, std.array;
 		import std.algorithm.iteration : map;
 		_array = v.map!(e => SerializedObject!C(e)).array;
@@ -249,6 +268,7 @@ struct SerializedObject(C = immutable(char))
 	{
 		import ae.utils.array : mapNull;
 		type = Type.object;
+		_nullProvenance.isNull = false;
 		_object = null;
 		foreach (k, ref v; aa)
 		{
@@ -301,7 +321,23 @@ struct SerializedObject(C = immutable(char))
 	void opAssign(SerializedObject[] v)
 	{
 		type = Type.array;
+		_nullProvenance.isNull = false;
 		_array = v;
+	}
+
+	/// True if this is an empty string, array or object which stands for a
+	/// null D value. Does not include `Type.null_`.
+	package @property bool isNullValue() const
+	{
+		switch (type)
+		{
+			case Type.string_: return !_stringProvenance.untyped && _string is null;
+			// Storage is allocated by the first addition, and stays
+			// allocated if all contents are later removed.
+			case Type.array  : return _nullProvenance.isNull && _array is null;
+			case Type.object : return _nullProvenance.isNull && _object.aa is null;
+			default: return false;
+		}
 	}
 
 	/// Serialize a D value into a SerializedObject.
@@ -381,7 +417,7 @@ struct SerializedObject(C = immutable(char))
 	{
 		import ae.utils.serialization.serialization : isProtocolNull, isProtocolBoolean,
 			isProtocolNumeric, isProtocolString, isProtocolArray, isProtocolMap,
-			retainText, stringIsUntyped;
+			retainText, stringIsUntyped, isNullOf;
 
 		static if (isProtocolNull!V)
 		{
@@ -411,12 +447,14 @@ struct SerializedObject(C = immutable(char))
 		{
 			assert(type == Type.none);
 			type = Type.array;
+			_nullProvenance.isNull = isNullOf!V;
 			v.reader(ArraySink(&_array));
 		}
 		else static if (isProtocolMap!V)
 		{
 			assert(type == Type.none);
 			type = Type.object;
+			_nullProvenance.isNull = isNullOf!V;
 			v.reader(ObjectSink(&_object));
 		}
 		else
@@ -433,7 +471,7 @@ struct SerializedObject(C = immutable(char))
 	static void readImpl(Sink)(SerializedObject* self, Sink sink)
 	{
 		import ae.utils.serialization.serialization : Null, Boolean, Numeric,
-			String, UntypedString, Array, Map;
+			UntypedString, Array, Map, EmptyReader, nullOf, handleText;
 
 		final switch (self.type)
 		{
@@ -446,7 +484,7 @@ struct SerializedObject(C = immutable(char))
 				if (self._stringProvenance.untyped)
 					sink.handle(UntypedString!(typeof(self._string))(self._string));
 				else
-					sink.handle(String!(typeof(self._string))(self._string));
+					handleText(sink, self._string);
 				break;
 			case Type.null_:
 				sink.handle(Null());
@@ -455,10 +493,20 @@ struct SerializedObject(C = immutable(char))
 				sink.handle(Boolean(self._boolean));
 				break;
 			case Type.array:
+				if (self.isNullValue)
+				{
+					sink.handle(nullOf(Array!EmptyReader()));
+					break;
+				}
 				SOArrayReader!(SerializedObject) ar = {self: self};
 				sink.handle(Array!(typeof(ar))(ar));
 				break;
 			case Type.object:
+				if (self.isNullValue)
+				{
+					sink.handle(nullOf(Map!EmptyReader()));
+					break;
+				}
 				SOObjectReader!(SerializedObject) or_ = {self: self};
 				sink.handle(Map!(typeof(or_))(or_));
 				break;
@@ -846,4 +894,39 @@ debug(ae_unittest) unittest
 
 	auto empty = SO((new int[1])[0 .. 0]);
 	assert(empty.type == SO.Type.array && empty.length == 0);
+}
+
+// Null values remember being null when captured and replayed.
+debug(ae_unittest) unittest
+{
+	import ae.utils.serialization.serialization : recordEvents, NullEvents,
+		Array, Map, EmptyReader, nullOf;
+
+	alias SO = SerializedObject!(immutable char);
+
+	SO captured;
+	NullEvents().read(&captured);
+	assert(recordEvents(captured) == NullEvents.events, recordEvents(captured));
+
+	// Null strings are recognised by their text.
+	auto text = SO(string.init);
+	assert(recordEvents(text) == `N"" `, recordEvents(text));
+	assert(text.deserializeTo!(int[]) is null);
+	assert(text.deserializeTo!(int[string]) is null);
+
+	SO nullArray, emptyArray;
+	nullArray.handle(nullOf(Array!EmptyReader()));
+	emptyArray.handle(Array!EmptyReader());
+	assert(nullArray == emptyArray);
+	assert(hashOf(nullArray) == hashOf(emptyArray));
+
+	// Assigning an array or AA clears the mark.
+	nullArray = (new int[1])[0 .. 0];
+	assert(recordEvents(nullArray) == "[] ", recordEvents(nullArray));
+	SO nullObject;
+	nullObject.handle(nullOf(Map!EmptyReader()));
+	int[string] emptyMap = ["k": 1];
+	emptyMap.remove("k");
+	nullObject = emptyMap;
+	assert(recordEvents(nullObject) == "{} ", recordEvents(nullObject));
 }

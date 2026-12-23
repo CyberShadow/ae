@@ -58,6 +58,7 @@ private struct FlatEvent
 ///
 /// Flat callbacks may supply scratch slices. Root scalars copy their text
 /// before entering the callback protocol and preserve its element qualifier.
+/// Null strings are kept, null arrays and AAs become empty.
 struct FlatToCallbackAdapter(CallbackSink)
 {
 	CallbackSink sink;
@@ -157,11 +158,11 @@ struct FlatToCallbackAdapter(CallbackSink)
 
 	void handleString(CC)(CC[] v)
 	{
-		import ae.utils.serialization.serialization : String;
+		import ae.utils.serialization.serialization : handleText;
 		if (compositeDepth > 0)
 			bufferStack[$ - 1] ~= FlatEvent(FlatEventType.string_, v.mapNull!(s => s.idup));
 		else
-			sink.handle(String!(typeof(v))(snapshotRootText(v)));
+			handleText(sink, snapshotRootText(v));
 	}
 
 	private static CC[] snapshotRootText(CC)(CC[] v)
@@ -248,6 +249,7 @@ auto flatToCallback(S)(S sink)
 
 /// Converts callback protocol events to flat events.
 /// Wraps a flat sink to present the callback protocol interface.
+/// Null strings are kept, null arrays and AAs become empty.
 struct CallbackToFlatAdapter(FlatSink)
 {
 	FlatSink sink;
@@ -367,7 +369,7 @@ struct FlatEventCollector
 private void replayValue(Sink)(FlatEvent[] events, ref size_t i, Sink sink)
 {
 	import ae.utils.serialization.serialization : Null, Boolean, Numeric,
-		String, Array, Map;
+		Array, Map, handleText;
 
 	auto ev = events[i];
 	i++;
@@ -383,7 +385,7 @@ private void replayValue(Sink)(FlatEvent[] events, ref size_t i, Sink sink)
 		sink.handle(Numeric!(typeof(ev.strData))(ev.strData));
 		break;
 	case FlatEventType.string_:
-		sink.handle(String!(typeof(ev.strData))(ev.strData));
+		handleText(sink, ev.strData);
 		break;
 	case FlatEventType.startArray:
 	{
@@ -744,4 +746,19 @@ debug(ae_unittest) unittest
 	arrayAdapter.endArray();
 	assert(array[0] !is null);
 	assert(array[1] is null);
+}
+
+// The flat adapters keep null strings, but not null arrays and AAs.
+debug(ae_unittest) unittest
+{
+	EventRecorder recorder;
+	auto inner = flatToCallback(&recorder);
+	auto outer = callbackToFlat(&inner);
+	NullEvents().read(&outer);
+	assert(recorder.log == `[N"" [] {} ] `, recorder.log);
+
+	EventRecorder root;
+	auto flat = flatToCallback(&root);
+	flat.handleString(cast(string) null);
+	assert(root.log == `N"" `, root.log);
 }

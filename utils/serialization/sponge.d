@@ -47,6 +47,9 @@ private enum Op : ubyte
 	mapBegin,
 	mapEnd,
 	untypedString,
+	nullString,
+	nullArray,
+	nullMap,
 	// Fields are implicit: inside a map, events alternate name/value.
 	// No explicit field opcode needed — the map reader emits pairs.
 }
@@ -69,6 +72,12 @@ struct SerializationSponge
 	{
 		static if (isProtocolNull!V)
 			buffer ~= Op.null_;
+		else static if (isNullOf!V && isProtocolString!V)
+			buffer ~= Op.nullString;
+		else static if (isNullOf!V && isProtocolArray!V)
+			buffer ~= Op.nullArray;
+		else static if (isNullOf!V && isProtocolMap!V)
+			buffer ~= Op.nullMap;
 		else static if (isProtocolBoolean!V)
 			buffer ~= v.value ? Op.true_ : Op.false_;
 		else static if (isProtocolNumeric!V)
@@ -132,6 +141,15 @@ struct SerializationSponge
 		{
 		case Op.null_:
 			sink.handle(Null());
+			break;
+		case Op.nullString:
+			sink.handle(nullOf(String!string(null)));
+			break;
+		case Op.nullArray:
+			sink.handle(nullOf(Array!EmptyReader()));
+			break;
+		case Op.nullMap:
+			sink.handle(nullOf(Map!EmptyReader()));
 			break;
 		case Op.true_:
 			sink.handle(Boolean(true));
@@ -595,4 +613,12 @@ debug(ae_unittest) unittest
 	auto result = fromSponge!(string[string])(mapSponge);
 	assert(result.keys[0] !is null);
 	assert(result[""] !is null);
+}
+
+// Replaying keeps null values apart.
+debug(ae_unittest) unittest
+{
+	SerializationSponge sponge;
+	NullEvents().read(&sponge);
+	assert(recordEvents(sponge) == NullEvents.events, recordEvents(sponge));
 }

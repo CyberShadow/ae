@@ -509,3 +509,13 @@ debug(ae_unittest) unittest
 	auto table = parseToml!(string[string][string])("[\"\"]\nx = \"\"");
 	assert(table.keys[0] !is null && table[""]["x"] !is null);
 }
+
+// Parsed empty strings are not marked as null.
+debug(ae_unittest) unittest
+{
+	import ae.utils.serialization.store : SerializedObject;
+
+	auto document = parseToml!(SerializedObject!(immutable char))(`v = ""`);
+	auto events = recordEvents(document);
+	assert(events == `{v="" } `, events);
+}

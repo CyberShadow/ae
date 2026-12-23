@@ -174,6 +174,10 @@ struct Null {}
 
 /// Wraps an empty string, array or map event, to say that it stands for a
 /// null D value. Sinks which don't look for the wrapper see the empty event.
+/// A wrapped string event must be a `String` with null text:
+/// `SerializedObject` and the flat adapters recognise null strings by their
+/// text. An `UntypedString` never counts as null, and `SerializedObject`
+/// drops the mark on it.
 struct NullOf(Event)
 {
 	Event event;
@@ -195,6 +199,15 @@ NullOf!Event nullOf(Event)(Event event)
 struct EmptyReader
 {
 	void opCall(Sink)(Sink sink) {}
+}
+
+/// Emit `text` as a string event, wrapped in `NullOf` if it is null.
+package void handleText(Sink, C)(Sink sink, C[] text)
+{
+	if (text is null)
+		sink.handle(nullOf(String!(C[])(text)));
+	else
+		sink.handle(String!(C[])(text));
 }
 
 struct Boolean { bool value; }
@@ -3028,6 +3041,81 @@ debug(ae_unittest) package struct NullFixture
 		f.x.ns = nullable(string.init);
 		assert(f.e !is null && f.ea !is null && f.em !is null);
 		return f;
+	}
+}
+
+// Writes down the events it receives; `N` stands for `NullOf`.
+debug(ae_unittest) package struct EventRecorder
+{
+	string log;
+
+	void handle(V)(V v)
+	{
+		static if (isProtocolField!V)
+		{
+			import ae.utils.serialization.filter : NameCaptureSink;
+			NameCaptureSink name;
+			v.nameReader(&name);
+			log ~= name.name ~ "=";
+			v.valueReader(&this);
+		}
+		else
+		{
+			static if (isNullOf!V)
+				log ~= "N";
+			static if (isProtocolNull!V)
+				log ~= "null";
+			else static if (isProtocolBoolean!V)
+				log ~= v.value ? "true" : "false";
+			else static if (isProtocolNumeric!V)
+				log ~= retainText!string(v.text);
+			else static if (isProtocolString!V)
+				log ~= `"` ~ retainText!string(v.text) ~ `"`;
+			else static if (isProtocolArray!V)
+			{
+				log ~= "[";
+				v.reader(&this);
+				log ~= "]";
+			}
+			else static if (isProtocolMap!V)
+			{
+				log ~= "{";
+				v.reader(&this);
+				log ~= "}";
+			}
+			else
+				static assert(false, V.stringof);
+			log ~= " ";
+		}
+	}
+}
+
+debug(ae_unittest) package string recordEvents(Source)(auto ref Source source)
+{
+	EventRecorder recorder;
+	source.read(&recorder);
+	return recorder.log;
+}
+
+// Null values made by hand, as the serializer does not emit `NullOf`.
+debug(ae_unittest) package struct NullEvents
+{
+	static struct Reader
+	{
+		void opCall(Sink)(Sink sink)
+		{
+			sink.handle(nullOf(String!string(null)));
+			sink.handle(nullOf(Array!EmptyReader()));
+			sink.handle(nullOf(Map!EmptyReader()));
+		}
+	}
+
+	// As recorded by EventRecorder.
+	enum events = `[N"" N[] N{} ] `;
+
+	void read(Sink)(Sink sink)
+	{
+		sink.handle(Array!Reader());
 	}
 }
 

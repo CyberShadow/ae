@@ -604,7 +604,8 @@ auto typeCoercer(Sink)(Sink sink, bool strToNum = false, bool strToBool = false,
 /// enforced, for callers that rely on it.
 ///
 /// Re-emits every string and numeric event, including object keys, as
-/// untyped text. The deserializer then converts numbers to strings, and
+/// untyped text, except that null strings (`NullOf`) are passed on
+/// unchanged. The deserializer then converts numbers to strings, and
 /// strings to numbers and bools, as before. String spellings of arrays or
 /// associative arrays are not converted.
 struct UntypedScalars(Sink)
@@ -622,7 +623,9 @@ struct UntypedScalars(Sink)
 			isProtocolArray, isProtocolMap, ProtocolTextType, UntypedString,
 			rewrapArray, rewrapMap;
 
-		static if (isProtocolString!V || isProtocolNumeric!V)
+		static if (isNullOf!V)
+			downstream.handle(v);
+		else static if (isProtocolString!V || isProtocolNumeric!V)
 			downstream.handle(UntypedString!(ProtocolTextType!V)(v.text));
 		else static if (isProtocolArray!V)
 		{
@@ -758,7 +761,8 @@ auto fieldFilter(Sink)(Sink sink, const(string)[] allowedFields)
 /// struct with `@Optional` variant fields.
 ///
 /// The filter buffers each object into a `SerializedObject`, reads the tag,
-/// removes the tag field, then replays as a wrapper object.
+/// removes the tag field, then replays as a wrapper object. A null object
+/// (`NullOf`) is passed on unchanged.
 struct TaggedUnionFilter(Sink)
 {
 	alias SO = SerializedObject!(immutable(char));
@@ -779,7 +783,9 @@ struct TaggedUnionFilter(Sink)
 		import ae.utils.serialization.serialization : isProtocolArray, isProtocolMap,
 			rewrapArray, Map;
 
-		static if (isProtocolArray!V)
+		static if (isNullOf!V)
+			downstream.handle(v);
+		else static if (isProtocolArray!V)
 		{
 			auto self = &this;
 			alias R = typeof(v.reader);
@@ -1029,7 +1035,7 @@ struct ObjectTransformFilter(Sink, Fn)
 			SO result = transform(store);
 
 			// Replay the transformed result with recursive filtering on nested values.
-			if (result.type == SO.Type.object)
+			if (result.type == SO.Type.object && !result.isNullValue)
 			{
 				auto self = &this;
 				SOFilteredObjectReader!(typeof(self)) fr = {obj: &result, config: self};
@@ -1037,7 +1043,7 @@ struct ObjectTransformFilter(Sink, Fn)
 			}
 			else
 			{
-				// Transform returned a non-object — replay directly
+				// Transform returned a non-object or a null object — replay directly
 				result.read(this.downstream);
 			}
 		}
@@ -1573,6 +1579,41 @@ debug(ae_unittest) unittest
 	assert(result == expected, result);
 
 	assert(toJson(config) == expected);
+}
+
+// --- Null values ---
+
+debug(ae_unittest) unittest
+{
+	// Every filter keeps null values apart.
+	static void checkKept(alias wrap)()
+	{
+		EventRecorder recorder;
+		auto filter = wrap(&recorder);
+		NullEvents().read(&filter);
+		assert(recorder.log == NullEvents.events, recorder.log);
+	}
+
+	alias SO = SerializedObject!();
+
+	checkKept!(sink => recursionLimiter(sink, 10));
+	checkKept!(sink => fieldRenamer(sink, ["y"], ["z"]));
+	checkKept!(sink => fieldFilter(sink, ["s"]));
+	checkKept!(sink => typeCoercer(sink, true, true, true));
+	checkKept!(sink => untypedScalars(sink));
+	checkKept!(sink => taggedUnionFilter(sink, "type"));
+	checkKept!(sink => envelopeUnwrapFilter(sink, "type", ["y"]));
+	checkKept!(sink => objectTransformFilter(sink, (SO o) => o));
+
+	// A transform may also return a null object.
+	EventRecorder recorder;
+	auto filter = objectTransformFilter(&recorder, (SO o) {
+		SO result;
+		result.handle(nullOf(Map!EmptyReader()));
+		return result;
+	});
+	Serializer.Impl!Object.read(&filter, ["k": 1]);
+	assert(recorder.log == "N{} ", recorder.log);
 }
 
 // --- TaggedUnionFilter tests ---

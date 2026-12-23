@@ -474,3 +474,13 @@ debug(ae_unittest) unittest
 		assert(document["a"].deserializeTo!string !is null, text);
 	}
 }
+
+// Parsed empty strings are not marked as null.
+debug(ae_unittest) unittest
+{
+	import ae.utils.serialization.store : SerializedObject;
+
+	auto document = parseYaml!(SerializedObject!(immutable char))(`{v: ""}`);
+	auto events = recordEvents(document);
+	assert(events == `{v="" } `, events);
+}

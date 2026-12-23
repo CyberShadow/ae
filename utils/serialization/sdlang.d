@@ -609,3 +609,13 @@ debug(ae_unittest) unittest
 	assert(attributes["b"].type == SO.Type.null_);
 	assert(attributes["a"].deserializeTo!string !is null);
 }
+
+// Parsed empty strings are not marked as null.
+debug(ae_unittest) unittest
+{
+	import ae.utils.serialization.store : SerializedObject;
+
+	auto document = parseSdlang!(SerializedObject!(immutable char))(`v ""`);
+	auto events = recordEvents(document);
+	assert(events == `{v="" } `, events);
+}
