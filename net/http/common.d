@@ -697,31 +697,30 @@ public:
 
 			headers["Accept-Ranges"] = "bytes";
 			auto prange = "Range" in requestHeaders;
-			if (prange && (*prange).startsWith("bytes="))
+			if (!prange || !(*prange).startsWith("bytes="))
+				return;
+
+			auto ranges = (*prange)[6..$].split(",")[0].split("-").map!(s => s.length ? s.to!size_t : size_t.max)().array();
+			enforce(ranges.length == 2, "Bad range request");
+			ranges[1]++;
+			auto datum = this.data.bytes;
+			auto datumLength = datum.length;
+			if (ranges[1] == size_t.min) // was not specified (size_t.max overflowed into 0)
+				ranges[1] = datumLength;
+			if (ranges[0] >= datumLength || ranges[0] >= ranges[1] || ranges[1] > datumLength)
 			{
-				auto ranges = (*prange)[6..$].split(",")[0].split("-").map!(s => s.length ? s.to!size_t : size_t.max)().array();
-				enforce(ranges.length == 2, "Bad range request");
-				ranges[1]++;
-				auto datum = this.data.bytes;
-				auto datumLength = datum.length;
-				if (ranges[1] == size_t.min) // was not specified (size_t.max overflowed into 0)
-					ranges[1] = datumLength;
-				if (ranges[0] >= datumLength || ranges[0] >= ranges[1] || ranges[1] > datumLength)
-				{
-					setStatus(HttpStatusCode.RequestedRangeNotSatisfiable);
-					// The error body replaces the selected representation.
-					headers.remove("Content-Encoding");
-					headers["Content-Type"] = "text/plain";
-					headers["Content-Range"] = "bytes */%d".format(datumLength);
-					data = DataVec(Data(statusMessage.asBytes));
-					return;
-				}
-				else
-				{
-					setStatus(HttpStatusCode.PartialContent);
-					this.data = datum[ranges[0]..ranges[1]];
-					headers["Content-Range"] = "bytes %d-%d/%d".format(ranges[0], ranges[0] + this.data.bytes.length - 1, datumLength);
-				}
+				setStatus(HttpStatusCode.RequestedRangeNotSatisfiable);
+				// The error body replaces the selected representation.
+				headers.remove("Content-Encoding");
+				headers["Content-Type"] = "text/plain";
+				headers["Content-Range"] = "bytes */%d".format(datumLength);
+				data = DataVec(Data(statusMessage.asBytes));
+			}
+			else
+			{
+				setStatus(HttpStatusCode.PartialContent);
+				this.data = datum[ranges[0]..ranges[1]];
+				headers["Content-Range"] = "bytes %d-%d/%d".format(ranges[0], ranges[0] + this.data.bytes.length - 1, datumLength);
 			}
 		}
 	}
