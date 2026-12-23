@@ -756,7 +756,7 @@ debug(ae_unittest) unittest
 	EventRecorder recorder;
 	auto inner = flatToCallback(&recorder);
 	auto outer = callbackToFlat(&inner);
-	NullMarkingSerializer.Impl!Object.read(&outer, S(null, null, null, [null, ""]));
+	Serializer.Impl!Object.read(&outer, S(null, null, null, [null, ""]));
 	assert(recorder.log == `{s=N"" a=[] m={} strings=[N"" "" ] } `, recorder.log);
 
 	// FlatToCallbackAdapter cannot yet receive non-empty arrays and maps as
@@ -765,7 +765,7 @@ debug(ae_unittest) unittest
 	{
 		EventRecorder recorder;
 		auto flat = flatToCallback(&recorder);
-		NullMarkingSerializer.Impl!Object.read(&flat, value);
+		Serializer.Impl!Object.read(&flat, value);
 		assert(recorder.log == expected, recorder.log);
 	}
 

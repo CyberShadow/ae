@@ -475,6 +475,19 @@ debug(ae_unittest) unittest
 	}
 }
 
+debug(ae_unittest) unittest
+{
+	import ae.utils.serialization.json : toJson;
+	import ae.utils.serialization.store : SerializedObject;
+
+	auto node = toYamlNode(NullFixture.make());
+	SerializedObject!(immutable char) document;
+	YamlParser.read(node, &document);
+	auto result = toJson(document);
+	assert(result == `{"s":"","e":"","a":[],"ea":[],"m":{},"em":{},"p":null,"n":null,"ns":"",`
+		~ `"x":{"s":"","a":[],"m":{},"p":null,"n":null,"ns":""}}`, result);
+}
+
 // Parsed empty strings are not marked as null.
 debug(ae_unittest) unittest
 {

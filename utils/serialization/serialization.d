@@ -170,6 +170,9 @@ template getSerializedName(T, string dFieldName)
 /// only inside the wrapper's invocation. A filter can also read eagerly
 /// inside its own handle call.
 
+/// The absence of a value: a null pointer, an empty `Nullable`, or a null in
+/// a parsed document. Null D strings, arrays and associative arrays are
+/// values, and use `NullOf`.
 struct Null {}
 
 /// Wraps an empty string, array or map event, to say that it stands for a
@@ -559,9 +562,8 @@ struct SerializerOptions
 		/// `ae.utils.serialization.filter.nullsAsNull`.
 		asEmpty,
 	}
-	/// How to serialize null strings. Defaults to `asNull`,
-	/// matching the old `ae.utils.json` behavior.
-	NullHandling nullStringHandling = NullHandling.asNull;
+	/// How to serialize null strings.
+	NullHandling nullStringHandling = NullHandling.asEmpty;
 	/// How to serialize null non-string arrays. Defaults to `asEmpty`,
 	/// since most JSON consumers treat a missing array and `[]`
 	/// interchangeably but choke on `null`.
@@ -3101,17 +3103,13 @@ debug(ae_unittest) package string recordEvents(Source)(auto ref Source source)
 	return recorder.log;
 }
 
-// Marks every null D value, including strings.
-debug(ae_unittest) package alias NullMarkingSerializer = CustomSerializer!(NoSerializeTransform,
-	SerializerOptions(SerializerOptions.NullHandling.asEmpty));
-
 // Null D values are marked; Null stands for the absence of a value.
 debug(ae_unittest) unittest
 {
 	auto fixture = NullFixture.make();
 
 	EventRecorder recorder;
-	NullMarkingSerializer.Impl!Object.read(&recorder, fixture);
+	Serializer.Impl!Object.read(&recorder, fixture);
 	assert(recorder.log == NullFixture.events, recorder.log);
 
 	enum asNull = SerializerOptions.NullHandling.asNull;
@@ -3152,12 +3150,10 @@ debug(ae_unittest) unittest
 	auto fixture = NullFixture.make();
 
 	NullFixture direct;
-	NullMarkingSerializer.Impl!Object.read(deserializer(&direct), fixture);
+	Serializer.Impl!Object.read(deserializer(&direct), fixture);
 	check(direct);
 
-	SerializedObject!(immutable char) stored;
-	NullMarkingSerializer.Impl!Object.read(&stored, fixture);
-	check(stored.deserializeTo!NullFixture);
+	check(SerializedObject!(immutable char).from(fixture).deserializeTo!NullFixture);
 }
 
 // NullOf gives null for any destination which accepts it.

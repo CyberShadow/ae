@@ -867,3 +867,12 @@ debug(ae_unittest) unittest
 	auto result = parseCbor!(string[string])(map);
 	assert(result.keys[0] !is null && result[""] !is null);
 }
+
+debug(ae_unittest) unittest
+{
+	import std.typecons : tuple;
+
+	auto f = NullFixture.make();
+	assert(toCbor(tuple(f.s, f.a, f.m, f.p, f.n, f.ns))
+		== [0x86, 0x60, 0x80, 0xA0, 0xF6, 0xF6, 0x60]);
+}

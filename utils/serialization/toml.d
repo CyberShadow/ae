@@ -510,6 +510,30 @@ debug(ae_unittest) unittest
 	assert(table.keys[0] !is null && table[""]["x"] !is null);
 }
 
+debug(ae_unittest) unittest
+{
+	import ae.utils.serialization.json : toJson;
+	import ae.utils.serialization.store : SerializedObject;
+
+	// TOML has no null.
+	SerializedObject!(immutable char) document;
+	auto doc = toTomlDoc(NullFixture.make());
+	TomlParser.read(doc, &document);
+
+	auto expected = [
+		"s": `""`, "e": `""`, "a": `[]`, "ea": `[]`, "m": `{}`, "em": `{}`,
+		"p": `""`, "n": `""`, "ns": `""`,
+	];
+	assert(document.length == expected.length + 1);
+	foreach (name, value; expected)
+		assert(toJson(document[name]) == value, name);
+
+	auto nested = document["x"];
+	assert(nested.length == 6);
+	foreach (name; ["s", "a", "m", "p", "n", "ns"])
+		assert(toJson(nested[name]) == expected[name], name);
+}
+
 // Parsed empty strings are not marked as null.
 debug(ae_unittest) unittest
 {

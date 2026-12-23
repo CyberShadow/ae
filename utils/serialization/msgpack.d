@@ -974,3 +974,12 @@ debug(ae_unittest) unittest
 	auto result = parseMsgpack!(string[string])(map);
 	assert(result.keys[0] !is null && result[""] !is null);
 }
+
+debug(ae_unittest) unittest
+{
+	import std.typecons : tuple;
+
+	auto f = NullFixture.make();
+	assert(toMsgpack(tuple(f.s, f.a, f.m, f.p, f.n, f.ns))
+		== [0x96, 0xA0, 0x90, 0x80, 0xC0, 0xC0, 0xA0]);
+}

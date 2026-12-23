@@ -623,12 +623,11 @@ debug(ae_unittest) unittest
 	alias SO = SerializedObject!(immutable char);
 	auto fixture = NullFixture.make();
 
-	SO stored;
-	NullMarkingSerializer.Impl!Object.read(&stored, fixture);
+	auto stored = SO.from(fixture);
 	assert(recordEvents(stored) == NullFixture.events, recordEvents(stored));
 
 	SerializationSponge sponge;
-	NullMarkingSerializer.Impl!Object.read(&sponge, fixture);
+	Serializer.Impl!Object.read(&sponge, fixture);
 	assert(recordEvents(sponge) == NullFixture.events, recordEvents(sponge));
 
 	SO both;

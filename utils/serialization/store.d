@@ -215,6 +215,8 @@ struct SerializedObject(C = immutable(char))
 
 	// ===== Convenience constructors / assignment =====
 
+	/// Null strings, arrays and AAs become empty values that remember being
+	/// null, as with `from`.
 	this(T)(T v)
 		if (is(typeof(this = v)))
 	{
@@ -341,6 +343,8 @@ struct SerializedObject(C = immutable(char))
 	}
 
 	/// Serialize a D value into a SerializedObject.
+	/// Null strings, arrays and AAs become empty values that remember being
+	/// null; equality ignores this.
 	static SerializedObject from(T)(auto ref T value)
 	{
 		import ae.utils.serialization.serialization : Serializer;
@@ -914,8 +918,10 @@ debug(ae_unittest) unittest
 
 	int[string] emptyMap = ["k": 1];
 	emptyMap.remove("k");
+	check(string.init, "");
 	check((int[]).init, (new int[1])[0 .. 0]);
 	check((int[string]).init, emptyMap);
+	assert(SO.from(string.init) == SO(""));
 }
 
 // Assigning is the same as SO.from.
@@ -939,6 +945,7 @@ debug(ae_unittest) unittest
 	int[string] emptyMap = ["k": 1];
 	emptyMap.remove("k");
 
+	check(string.init, `N"" `);
 	check("", `"" `);
 	check((int[]).init, "N[] ");
 	check((new int[1])[0 .. 0], "[] ");

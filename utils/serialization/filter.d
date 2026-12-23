@@ -1629,7 +1629,7 @@ debug(ae_unittest) unittest
 	{
 		EventRecorder recorder;
 		auto filter = wrap(&recorder);
-		NullMarkingSerializer.Impl!Object.read(&filter, value);
+		Serializer.Impl!Object.read(&filter, value);
 		assert(recorder.log == expected, recorder.log);
 	}
 
@@ -1680,7 +1680,7 @@ debug(ae_unittest) unittest
 			JsonWriter!StringBuilder writer;
 			auto filter = wrap(&writer);
 			static if (is(Source == NullFixture))
-				NullMarkingSerializer.Impl!Object.read(&filter, source);
+				Serializer.Impl!Object.read(&filter, source);
 			else
 				source.read(&filter);
 			return writer.finish();
@@ -1707,11 +1707,10 @@ debug(ae_unittest) unittest
 
 	auto fixture = NullFixture.make();
 	check(fixture, expected);
-	SerializedObject!() stored;
-	NullMarkingSerializer.Impl!Object.read(&stored, fixture);
+	auto stored = SerializedObject!().from(fixture);
 	check(stored, expected);
 	SerializationSponge sponge;
-	NullMarkingSerializer.Impl!Object.read(&sponge, fixture);
+	Serializer.Impl!Object.read(&sponge, fixture);
 	check(sponge, expected);
 
 	enum asNull = SerializerOptions.NullHandling.asNull;
@@ -1721,7 +1720,7 @@ debug(ae_unittest) unittest
 	// Array elements
 	JsonWriter!StringBuilder writer;
 	auto filter = nullsAsNull(&writer);
-	NullMarkingSerializer.Impl!Object.read(&filter, tuple(
+	Serializer.Impl!Object.read(&filter, tuple(
 		[null, fixture.e], [null, fixture.ea], [null, fixture.em]));
 	auto result = writer.finish();
 	assert(result == `[[null,""],[null,[]],[null,{}]]`, result);
@@ -1737,7 +1736,7 @@ debug(ae_unittest) unittest
 
 	JsonWriter!StringBuilder writer;
 	auto filter = nullsAsNull(&writer);
-	NullMarkingSerializer.Impl!Object.read(&filter, Config("x", [Config()]));
+	Serializer.Impl!Object.read(&filter, Config("x", [Config()]));
 	auto result = writer.finish();
 	assert(result == `{"s":"x","c":[{"s":null,"c":null,"m":null}],"m":null}`, result);
 }

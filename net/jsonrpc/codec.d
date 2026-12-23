@@ -715,7 +715,7 @@ debug(ae_unittest) unittest
 	enum relay = `{"jsonrpc":"2.0","method":"relay","id":1}`;
 	enum payload = `{"jsonrpc":"2.0","method":"payload","id":2}`;
 	enum relayed = `{"jsonrpc":"2.0","error":{"code":1,"message":"","data":{"d":null}},"id":1}`;
-	enum constructed = `{"jsonrpc":"2.0","result":{"s":null,"n":null},"id":2}`;
+	enum constructed = `{"jsonrpc":"2.0","result":{"s":"","n":null},"id":2}`;
 
 	conn.sent = null;
 	conn.readHandler(Data(relay.asBytes));

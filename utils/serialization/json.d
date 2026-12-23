@@ -1433,7 +1433,8 @@ template JsonDeserializeTransform(T)
 
 /// JSON-aware serializer (handles toJSON hooks).
 /// Null strings in D values become `null`, matching the old `ae.utils.json`
-/// behavior.
+/// behavior. Those captured in a `SerializedObject` stay marked as `NullOf`,
+/// which `JsonWriter` writes as `""`.
 alias JsonCustomSerializer = CustomSerializer!(JsonSerializeTransform, jsonSerializerOptions);
 
 /// Default null handling of the high-level JSON functions.
@@ -3078,9 +3079,18 @@ debug(ae_unittest) unittest
 	import std.array : array;
 	import std.ascii : isWhite;
 	import std.utf : byCodeUnit;
+	import ae.utils.serialization.store : SerializedObject;
 	static import ae.utils.json;
 
 	auto fixture = NullFixture.make();
+
+	enum written = `{"s":"","e":"","a":[],"ea":[],"m":{},"em":{},"p":null,"n":null,"ns":"",`
+		~ `"x":{"s":"","a":[],"m":{},"p":null,"n":null,"ns":""}}`;
+	JsonWriter!StringBuilder writer;
+	Serializer.Impl!Object.read(&writer, fixture);
+	auto result = writer.finish();
+	assert(result == written, result);
+	assert(toJson(SerializedObject!(immutable char).from(fixture)) == written);
 
 	// The high-level functions write null strings as null.
 	enum expected = `{"s":null,"e":"","a":[],"ea":[],"m":{},"em":{},"p":null,"n":null,"ns":null,`
@@ -3089,4 +3099,18 @@ debug(ae_unittest) unittest
 	assert(ae.utils.json.toJson(fixture) == expected, ae.utils.json.toJson(fixture));
 	auto pretty = toPrettyJson(fixture).byCodeUnit.filter!(c => !isWhite(c)).array;
 	assert(pretty == expected, pretty);
+}
+
+// SerializerOptions built by assignment only change what is assigned
+debug(ae_unittest) unittest
+{
+	static struct S { string s; int[] a; }
+	enum options = ()
+	{
+		SerializerOptions o;
+		o.nullArrayHandling = SerializerOptions.NullHandling.asNull;
+		return o;
+	}();
+	auto json = toJson!(JsonOptions.init, options)(S());
+	assert(json == `{"s":"","a":null}`, json);
 }

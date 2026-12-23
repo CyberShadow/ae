@@ -1239,3 +1239,14 @@ debug(ae_unittest) unittest
 	auto result = parseBson!S(toBson(S(["a": "b"])));
 	assert(result.m == ["a": "b"]);
 }
+
+debug(ae_unittest) unittest
+{
+	import ae.utils.serialization.json : toJson;
+	import ae.utils.serialization.store : SerializedObject;
+
+	auto document = parseBson!(SerializedObject!(immutable char))(toBson(NullFixture.make()));
+	auto result = toJson(document);
+	assert(result == `{"s":"","e":"","a":[],"ea":[],"m":{},"em":{},"p":null,"n":null,"ns":"",`
+		~ `"x":{"s":"","a":[],"m":{},"p":null,"n":null,"ns":""}}`, result);
+}

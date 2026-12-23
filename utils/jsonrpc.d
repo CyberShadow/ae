@@ -160,6 +160,8 @@ struct JsonRpcRequest
 	}
 
 	/// Create a request with positional parameters
+	/// Null strings are sent as `""`; use an empty `Nullable`, a null pointer
+	/// or `SO(null)` to send null.
 	static JsonRpcRequest create(T...)(string method, SO id, T params)
 	{
 		JsonRpcRequest req;
@@ -206,6 +208,8 @@ struct JsonRpcResponse
 
 	/// Create a success response.
 	/// A missing (`none`) id or result is sent as null.
+	/// Null strings are sent as `""`; use an empty `Nullable`, a null pointer
+	/// or `SO(null)` to send null.
 	static JsonRpcResponse success(T)(SO id, T result)
 	{
 		static if (is(T == SO))
