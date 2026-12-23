@@ -171,6 +171,32 @@ template getSerializedName(T, string dFieldName)
 /// inside its own handle call.
 
 struct Null {}
+
+/// Wraps an empty string, array or map event, to say that it stands for a
+/// null D value. Sinks which don't look for the wrapper see the empty event.
+struct NullOf(Event)
+{
+	Event event;
+	alias event this;
+
+	// DMD before 2.097 does not look through `alias this` in `is(V : Array!R, R)`.
+	enum isProtocolString = .isProtocolString!Event;
+	enum isProtocolArray = .isProtocolArray!Event; /// ditto
+	enum isProtocolMap = .isProtocolMap!Event; /// ditto
+}
+
+/// ditto
+NullOf!Event nullOf(Event)(Event event)
+{
+	return NullOf!Event(event);
+}
+
+/// Reader of empty containers.
+struct EmptyReader
+{
+	void opCall(Sink)(Sink sink) {}
+}
+
 struct Boolean { bool value; }
 struct Numeric(S) { S text; }
 
@@ -250,6 +276,9 @@ struct Field(NR, VR) { NR nameReader; VR valueReader; }
 
 /// True if V is a null protocol value.
 enum bool isProtocolNull(V) = is(V == Null);
+
+/// True if V is an empty string, array or map event standing for a null D value.
+enum bool isNullOf(V) = is(V == NullOf!Event, Event);
 
 /// True if V is a boolean protocol value.
 /// Required: `.value` of type `bool`.
@@ -421,7 +450,9 @@ template ProtocolTextType(V) if (isProtocolNumeric!V || isProtocolString!V)
 /// but with a different reader.
 auto rewrapArray(OrigArray, NewReader)(OrigArray orig, NewReader newReader)
 {
-	static if (is(OrigArray : Array!R, R))
+	static if (isNullOf!OrigArray)
+		return nullOf(rewrapArray(orig.event, newReader));
+	else static if (is(OrigArray : Array!R, R))
 		return Array!NewReader(newReader);
 	else
 	{
@@ -438,7 +469,9 @@ auto rewrapArray(OrigArray, NewReader)(OrigArray orig, NewReader newReader)
 /// but with a different reader.
 auto rewrapMap(OrigMap, NewReader)(OrigMap orig, NewReader newReader)
 {
-	static if (is(OrigMap : Map!R, R))
+	static if (isNullOf!OrigMap)
+		return nullOf(rewrapMap(orig.event, newReader));
+	else static if (is(OrigMap : Map!R, R))
 		return Map!NewReader(newReader);
 	else
 	{
@@ -1063,6 +1096,8 @@ private struct MapKeySink(Sink)
 /// Null events produce null. This also holds during CTFE, but compilers may
 /// emit an empty slice or associative array as null when a CTFE result is
 /// materialized as an `enum` or `static immutable` constant.
+/// Empty events marked `NullOf` produce null if the destination accepts it,
+/// and are otherwise read as the empty value.
 template CustomDeserializer(alias Transform, alias anchor)
 {
 	alias C = immutable(char); // TODO
@@ -1123,7 +1158,7 @@ template CustomDeserializer(alias Transform, alias anchor)
 
 		void handle(V)(V v)
 		{
-			static if (isProtocolNull!V)
+			static if (isProtocolNull!V || (isNullOf!V && acceptsNull!T))
 			{
 				static if (acceptsNull!T)
 				{
@@ -2994,4 +3029,42 @@ debug(ae_unittest) package struct NullFixture
 		assert(f.e !is null && f.ea !is null && f.em !is null);
 		return f;
 	}
+}
+
+// NullOf is dispatched as the event which it wraps.
+debug(ae_unittest) unittest
+{
+	alias NS = NullOf!(String!string);
+	alias NA = NullOf!(Array!EmptyReader);
+	alias NM = NullOf!(Map!EmptyReader);
+	static assert( isProtocolString!NS && !isProtocolArray!NS && !isProtocolMap!NS);
+	static assert(!isProtocolString!NA &&  isProtocolArray!NA && !isProtocolMap!NA);
+	static assert(!isProtocolString!NM && !isProtocolArray!NM &&  isProtocolMap!NM);
+}
+
+// NullOf gives null for any destination which accepts it.
+debug(ae_unittest) unittest
+{
+	import std.exception : assertThrown;
+	import std.meta : AliasSeq;
+
+	static void check(E)(E event)
+	{
+		static foreach (T; AliasSeq!(int[], int[string], string))
+		{{
+			T value;
+			deserializer(&value).handle(event);
+			assert(value is null);
+		}}
+		int number;
+		assertThrown!Exception(deserializer(&number).handle(event));
+	}
+
+	check(nullOf(String!string(null)));
+	check(nullOf(Array!EmptyReader()));
+	check(nullOf(Map!EmptyReader()));
+
+	int[1] one = [1];
+	deserializer(&one).handle(nullOf(Array!EmptyReader()));
+	assert(one == [0]);
 }
