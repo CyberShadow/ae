@@ -770,7 +770,7 @@ public:
 	}
 
 	/// Called by the server to apply range request.
-	final package void sliceData(ref const Headers requestHeaders)
+	final package void sliceData(string method, ref const Headers requestHeaders)
 	{
 		if (status == HttpStatusCode.OK &&
 			"Content-Range" !in headers &&
@@ -787,6 +787,8 @@ public:
 			}
 
 			headers["Accept-Ranges"] = "bytes";
+			if (method != "GET")
+				return;
 
 			auto range = parseByteRange(requestHeaders.getAll("Range").join(", "));
 			if (range.isNull)
@@ -850,7 +852,7 @@ debug(ae_unittest) unittest
 		auto response = makeResponse();
 		Headers requestHeaders;
 		requestHeaders["Range"] = "bytes=999999-";
-		response.sliceData(requestHeaders);
+		response.sliceData("GET", requestHeaders);
 		assert(response.status == HttpStatusCode.RequestedRangeNotSatisfiable);
 		assert("Content-Encoding" !in response.headers);
 		assert(response.headers["Content-Type"] == "text/plain");
@@ -862,7 +864,7 @@ debug(ae_unittest) unittest
 		auto response = makeResponse();
 		Headers requestHeaders;
 		requestHeaders["Range"] = "bytes=0-1";
-		response.sliceData(requestHeaders);
+		response.sliceData("GET", requestHeaders);
 		assert(response.status == HttpStatusCode.PartialContent);
 		assert(response.headers["Content-Encoding"] == "gzip");
 		assert(response.headers["Content-Type"] == "application/x-whatever");
@@ -925,10 +927,10 @@ debug(ae_unittest) unittest
 		return response;
 	}
 
-	static HttpResponse request(string content, Headers requestHeaders)
+	static HttpResponse request(string content, Headers requestHeaders, string method = "GET")
 	{
 		auto response = makeResponse(content);
-		response.sliceData(requestHeaders);
+		response.sliceData(method, requestHeaders);
 		return response;
 	}
 
@@ -982,6 +984,8 @@ debug(ae_unittest) unittest
 
 	// Repeated Range fields amount to more than one range.
 	checkFull(content, request(content, Headers(["Range" : ["bytes=0-1", "bytes=5-6"]])));
+
+	checkFull(content, request(content, Headers(["Range" : "bytes=0-9"]), "HEAD"));
 }
 
 debug(ae_unittest) unittest

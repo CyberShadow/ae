@@ -454,7 +454,7 @@ protected:
 			if (optimizeResponses)
 				response.optimizeData(currentRequest.headers);
 			if (satisfyRangeRequests)
-				response.sliceData(currentRequest.headers);
+				response.sliceData(currentRequest.method, currentRequest.headers);
 		}
 
 		const bodySize = response.data.bytes.length;
