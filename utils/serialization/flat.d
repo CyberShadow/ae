@@ -86,17 +86,14 @@ struct FlatToCallbackAdapter(CallbackSink)
 		}
 		else static if (isProtocolArray!V)
 		{
-			// For callback protocol sources pushing Array/Map, replay through flat adapter
 			startArray();
-			auto elementAdapter = FlatToCallbackAdapter!CallbackSink();
-			elementAdapter.sink = sink;
-			v.reader(&elementAdapter);
+			v.reader(&this);
 			endArray();
 		}
 		else static if (isProtocolMap!V)
 		{
 			startObject();
-			FlatFieldAdapter!(typeof(&this)) fa = {adapter: &this};
+			FlatFieldAdapter fa = {adapter: &this};
 			v.reader(&fa);
 			endObject();
 		}
@@ -104,9 +101,9 @@ struct FlatToCallbackAdapter(CallbackSink)
 			static assert(false, "FlatToCallbackAdapter: unsupported type " ~ V.stringof);
 	}
 
-	private static struct FlatFieldAdapter(Adapter)
+	private static struct FlatFieldAdapter
 	{
-		Adapter adapter;
+		FlatToCallbackAdapter* adapter;
 
 		void handle(V)(V v)
 		{
@@ -118,10 +115,7 @@ struct FlatToCallbackAdapter(CallbackSink)
 				NameCaptureSink ns;
 				v.nameReader(&ns);
 				adapter.key(ns.name);
-
-				auto valueAdapter = FlatToCallbackAdapter!(typeof(adapter.sink))();
-				valueAdapter.sink = adapter.sink;
-				v.valueReader(&valueAdapter);
+				v.valueReader(adapter);
 			}
 			else
 				static assert(false, "FlatFieldAdapter: expected Field, got " ~ V.stringof);
@@ -649,11 +643,23 @@ debug(ae_unittest) unittest
 	]);
 }
 
-// Round-trip: Callback -> Flat -> Callback
+// Round-trip: Callback -> Flat -> Callback, and Callback -> Callback
+// through FlatToCallbackAdapter
 debug(ae_unittest) unittest
 {
 	static struct Inner { int x; string s; }
-	static struct Outer { int a; string name; Inner inner; int[] arr; }
+	static struct Rec { int x; Rec[] kids; Rec[string] m; string s; }
+	static struct Outer
+	{
+		int a;
+		string name;
+		Inner inner;
+		int[] arr;
+		int[][] nested;
+		string[][string] lists;
+		string[string] strings;
+		Rec rec;
+	}
 
 	Outer original;
 	original.a = 42;
@@ -661,18 +667,58 @@ debug(ae_unittest) unittest
 	original.inner.x = 7;
 	original.inner.s = "world";
 	original.arr = [1, 2, 3];
+	original.nested = [[1], [], [2, 3]];
+	original.lists = ["l": [null, ""], "e": []];
+	original.strings = ["n": null, "e": ""];
+	original.rec = Rec(1, [Rec(2, [Rec(3)])], ["k": Rec(4, null, null, "")], null);
 
-	Outer result;
-	auto cbSink = deserializer(&result);
-	auto flat2cb = flatToCallback(cbSink);
-	auto cb2flat = callbackToFlat(&flat2cb);
-	Serializer.Impl!Object.read(&cb2flat, original);
+	static void check(ref Outer result)
+	{
+		assert(result.a == 42);
+		assert(result.name == "hello");
+		assert(result.inner.x == 7);
+		assert(result.inner.s == "world");
+		assert(result.arr == [1, 2, 3]);
+		assert(result.nested == [[1], [], [2, 3]]);
+		assert(result.lists.length == 2 && result.lists["e"].length == 0);
+		assert(result.lists["l"].length == 2);
+		assert(result.lists["l"][0] is null);
+		assert(result.lists["l"][1] == "" && result.lists["l"][1] !is null);
+		assert(result.strings.length == 2);
+		assert(result.strings["n"] is null);
+		assert(result.strings["e"] == "" && result.strings["e"] !is null);
+		assert(result.rec.x == 1 && result.rec.s is null);
+		assert(result.rec.kids.length == 1 && result.rec.kids[0].x == 2);
+		assert(result.rec.kids[0].kids.length == 1 && result.rec.kids[0].kids[0].x == 3);
+		assert(result.rec.m.length == 1 && result.rec.m["k"].x == 4);
+		assert(result.rec.m["k"].s == "" && result.rec.m["k"].s !is null);
+	}
 
-	assert(result.a == 42);
-	assert(result.name == "hello");
-	assert(result.inner.x == 7);
-	assert(result.inner.s == "world");
-	assert(result.arr == [1, 2, 3]);
+	{
+		Outer result;
+		auto flat2cb = flatToCallback(deserializer(&result));
+		auto cb2flat = callbackToFlat(&flat2cb);
+		Serializer.Impl!Object.read(&cb2flat, original);
+		check(result);
+	}
+
+	{
+		Outer result;
+		auto flat2cb = flatToCallback(deserializer(&result));
+		Serializer.Impl!Object.read(&flat2cb, original);
+		check(result);
+	}
+}
+
+// FlatToCallbackAdapter receives composite events into its own sink
+debug(ae_unittest) unittest
+{
+	import ae.utils.serialization.store : SerializedObject;
+
+	SerializedObject!() so;
+	auto flat = flatToCallback(&so);
+	Serializer.Impl!Object.read(&flat, [1, 2]);
+	assert(so.deserializeTo!(int[]) == [1, 2]);
 }
 
 debug(ae_unittest) unittest
@@ -759,8 +805,6 @@ debug(ae_unittest) unittest
 	Serializer.Impl!Object.read(&outer, S(null, null, null, [null, ""]));
 	assert(recorder.log == `{s=N"" a=[] m={} strings=[N"" "" ] } `, recorder.log);
 
-	// FlatToCallbackAdapter cannot yet receive non-empty arrays and maps as
-	// events, so only check the values which it can.
 	static void check(T)(T value, string expected)
 	{
 		EventRecorder recorder;
@@ -772,4 +816,12 @@ debug(ae_unittest) unittest
 	check(string.init, `N"" `);
 	check((int[]).init, "[] ");
 	check((int[string]).init, "{} ");
+	check([1, 2], "[1 2 ] ");
+	check(["a": 1], "{a=1 } ");
+	check([[1], [2, 3]], "[[1 ] [2 3 ] ] ");
+	check(["a": ["b": 1]], "{a={b=1 } } ");
+	check(["a": [1, 2]], "{a=[1 2 ] } ");
+	check(S(null, null, null, [null, ""]), `{s=N"" a=[] m={} strings=[N"" "" ] } `);
+	check(S("", [1], ["k": 2], null), `{s="" a=[1 ] m={k=2 } strings=[] } `);
+	check([null, ""], `[N"" "" ] `);
 }
