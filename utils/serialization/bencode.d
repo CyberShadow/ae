@@ -451,3 +451,15 @@ debug(ae_unittest) unittest
 	parser.read(deserializer(&result));
 	assert(result.keys[0] !is null && result[""] !is null);
 }
+
+debug(ae_unittest) unittest
+{
+	import std.typecons : tuple;
+	import ae.utils.textout : StringBuilder;
+
+	auto f = NullFixture.make();
+	BencodeWriter!StringBuilder writer;
+	Serializer.Impl!Object.read(&writer, tuple(f.s, f.a, f.m, f.p, f.n, f.ns));
+	auto result = writer.output.finish();
+	assert(result == "l0:lede0:0:0:e", result);
+}

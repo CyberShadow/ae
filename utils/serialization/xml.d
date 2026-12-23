@@ -348,7 +348,7 @@ private struct XmlStringReader(alias Text)
 /// of an object into a `SerializedObject`, then partitions them:
 ///   - Scalar values (string, numeric, boolean) → XML attributes
 ///   - Composite values (object, array) → child elements
-///   - Null values → omitted
+///   - Null values, including null strings, arrays and AAs → omitted
 ///
 /// The root element name defaults to `"root"` but can be configured.
 struct XmlWriter(Output)
@@ -400,10 +400,10 @@ struct XmlWriter(Output)
 		const(char)[][] attrNames, childNames;
 		foreach (name, ref value; obj._object)
 		{
-			if (value.type == SO.Type.string_ || value.type == SO.Type.numeric || value.type == SO.Type.boolean)
-				attrNames ~= name;
-			else if (value.type == SO.Type.null_)
+			if (value.type == SO.Type.null_ || value.isNullValue)
 			{} // omit
+			else if (value.type == SO.Type.string_ || value.type == SO.Type.numeric || value.type == SO.Type.boolean)
+				attrNames ~= name;
 			else
 				childNames ~= name;
 		}
@@ -755,4 +755,12 @@ debug(ae_unittest) unittest
 	static struct Root { string a; }
 	assert(parseXml!Root(`<root a=""/>`).a !is null);
 	assert(parseXml!Root(`<root a=''></root>`).a !is null);
+}
+
+// Null fields are omitted
+debug(ae_unittest) unittest
+{
+	auto result = toXml(NullFixture.make());
+	assert(result == `<root e=""><em/><x/></root>`, result);
+	assert(toXml((string[string]).init) == `<root/>`, toXml((string[string]).init));
 }

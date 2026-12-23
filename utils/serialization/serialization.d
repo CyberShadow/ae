@@ -554,9 +554,9 @@ struct SerializerOptions
 		asNull,
 		/// Emit an empty event of the value's natural shape
 		/// (an empty string for strings, an empty array for arrays,
-		/// an empty map for AAs).
-		/// Useful when targeting consumers where null and empty are
-		/// incompatible types (e.g., JavaScript).
+		/// an empty map for AAs), wrapped in `NullOf`.
+		/// Sinks may still tell the value apart from an empty one; see
+		/// `ae.utils.serialization.filter.nullsAsNull`.
 		asEmpty,
 	}
 	/// How to serialize null strings. Defaults to `asNull`,
@@ -690,10 +690,7 @@ struct CustomSerializer(alias Transform = NoSerializeTransform, SerializerOption
 					{
 						static if (options.nullMapHandling == SerializerOptions.NullHandling.asEmpty)
 						{
-							alias Reader2 = AAReader!(T, K, V);
-							auto reader2 = Reader2(v);
-							auto b2 = bound!(Reader2.read)(&reader2);
-							sink.handle(Map!(typeof(b2))(b2));
+							sink.handle(nullOf(Map!EmptyReader()));
 						}
 						else
 							sink.handle(Null());
@@ -710,7 +707,7 @@ struct CustomSerializer(alias Transform = NoSerializeTransform, SerializerOption
 				if (v is null)
 				{
 					static if (options.nullStringHandling == SerializerOptions.NullHandling.asEmpty)
-						sink.handle(String!(immutable(char)[])(""));
+						sink.handle(nullOf(String!T(v)));
 					else
 						sink.handle(Null());
 				}
@@ -720,10 +717,13 @@ struct CustomSerializer(alias Transform = NoSerializeTransform, SerializerOption
 			else
 			static if (is(T U : U[]))
 			{
-				static if (!isStaticArray!T && options.nullArrayHandling == SerializerOptions.NullHandling.asNull)
+				static if (!isStaticArray!T && is(typeof(v is null)))
 					if (v is null)
 					{
-						sink.handle(Null());
+						static if (options.nullArrayHandling == SerializerOptions.NullHandling.asEmpty)
+							sink.handle(nullOf(Array!EmptyReader()));
+						else
+							sink.handle(Null());
 						return;
 					}
 				alias Reader = ArrayReader!T;
@@ -3042,6 +3042,10 @@ debug(ae_unittest) package struct NullFixture
 		assert(f.e !is null && f.ea !is null && f.em !is null);
 		return f;
 	}
+
+	// As recorded by EventRecorder.
+	enum events = `{s=N"" e="" a=N[] ea=[] m=N{} em={} p=null n=null ns=N"" `
+		~ `x={s=N"" a=N[] m=N{} p=null n=null ns=N"" } } `;
 }
 
 // Writes down the events it receives; `N` stands for `NullOf`.
@@ -3097,26 +3101,25 @@ debug(ae_unittest) package string recordEvents(Source)(auto ref Source source)
 	return recorder.log;
 }
 
-// Null values made by hand, as the serializer does not emit `NullOf`.
-debug(ae_unittest) package struct NullEvents
+// Marks every null D value, including strings.
+debug(ae_unittest) package alias NullMarkingSerializer = CustomSerializer!(NoSerializeTransform,
+	SerializerOptions(SerializerOptions.NullHandling.asEmpty));
+
+// Null D values are marked; Null stands for the absence of a value.
+debug(ae_unittest) unittest
 {
-	static struct Reader
-	{
-		void opCall(Sink)(Sink sink)
-		{
-			sink.handle(nullOf(String!string(null)));
-			sink.handle(nullOf(Array!EmptyReader()));
-			sink.handle(nullOf(Map!EmptyReader()));
-		}
-	}
+	auto fixture = NullFixture.make();
 
-	// As recorded by EventRecorder.
-	enum events = `[N"" N[] N{} ] `;
+	EventRecorder recorder;
+	NullMarkingSerializer.Impl!Object.read(&recorder, fixture);
+	assert(recorder.log == NullFixture.events, recorder.log);
 
-	void read(Sink)(Sink sink)
-	{
-		sink.handle(Array!Reader());
-	}
+	enum asNull = SerializerOptions.NullHandling.asNull;
+	EventRecorder nulls;
+	CustomSerializer!(NoSerializeTransform, SerializerOptions(asNull, asNull, asNull))
+		.Impl!Object.read(&nulls, fixture);
+	assert(nulls.log == `{s=null e="" a=null ea=[] m=null em={} p=null n=null ns=null `
+		~ `x={s=null a=null m=null p=null n=null ns=null } } `, nulls.log);
 }
 
 // NullOf is dispatched as the event which it wraps.
@@ -3130,29 +3133,49 @@ debug(ae_unittest) unittest
 	static assert(!isProtocolString!NM && !isProtocolArray!NM &&  isProtocolMap!NM);
 }
 
+// Null values stay null, and empty ones stay non-null.
+debug(ae_unittest) unittest
+{
+	import ae.utils.serialization.store : SerializedObject;
+
+	static void check(NullFixture f)
+	{
+		assert(f.s is null && f.a is null && f.m is null && f.p is null && f.n.isNull);
+		assert(!f.ns.isNull && f.ns.get is null);
+		assert(f.e !is null && f.e.length == 0);
+		assert(f.ea !is null && f.ea.length == 0);
+		assert(f.em !is null && f.em.length == 0);
+		assert(f.x.s is null && f.x.a is null && f.x.m is null && f.x.p is null && f.x.n.isNull);
+		assert(!f.x.ns.isNull && f.x.ns.get is null);
+	}
+
+	auto fixture = NullFixture.make();
+
+	NullFixture direct;
+	NullMarkingSerializer.Impl!Object.read(deserializer(&direct), fixture);
+	check(direct);
+
+	SerializedObject!(immutable char) stored;
+	NullMarkingSerializer.Impl!Object.read(&stored, fixture);
+	check(stored.deserializeTo!NullFixture);
+}
+
 // NullOf gives null for any destination which accepts it.
 debug(ae_unittest) unittest
 {
 	import std.exception : assertThrown;
 	import std.meta : AliasSeq;
+	import ae.utils.serialization.store : SerializedObject;
 
-	static void check(E)(E event)
+	alias SO = SerializedObject!(immutable char);
+
+	foreach (source; [SO.from(string.init), SO.from((int[]).init), SO.from((int[string]).init)])
 	{
-		static foreach (T; AliasSeq!(int[], int[string], string))
-		{{
-			T value;
-			deserializer(&value).handle(event);
-			assert(value is null);
-		}}
-		int number;
-		assertThrown!Exception(deserializer(&number).handle(event));
+		foreach (T; AliasSeq!(int[], int[string], string))
+			assert(source.deserializeTo!T is null);
+		assertThrown!Exception(source.deserializeTo!int);
 	}
 
-	check(nullOf(String!string(null)));
-	check(nullOf(Array!EmptyReader()));
-	check(nullOf(Map!EmptyReader()));
-
-	int[1] one = [1];
-	deserializer(&one).handle(nullOf(Array!EmptyReader()));
-	assert(one == [0]);
+	int[1] zero = [0];
+	assert(SO.from((int[]).init).deserializeTo!(int[1]) == zero);
 }

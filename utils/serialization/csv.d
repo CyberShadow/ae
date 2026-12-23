@@ -738,3 +738,10 @@ debug(ae_unittest) unittest
 		assert(numericParser.readField().length == 0);
 	}
 }
+
+debug(ae_unittest) unittest
+{
+	static struct S { string s; string e = ""; int x; }
+	auto result = toCsv([S()]);
+	assert(result == "s,e,x\n,,0\n", result);
+}

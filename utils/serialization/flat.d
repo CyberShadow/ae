@@ -751,14 +751,25 @@ debug(ae_unittest) unittest
 // The flat adapters keep null strings, but not null arrays and AAs.
 debug(ae_unittest) unittest
 {
+	static struct S { string s; int[] a; int[string] m; string[] strings; }
+
 	EventRecorder recorder;
 	auto inner = flatToCallback(&recorder);
 	auto outer = callbackToFlat(&inner);
-	NullEvents().read(&outer);
-	assert(recorder.log == `[N"" [] {} ] `, recorder.log);
+	NullMarkingSerializer.Impl!Object.read(&outer, S(null, null, null, [null, ""]));
+	assert(recorder.log == `{s=N"" a=[] m={} strings=[N"" "" ] } `, recorder.log);
 
-	EventRecorder root;
-	auto flat = flatToCallback(&root);
-	flat.handleString(cast(string) null);
-	assert(root.log == `N"" `, root.log);
+	// FlatToCallbackAdapter cannot yet receive non-empty arrays and maps as
+	// events, so only check the values which it can.
+	static void check(T)(T value, string expected)
+	{
+		EventRecorder recorder;
+		auto flat = flatToCallback(&recorder);
+		NullMarkingSerializer.Impl!Object.read(&flat, value);
+		assert(recorder.log == expected, recorder.log);
+	}
+
+	check(string.init, `N"" `);
+	check((int[]).init, "[] ");
+	check((int[string]).init, "{} ");
 }

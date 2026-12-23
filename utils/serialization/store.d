@@ -257,7 +257,7 @@ struct SerializedObject(C = immutable(char))
 		if (is(T U : U[]) && !isSomeString!T)
 	{
 		type = Type.array;
-		_nullProvenance.isNull = false;
+		_nullProvenance.isNull = v is null;
 		import std.range, std.array;
 		import std.algorithm.iteration : map;
 		_array = v.map!(e => SerializedObject!C(e)).array;
@@ -268,7 +268,7 @@ struct SerializedObject(C = immutable(char))
 	{
 		import ae.utils.array : mapNull;
 		type = Type.object;
-		_nullProvenance.isNull = false;
+		_nullProvenance.isNull = aa is null;
 		_object = null;
 		foreach (k, ref v; aa)
 		{
@@ -321,7 +321,7 @@ struct SerializedObject(C = immutable(char))
 	void opAssign(SerializedObject[] v)
 	{
 		type = Type.array;
-		_nullProvenance.isNull = false;
+		_nullProvenance.isNull = v is null;
 		_array = v;
 	}
 
@@ -896,37 +896,105 @@ debug(ae_unittest) unittest
 	assert(empty.type == SO.Type.array && empty.length == 0);
 }
 
-// Null values remember being null when captured and replayed.
+// Null values remember being null, but compare equal to empty ones.
 debug(ae_unittest) unittest
 {
-	import ae.utils.serialization.serialization : recordEvents, NullEvents,
-		Array, Map, EmptyReader, nullOf;
+	import std.meta : AliasSeq;
+	import ae.utils.serialization.serialization : recordEvents;
 
 	alias SO = SerializedObject!(immutable char);
 
-	SO captured;
-	NullEvents().read(&captured);
-	assert(recordEvents(captured) == NullEvents.events, recordEvents(captured));
+	static void check(T)(T nullValue, T emptyValue)
+	{
+		auto a = SO.from(nullValue), b = SO.from(emptyValue);
+		assert(recordEvents(a) != recordEvents(b));
+		assert(a == b);
+		assert(hashOf(a) == hashOf(b));
+	}
 
-	// Null strings are recognised by their text.
-	auto text = SO(string.init);
-	assert(recordEvents(text) == `N"" `, recordEvents(text));
-	assert(text.deserializeTo!(int[]) is null);
-	assert(text.deserializeTo!(int[string]) is null);
-
-	SO nullArray, emptyArray;
-	nullArray.handle(nullOf(Array!EmptyReader()));
-	emptyArray.handle(Array!EmptyReader());
-	assert(nullArray == emptyArray);
-	assert(hashOf(nullArray) == hashOf(emptyArray));
-
-	// Assigning an array or AA clears the mark.
-	nullArray = (new int[1])[0 .. 0];
-	assert(recordEvents(nullArray) == "[] ", recordEvents(nullArray));
-	SO nullObject;
-	nullObject.handle(nullOf(Map!EmptyReader()));
 	int[string] emptyMap = ["k": 1];
 	emptyMap.remove("k");
-	nullObject = emptyMap;
-	assert(recordEvents(nullObject) == "{} ", recordEvents(nullObject));
+	check((int[]).init, (new int[1])[0 .. 0]);
+	check((int[string]).init, emptyMap);
+}
+
+// Assigning is the same as SO.from.
+debug(ae_unittest) unittest
+{
+	import ae.utils.serialization.serialization : recordEvents;
+
+	alias SO = SerializedObject!(immutable char);
+
+	static void check(T)(T value, string expected)
+	{
+		auto from = SO.from(value);
+		assert(recordEvents(from) == expected, recordEvents(from));
+		auto constructed = SO(value);
+		assert(recordEvents(constructed) == expected, recordEvents(constructed));
+		SO assigned;
+		assigned = value;
+		assert(recordEvents(assigned) == expected, recordEvents(assigned));
+	}
+
+	int[string] emptyMap = ["k": 1];
+	emptyMap.remove("k");
+
+	check("", `"" `);
+	check((int[]).init, "N[] ");
+	check((new int[1])[0 .. 0], "[] ");
+	check((SO[]).init, "N[] ");
+	check((new SO[1])[0 .. 0], "[] ");
+	check((int[string]).init, "N{} ");
+	check(emptyMap, "{} ");
+}
+
+// Assigning a non-null value clears the mark.
+debug(ae_unittest) unittest
+{
+	import ae.utils.serialization.serialization : recordEvents;
+
+	alias SO = SerializedObject!(immutable char);
+
+	static void check(T)(T nullValue, T emptyValue, string expected)
+	{
+		auto object = SO.from(nullValue);
+		object = emptyValue;
+		assert(recordEvents(object) == expected, recordEvents(object));
+	}
+
+	int[string] emptyMap = ["k": 1];
+	emptyMap.remove("k");
+
+	check((int[]).init, (new int[1])[0 .. 0], "[] ");
+	check((SO[]).init, (new SO[1])[0 .. 0], "[] ");
+	check((int[string]).init, emptyMap, "{} ");
+}
+
+// A null value which had contents is just empty.
+debug(ae_unittest) unittest
+{
+	import ae.utils.serialization.serialization : recordEvents;
+
+	alias SO = SerializedObject!(immutable char);
+
+	auto array = SO.from((int[]).init);
+	array._array ~= SO(1);
+	array._array = array._array[0 .. 0];
+	assert(recordEvents(array) == "[] ", recordEvents(array));
+
+	auto object = SO.from((int[string]).init);
+	object._object["k"] = SO(1);
+	object._object.remove("k");
+	assert(recordEvents(object) == "{} ", recordEvents(object));
+}
+
+// Null values in CTFE.
+debug(ae_unittest) unittest
+{
+	alias SO = SerializedObject!(immutable char);
+
+	static assert(SO.from((int[]).init).deserializeTo!(int[]) is null);
+	static assert(SO.from(string.init).deserializeTo!string is null);
+	static assert(SO.from("").deserializeTo!string !is null);
+	static assert(() { return SO.from((int[string]).init).deserializeTo!(int[string]) is null; }());
 }

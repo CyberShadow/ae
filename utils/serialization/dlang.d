@@ -38,9 +38,10 @@ struct DlangWriter(Output)
 	void handle(V)(V v)
 	{
 		import ae.utils.serialization.serialization : isProtocolNull, isProtocolBoolean,
-			isProtocolNumeric, isProtocolString, isProtocolArray, isProtocolMap;
+			isProtocolNumeric, isProtocolString, isProtocolArray, isProtocolMap, isNullOf;
 
-		static if (isProtocolNull!V)
+		// `null` is a D literal of string, array and associative array types.
+		static if (isProtocolNull!V || isNullOf!V)
 			output.put("null");
 		else static if (isProtocolBoolean!V)
 			output.put(v.value ? "true" : "false");
@@ -209,11 +210,12 @@ debug(ae_unittest) unittest
 	assert(toDlang(s) == "null");
 }
 
-// Empty array
+// Null and empty array
 debug(ae_unittest) unittest
 {
 	int[] arr;
-	assert(toDlang(arr) == "[]");
+	assert(toDlang(arr) == "null");
+	assert(toDlang((new int[1])[0 .. 0]) == "[]");
 }
 
 // Nested arrays
@@ -227,4 +229,12 @@ debug(ae_unittest) unittest
 {
 	auto result = toDlang(42.0);
 	assert(result == "42.0", result);
+}
+
+debug(ae_unittest) unittest
+{
+	auto result = toDlang(NullFixture.make());
+	assert(result == `["s": null, "e": "", "a": null, "ea": [], "m": null, "em": [], `
+		~ `"p": null, "n": null, "ns": null, `
+		~ `"x": ["s": null, "a": null, "m": null, "p": null, "n": null, "ns": null]]`, result);
 }

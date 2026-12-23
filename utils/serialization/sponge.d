@@ -618,7 +618,20 @@ debug(ae_unittest) unittest
 // Replaying keeps null values apart.
 debug(ae_unittest) unittest
 {
+	import ae.utils.serialization.store : SerializedObject;
+
+	alias SO = SerializedObject!(immutable char);
+	auto fixture = NullFixture.make();
+
+	SO stored;
+	NullMarkingSerializer.Impl!Object.read(&stored, fixture);
+	assert(recordEvents(stored) == NullFixture.events, recordEvents(stored));
+
 	SerializationSponge sponge;
-	NullEvents().read(&sponge);
-	assert(recordEvents(sponge) == NullEvents.events, recordEvents(sponge));
+	NullMarkingSerializer.Impl!Object.read(&sponge, fixture);
+	assert(recordEvents(sponge) == NullFixture.events, recordEvents(sponge));
+
+	SO both;
+	sponge.read(&both);
+	assert(recordEvents(both) == NullFixture.events, recordEvents(both));
 }

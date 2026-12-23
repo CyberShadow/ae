@@ -1625,20 +1625,28 @@ debug(ae_unittest) unittest
 
 debug(ae_unittest) unittest
 {
-	// Every filter keeps null values apart.
-	static void checkKept(alias wrap)()
+	static void check(alias wrap, T)(T value, string expected)
 	{
 		EventRecorder recorder;
 		auto filter = wrap(&recorder);
-		NullEvents().read(&filter);
-		assert(recorder.log == NullEvents.events, recorder.log);
+		NullMarkingSerializer.Impl!Object.read(&filter, value);
+		assert(recorder.log == expected, recorder.log);
+	}
+
+	// Every filter keeps null values apart.
+	static void checkKept(alias wrap)()
+	{
+		check!wrap(NullFixture.make(), NullFixture.events);
+		check!wrap((int[string]).init, "N{} ");
+		check!wrap((int[]).init, "N[] ");
+		check!wrap(string.init, `N"" `);
 	}
 
 	alias SO = SerializedObject!();
 
 	checkKept!(sink => recursionLimiter(sink, 10));
 	checkKept!(sink => fieldRenamer(sink, ["y"], ["z"]));
-	checkKept!(sink => fieldFilter(sink, ["s"]));
+	checkKept!(sink => fieldFilter(sink, ["s", "e", "a", "ea", "m", "em", "p", "n", "ns", "x"]));
 	checkKept!(sink => typeCoercer(sink, true, true, true));
 	checkKept!(sink => untypedScalars(sink));
 	checkKept!(sink => taggedUnionFilter(sink, "type"));
@@ -1646,36 +1654,92 @@ debug(ae_unittest) unittest
 	checkKept!(sink => objectTransformFilter(sink, (SO o) => o));
 
 	// A transform may also return a null object.
-	EventRecorder recorder;
-	auto filter = objectTransformFilter(&recorder, (SO o) {
-		SO result;
-		result.handle(nullOf(Map!EmptyReader()));
-		return result;
-	});
-	Serializer.Impl!Object.read(&filter, ["k": 1]);
-	assert(recorder.log == "N{} ", recorder.log);
+	check!(sink => objectTransformFilter(sink, (SO o) => SO.from((int[string]).init)))(
+		["k": 1], "N{} ");
 }
 
-// nullsAsNull turns null values into Null
+debug(ae_unittest) unittest
+{
+	import std.typecons : tuple;
+	import ae.utils.serialization.json : JsonOptions, JsonWriter, toJson;
+	import ae.utils.serialization.sponge : SerializationSponge;
+	import ae.utils.textout : StringBuilder;
+
+	static string write(alias wrap, Source)(ref Source source)
+	{
+		// A sponge's map keys cannot be replayed into a JsonWriter directly.
+		static if (is(Source == SerializationSponge))
+		{
+			SerializedObject!() writer;
+			auto filter = wrap(&writer);
+			source.read(&filter);
+			return toJson(writer);
+		}
+		else
+		{
+			JsonWriter!StringBuilder writer;
+			auto filter = wrap(&writer);
+			static if (is(Source == NullFixture))
+				NullMarkingSerializer.Impl!Object.read(&filter, source);
+			else
+				source.read(&filter);
+			return writer.finish();
+		}
+	}
+
+	static void check(Source)(ref Source source, string expected)
+	{
+		static void checkOne(alias wrap)(ref Source source, string expected)
+		{
+			auto result = write!wrap(source);
+			assert(result == expected, result);
+		}
+
+		checkOne!(sink => nullsAsNull(sink))(source, expected);
+		checkOne!(sink => recursionLimiter(nullsAsNull(sink), 10))(source, expected);
+		checkOne!(sink => nullsAsNull(recursionLimiter(sink, 10)))(source, expected);
+		checkOne!(sink => untypedScalars(nullsAsNull(sink)))(source, expected);
+		checkOne!(sink => nullsAsNull(untypedScalars(sink)))(source, expected);
+	}
+
+	enum expected = `{"s":null,"e":"","a":null,"ea":[],"m":null,"em":{},"p":null,"n":null,"ns":null,`
+		~ `"x":{"s":null,"a":null,"m":null,"p":null,"n":null,"ns":null}}`;
+
+	auto fixture = NullFixture.make();
+	check(fixture, expected);
+	SerializedObject!() stored;
+	NullMarkingSerializer.Impl!Object.read(&stored, fixture);
+	check(stored, expected);
+	SerializationSponge sponge;
+	NullMarkingSerializer.Impl!Object.read(&sponge, fixture);
+	check(sponge, expected);
+
+	enum asNull = SerializerOptions.NullHandling.asNull;
+	enum options = SerializerOptions(asNull, asNull, asNull);
+	assert(toJson!(JsonOptions.init, options)(fixture) == expected);
+
+	// Array elements
+	JsonWriter!StringBuilder writer;
+	auto filter = nullsAsNull(&writer);
+	NullMarkingSerializer.Impl!Object.read(&filter, tuple(
+		[null, fixture.e], [null, fixture.ea], [null, fixture.em]));
+	auto result = writer.finish();
+	assert(result == `[[null,""],[null,[]],[null,{}]]`, result);
+}
+
+// nullsAsNull with a recursive type
 debug(ae_unittest) unittest
 {
 	import ae.utils.serialization.json : JsonWriter;
 	import ae.utils.textout : StringBuilder;
 
-	static void check(alias wrap)()
-	{
-		JsonWriter!StringBuilder writer;
-		auto filter = wrap(&writer);
-		NullEvents().read(&filter);
-		auto result = writer.finish();
-		assert(result == `[null,null,null]`, result);
-	}
+	static struct Config { string s; Config[] c; Config[string] m; }
 
-	check!(sink => nullsAsNull(sink));
-	check!(sink => recursionLimiter(nullsAsNull(sink), 10));
-	check!(sink => nullsAsNull(recursionLimiter(sink, 10)));
-	check!(sink => untypedScalars(nullsAsNull(sink)));
-	check!(sink => nullsAsNull(untypedScalars(sink)));
+	JsonWriter!StringBuilder writer;
+	auto filter = nullsAsNull(&writer);
+	NullMarkingSerializer.Impl!Object.read(&filter, Config("x", [Config()]));
+	auto result = writer.finish();
+	assert(result == `{"s":"x","c":[{"s":null,"c":null,"m":null}],"m":null}`, result);
 }
 
 // nullsAsNull passes raw JSON through

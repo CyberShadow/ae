@@ -542,3 +542,14 @@ debug(ae_unittest) unittest
 		assert(parseSiniString!(string[string])(ini)["v"] !is null, ini);
 	assert(parseSiniString!(string[string][string])("[s]\nv=\n")["s"]["v"] !is null);
 }
+
+debug(ae_unittest) unittest
+{
+	import ae.utils.textout : StringBuilder;
+
+	static struct S { string s; string e = ""; int x; }
+	SiniWriter!StringBuilder writer;
+	Serializer.Impl!Object.read(&writer, S());
+	auto result = writer.output.finish();
+	assert(result == "s = \ne = \nx = 0\n", result);
+}
