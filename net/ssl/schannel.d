@@ -581,7 +581,27 @@ class SChannelAdapter : SSLAdapter
         debug(SCHANNEL_DATA) stderr.writefln(
             "SChannel: { %d incoming ciphertext bytes", data.length);
         data.enter((scope contents) { rIn ~= cast(const(ubyte)[]) contents; });
+        processIncoming();
+    }
 
+    override @property void handleReadData(ReadDataHandler value)
+    {
+        super.handleReadData = value;
+        // Ciphertext can be left over if reading was paused in the connect handler.
+        // Process it later, so that the consumer is not called from this setter.
+        if (value && rIn.length)
+            socketManager.onNextTick(&processLeftover);
+    }
+
+    private void processLeftover()
+    {
+        // Things may have changed since this was scheduled.
+        if (readDataHandler && rIn.length && connectionState == ConnectionState.connected)
+            processIncoming();
+    }
+
+    private void processIncoming()
+    {
         try
         {
             if (connectionState == ConnectionState.connecting || inPostHandshake)
@@ -590,11 +610,13 @@ class SChannelAdapter : SSLAdapter
                 if (connectionState != ConnectionState.connected || inPostHandshake)
                     return;
             }
-            decryptLoop();
+            // The connect handler may have paused reading.
+            if (readDataHandler)
+                decryptLoop();
         }
         catch (Exception e)
         {
-            debug(SCHANNEL) stderr.writefln("SChannel: error in onReadData: %s", e.msg);
+            debug(SCHANNEL) stderr.writefln("SChannel: error while processing incoming data: %s", e.msg);
             if (next.state != ConnectionState.disconnecting
                     && next.state != ConnectionState.disconnected)
                 disconnect(e.msg.nonNull, DisconnectType.error);
@@ -1800,4 +1822,26 @@ debug(ae_unittest) unittest
         assert(disconnects == 1);
         assert(pair.server.state == ConnectionState.disconnected);
     }
+}
+
+// Data which arrives together with the end of the handshake must wait for the
+// consumer if it paused reading in its connect handler.
+debug(ae_unittest) unittest
+{
+    TestPair pair;
+    // In TLS 1.2, the server can send data directly after the message which
+    // completes the client's handshake.
+    pair.create(SSLVersion.tls12);
+
+    string clientReceived;
+    pair.server.handleConnect = { pair.server.send(Data("early".asBytes)); };
+    pair.client.handleConnect = { pair.client.handleReadData = null; };
+    pair.handshake();
+    assert(clientReceived is null);
+
+    pair.client.handleReadData = (Data data) {
+        data.enter((scope contents) { clientReceived ~= cast(const(char)[]) contents; });
+    };
+    socketManager.loop();
+    assert(clientReceived == "early");
 }
