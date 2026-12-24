@@ -211,7 +211,7 @@ protected:
 	string protocol;
 	DataVec inBuffer;
 	size_t responseSize;
-	bool requestProcessing; // user code is asynchronously processing current request
+	bool requestProcessing; // a request's headers have been received, and it is not answered yet
 	DataVec bodyData; // accumulated decoded body data during body reading
 	bool firstRequest = true;
 	Duration timeout = HttpServer.defaultTimeout;
@@ -258,6 +258,10 @@ protected:
 				debug (HTTP) debugLog("Headers not yet received. Data in buffer:\n%s---", inBuffer.joinToGC().as!string);
 				return;
 			}
+
+			// The connection is no longer idle, even while the body is
+			// still being received.
+			requestProcessing = true;
 
 			debug (HTTP)
 			{
@@ -384,7 +388,6 @@ protected:
 			//scope(failure) logRequest(currentRequest, null);
 
 			// sendResponse may be called immediately, or later
-			requestProcessing = true;
 			handleRequest(currentRequest);
 		}
 	}
@@ -1709,4 +1712,91 @@ debug(ae_unittest) unittest
 	loopWithWatchdog("Timed out upgrading");
 
 	assert(received == early ~ late, received);
+}
+
+// An HTTP server whose connections report when they have processed received
+// data.
+debug(ae_unittest) private final class ObservedHttpServer : HttpServer
+{
+	void delegate() handleDataRead;
+
+	this() { super(); }
+
+protected:
+	override IConnection adaptConnection(IConnection transport)
+	{
+		return new class ConnectionAdapter
+		{
+			this() { super(transport); }
+
+			override void onReadData(Data data)
+			{
+				super.onReadData(data);
+				handleDataRead();
+			}
+		};
+	}
+}
+
+// HttpServer.close does not drop a request body which is still being received
+// on a connection which already served a request.
+debug(ae_unittest) unittest
+{
+	foreach (chunked; [false, true])
+	{
+		enum first = "GET /first HTTP/1.1\r\nHost: localhost\r\n\r\n";
+		auto secondStart = "POST /second HTTP/1.1\r\nHost: localhost\r\n" ~ (chunked
+			? "Transfer-Encoding: chunked\r\n\r\n4\r\npart\r\n"
+			: "Content-Length: 8\r\n\r\npart");
+		auto secondEnd = chunked ? "4\r\nmore\r\n0\r\n\r\n" : "more";
+
+		auto s = new ObservedHttpServer;
+		auto client = new TcpConnection;
+		HttpServerConnection accepted;
+		bool secondSent, closed, secondHandled;
+		string received;
+
+		s.handleRequest = (HttpRequest request, HttpServerConnection conn) {
+			auto response = new HttpResponseEx;
+			if (request.resource == "/first")
+			{
+				accepted = conn;
+				conn.sendResponse(response.serveText("first"));
+			}
+			else
+			{
+				assert(request.data.joinToGC().as!string == "partmore");
+				secondHandled = true;
+				conn.sendResponse(response.serveText("second"));
+			}
+		};
+		s.handleDataRead = {
+			if (closed || !accepted || accepted.currentRequest.resource != "/second")
+				return;
+
+			// The headers are parsed, and the rest of the body is not sent yet.
+			assert(!accepted.timer.when.isNull, "A stalled upload would never time out");
+			closed = true;
+			s.close();
+			assert(accepted.connected, "HttpServer.close dropped a request body in progress");
+			client.send(Data(secondEnd.asBytes));
+		};
+		auto port = s.listen(0, "127.0.0.1");
+
+		client.handleConnect = { client.send(Data(first.asBytes)); };
+		client.handleReadData = (Data data) {
+			received ~= cast(const(char)[]) data.unsafeContents;
+			if (!secondSent && received.endsWith("\r\n\r\nfirst"))
+			{
+				secondSent = true;
+				client.send(Data(secondStart.asBytes));
+			}
+		};
+		client.connect("127.0.0.1", port);
+
+		loopWithWatchdog("Timed out uploading during shutdown");
+
+		assert(secondHandled);
+		assert(received.endsWith("\r\n\r\nsecond"), received);
+	}
 }
