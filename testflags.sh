@@ -72,6 +72,8 @@ bad_flags=(
 	-preview=nosharedaccess
 	# Too strict
 	-preview=safer
+	# Experimental; fails inside Phobos (std/json.d) as of DMD 2.114
+	-preview=fastdfa
 	# Includes the above
 	-preview=all
 )
