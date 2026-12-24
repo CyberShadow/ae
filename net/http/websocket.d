@@ -675,7 +675,12 @@ WebSocketAdapter accept(
 
 	auto streams = useDeflate ? PerMessageDeflateStreams(compressionLevel, maxMessageSize) : PerMessageDeflateStreams.init;
 	auto upgrade = conn.upgrade(response);
-	enforce(upgrade.initialData.bytes.length == 0, "WebSocket data before handshake");
+	if (upgrade.initialData.bytes.length)
+	{
+		// The connection is ours now, so nobody else will close it.
+		upgrade.conn.disconnect("WebSocket data before handshake", DisconnectType.error);
+		throw new Exception("WebSocket data before handshake");
+	}
 
 	return new WebSocketAdapter(
 		upgrade.conn,
@@ -975,6 +980,40 @@ debug(ae_unittest) unittest
 
 	socketManager.loop();
 	assert(ok);
+}
+
+debug(ae_unittest) unittest // Data before the handshake closes the connection
+{
+	import ae.net.asockets : loopWithWatchdog, TcpConnection;
+	import ae.net.http.server : HttpServer;
+	import std.exception : collectException;
+
+	auto server = new HttpServer;
+	string error;
+	server.handleRequest = (HttpRequest request, HttpServerConnection serverConn) {
+		error = collectException(accept(request, serverConn)).msg;
+		server.close();
+	};
+	auto port = server.listen(0, "127.0.0.1");
+
+	auto client = new TcpConnection;
+	bool disconnected;
+	client.handleConnect = {
+		client.send(Data(("GET / HTTP/1.1\r\n" ~
+			"Host: localhost\r\n" ~
+			"Upgrade: websocket\r\n" ~
+			"Connection: Upgrade\r\n" ~
+			"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n" ~
+			"Sec-WebSocket-Version: 13\r\n" ~
+			"\r\n" ~
+			"early").asBytes));
+	};
+	client.handleReadData = (Data data) {};
+	client.handleDisconnect = (string reason, DisconnectType type) { disconnected = true; };
+	client.connect("127.0.0.1", port);
+	loopWithWatchdog("The connection was not closed");
+	assert(error == "WebSocket data before handshake", error);
+	assert(disconnected);
 }
 
 debug(ae_unittest) unittest // The upgraded reader replaces the HTTP reader
