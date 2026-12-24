@@ -230,6 +230,7 @@ protected:
 	DataVec inBuffer;
 	size_t responseSize;
 	bool requestProcessing; // a request's headers have been received, and it is not answered yet
+	bool responseStarted; // something has been sent in response to currentRequest
 	DataVec bodyData; // accumulated decoded body data during body reading
 	bool firstRequest = true;
 	Duration timeout = HttpServer.defaultTimeout;
@@ -280,6 +281,7 @@ protected:
 			// The connection is no longer idle, even while the body is
 			// still being received.
 			requestProcessing = true;
+			responseStarted = false;
 
 			debug (HTTP)
 			{
@@ -330,23 +332,25 @@ protected:
 		}
 		catch (CaughtException e)
 		{
+			// The request could not be parsed.
+			// (processRequest takes care of exceptions from the handler.)
 			debug (HTTP) debugLog("Exception onNewRequest: %s", e);
-			if (conn && conn.state == ConnectionState.connected)
-			{
-				HttpResponse response;
-				debug
-				{
-					response = new HttpResponse();
-					response.status = HttpStatusCode.InternalServerError;
-					response.statusMessage = HttpResponse.getStatusMessage(HttpStatusCode.InternalServerError);
-					response.headers["Content-Type"] = "text/plain";
-					response.data = DataVec(Data(e.toString().asBytes));
-				}
-				sendResponse(response);
-			}
-			else
-				assert(false, "Unhandled HTTP exception after disconnect");
+			sendErrorResponse(e);
 		}
+	}
+
+	private final void sendErrorResponse(Exception e)
+	{
+		HttpResponse response;
+		debug
+		{
+			response = new HttpResponse();
+			response.status = HttpStatusCode.InternalServerError;
+			response.statusMessage = HttpResponse.getStatusMessage(HttpStatusCode.InternalServerError);
+			response.headers["Content-Type"] = "text/plain";
+			response.data = DataVec(Data(e.toString().asBytes));
+		}
+		sendResponse(response);
 	}
 
 	void onDisconnect(string reason, DisconnectType type)
@@ -413,9 +417,36 @@ protected:
 			// Log unhandled exceptions, but don't mess up the stack trace
 			//scope(failure) logRequest(currentRequest, null);
 
-			// sendResponse may be called immediately, or later
-			handleRequest(currentRequest);
+			auto request = currentRequest;
+			try
+				// sendResponse may be called immediately, or later
+				handleRequest(request);
+			catch (CaughtException e)
+				onHandlerException(request, e);
 		}
+	}
+
+	/// Finish a request whose handler threw an exception.
+	private final void onHandlerException(HttpRequest request, Exception e)
+	{
+		debug (HTTP) debugLog("Exception from request handler: %s", e);
+
+		// An upgraded connection belongs to whoever called `upgrade`.
+		bool canSend = conn && conn.state == ConnectionState.connected;
+		// Finishing a response can dispatch the next pipelined request,
+		// in which case our state is already about that one.
+		bool answered = currentRequest !is request || !requestProcessing;
+
+		if (canSend && !answered && !responseStarted)
+			return sendErrorResponse(e);
+
+		// It is too late to tell the client.
+		if (log)
+			log("Unhandled exception from request handler: " ~ e.toString());
+
+		// Do not let the client wait for the rest of the response.
+		if (canSend && !answered)
+			conn.disconnect("Unhandled exception while sending response");
 	}
 
 	final void logRequest(HttpRequest request, HttpResponse response)
@@ -528,9 +559,9 @@ public:
 	/// Then, release the connection and return it.
 	final Upgrade upgrade(HttpResponse response = null)
 	{
-		requestProcessing = false;
 		if (response)
 			writeResponse(response);
+		requestProcessing = false;
 
 		conn.handleReadData = null;
 		conn.handleDisconnect = null;
@@ -593,6 +624,7 @@ public:
 		debug (HTTP) debugLog("Response headers:\n> %s", respMessage.peek().chomp().replace("\r\n", "\n> "));
 
 		respMessage.put("\r\n");
+		responseStarted = true;
 		conn.send(Data(respMessage.peek().asBytes));
 	}
 
@@ -2072,5 +2104,117 @@ debug(ae_unittest) unittest
 		assert(received.endsWith("\r\n\r\nok"), received);
 		assert(log.lines.canFind!(line => line.canFind("://localhost") && line.canFind("/logged")),
 			log.lines.join("\n"));
+	}
+}
+
+debug (NO_CATCH) {} else
+{
+	// A request handler which throws results in one error response, no matter
+	// when the request body is received, and later requests are still answered.
+	debug(ae_unittest) unittest
+	{
+		enum second = "GET /second HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+		enum post = "POST /first HTTP/1.1\r\nHost: localhost\r\n";
+		enum fixed = post ~ "Content-Length: 4\r\n\r\n";
+		enum chunked = post ~ "Transfer-Encoding: chunked\r\n\r\n";
+
+		foreach (blocks; [
+			["GET /first HTTP/1.1\r\nHost: localhost\r\n\r\n" ~ second],
+			[fixed ~ "body" ~ second],
+			[fixed ~ "bo", "dy" ~ second],
+			[fixed, "body", second],
+			[chunked ~ "4\r\nbody\r\n0\r\n\r\n" ~ second],
+			[chunked ~ "4\r\nbo", "dy\r\n0\r\n\r\n" ~ second],
+			[chunked, "4\r\nbody\r\n", "0\r\n\r\n", second],
+		])
+		{
+			auto received = testExchange(blocks, (HttpRequest request, HttpServerConnection conn) {
+				if (request.resource == "/first")
+				{
+					assert(request.method == "GET" || request.data.joinToGC().as!string == "body");
+					throw new Exception("Test exception");
+				}
+				assert(request.resource == "/second");
+				conn.sendResponse((new HttpResponseEx).serveText("second"));
+			});
+			assert(received.startsWith("HTTP/1.1 500 "), received);
+			assert(received.count("HTTP/1.1 ") == 2, received);
+			assert(received.canFind("HTTP/1.1 200 ") && received.endsWith("\r\n\r\nsecond"), received);
+		}
+	}
+
+	// If a request handler throws when an error response can no longer be sent,
+	// the exception is logged, and nothing is added to what was already sent.
+	debug(ae_unittest) unittest
+	{
+		enum second = "GET /second HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+
+		void check(void delegate(HttpServerConnection) handleFirst, bool persistent,
+			bool secondAnswered, void delegate(string) checkFirst)
+		{
+			foreach (inBody; [false, true])
+			{
+				auto start = (inBody ? "POST" : "GET") ~ " /first HTTP/1.1\r\nHost: localhost\r\n"
+					~ (persistent ? null : "Connection: close\r\n")
+					~ (inBody ? "Content-Length: 4\r\n\r\nbo" : "\r\n");
+				auto blocks = inBody ? [start, "dy" ~ second] : [start ~ second];
+
+				auto log = rcClass!CTestLogger();
+				auto received = testExchange(blocks, (HttpRequest request, HttpServerConnection conn) {
+					if (request.resource == "/first")
+					{
+						handleFirst(conn);
+						throw new Exception("Test exception");
+					}
+					// Still pending when the first handler throws
+					socketManager.onNextTick({
+						conn.sendResponse((new HttpResponseEx).serveText("second"));
+					});
+				}, Logger(log));
+
+				if (secondAnswered)
+				{
+					auto secondStart = received.lastIndexOf("HTTP/1.1 200 ");
+					assert(secondStart > 0 && received.endsWith("\r\n\r\nsecond"), received);
+					received = received[0 .. secondStart];
+				}
+				checkFirst(received);
+				assert(log.lines.count!(line => line.canFind("Test exception")) == 1, log.lines.join("\n"));
+			}
+		}
+
+		void checkComplete(string received)
+		{
+			assert(received.startsWith("HTTP/1.1 200 ") && received.endsWith("\r\n\r\nfirst"), received);
+			assert(received.count("HTTP/1.1 ") == 1, received);
+		}
+		void checkNothing(string received) { assert(!received.length, received); }
+
+		// After a complete response
+		foreach (persistent; [false, true])
+			check((conn) { conn.sendResponse((new HttpResponseEx).serveText("first")); },
+				persistent, persistent, &checkComplete);
+
+		// After a part of the response
+		check((conn) {
+			Headers headers;
+			headers["Content-Length"] = "10";
+			conn.sendHeaders(headers, HttpStatusCode.OK);
+			auto data = [Data("first".asBytes)];
+			conn.sendData(data);
+		}, true, false, &checkComplete);
+
+		// After disconnecting
+		check((conn) { conn.conn.disconnect(); }, true, false, &checkNothing);
+
+		// After handing over the connection, which is then left alone
+		check((conn) {
+			auto connection = conn.upgrade().conn;
+			socketManager.onNextTick({
+				assert(connection.state == ConnectionState.connected);
+				connection.send(Data("HTTP/1.1 200 OK\r\n\r\nfirst".asBytes));
+				connection.disconnect();
+			});
+		}, true, false, &checkComplete);
 	}
 }
