@@ -44,7 +44,9 @@ import ae.utils.textout : StaticBuf;
 /// Rename a field in serialized form.
 struct SerializedName { string name; }
 
-/// Skip serializing this field if it equals its .init value.
+/// Skip serializing this field if it has the same value as in the struct's .init.
+/// Values are compared structurally (see `isSameValue`), so e.g. equal strings
+/// or arrays in different storage are the same value.
 enum Optional;
 
 /// Fail deserialization if this field is absent from the input.
@@ -98,6 +100,93 @@ template getUDA(Attr, alias D)
 				return a;
 		}
 		assert(false);
+	}();
+}
+
+/// Whether `a` and `b` are the same value, for the purposes of `Optional`.
+/// Enums, `Nullable`, arrays, associative arrays and structs are compared
+/// structurally: the storage of equal contents, struct padding and the payload
+/// of a null `Nullable` do not matter. Null and empty arrays differ.
+/// `opEquals` is not called on values.
+/// Everything else is compared with `isIdentical`: floating-point values
+/// bitwise (NaN is the same as itself, -0.0 differs from 0.0), and pointers,
+/// classes, delegates, unions and structs with overlapping fields
+/// deliberately by identity.
+private bool isSameValue(T)(auto ref T a, auto ref T b)
+{
+	static if (is(T == enum))
+		return isSameValue(cast(OriginalType!T) a, cast(OriginalType!T) b);
+	else static if (is(Unqual!T == Nullable!V, V))
+	{
+		if (a.isNull || b.isNull)
+			return a.isNull == b.isNull;
+		return isSameValue(a.get, b.get);
+	}
+	else static if (isDynamicArray!T || isStaticArray!T)
+	{
+		static if (isDynamicArray!T)
+			if ((a is null) != (b is null) || a.length != b.length)
+				return false;
+		static if (is(Unqual!(typeof(a[0])) == void))
+		{
+			static if (isStaticArray!T)
+				return a[] == b[]; // bytes
+			else
+				return a is b;
+		}
+		else
+		{
+			foreach (i; 0 .. a.length)
+				if (!isSameValue(a[i], b[i]))
+					return false;
+			return true;
+		}
+	}
+	else static if (isAssociativeArray!T)
+	{
+		if ((a is null) != (b is null) || a.length != b.length)
+			return false;
+		foreach (ref key, ref value; a)
+		{
+			auto other = key in b;
+			if (!other || !isSameValue(value, *other))
+				return false;
+		}
+		return true;
+	}
+	else
+	{
+		static if (is(T == struct))
+			enum isStructural = !hasOverlappingFields!T;
+		else
+			enum isStructural = false;
+
+		static if (isStructural)
+		{
+			foreach (i, ref field; a.tupleof)
+				if (!isSameValue(field, b.tupleof[i]))
+					return false;
+			return true;
+		}
+		else
+		{
+			import ae.utils.array : isIdentical;
+			return isIdentical(a, b);
+		}
+	}
+}
+
+/// Whether any two fields of the struct `T` share storage (e.g. anonymous unions).
+private template hasOverlappingFields(T)
+{
+	enum bool hasOverlappingFields = {
+		bool result = false;
+		static foreach (i; 0 .. T.tupleof.length)
+			static foreach (j; 0 .. i)
+				if (T.tupleof[i].offsetof < T.tupleof[j].offsetof + T.tupleof[j].sizeof &&
+					T.tupleof[j].offsetof < T.tupleof[i].offsetof + T.tupleof[i].sizeof)
+					result = true;
+		return result;
 	}();
 }
 
@@ -757,11 +846,10 @@ struct CustomSerializer(alias Transform = NoSerializeTransform, SerializerOption
 						continue;
 					else
 					{
-						// @Optional: skip if identical to .init
+						// @Optional: skip if same value as in .init
 						static if (hasUDA!(Optional, T.tupleof[i]))
 						{
-							import ae.utils.array : isIdentical;
-							if (isIdentical(field, __traits(getMember, T.init, dName)))
+							if (isSameValue(field, __traits(getMember, T.init, dName)))
 								continue;
 						}
 
@@ -2121,6 +2209,81 @@ debug(ae_unittest) unittest
 	auto sink = deserializer(&result);
 	Serializer.Impl!Object.read(sink, original);
 	assert(result == original);
+}
+
+// Test isSameValue
+debug(ae_unittest) unittest
+{
+	import std.typecons : Nullable;
+
+	auto a = "a".idup, b = "b".idup;
+
+	int[string] one = [a: 1], otherOne = ["a": 1], two = ["a": 2], empty = ["a": 1];
+	empty.remove("a");
+	assert(isSameValue(one, otherOne));
+	assert(!isSameValue(one, two));
+	assert(!isSameValue(one, [b: 1]));
+	assert(!isSameValue(empty, (int[string]).init));
+	string[string] text = ["k": a], otherText = ["k": "a"];
+	assert(isSameValue(text, otherText));
+
+	// Unions and pointers are compared by identity.
+	static struct U { union { string s; size_t n; } }
+	U u1, u2, u3;
+	u1.s = a;
+	u2.s = a;
+	u3.s = a.idup;
+	assert(isSameValue(u1, u2));
+	assert(!isSameValue(u1, u3));
+	int* p = new int, q = new int;
+	assert(isSameValue(p, p));
+	assert(!isSameValue(p, q));
+
+	static struct NoCopy
+	{
+		string s;
+		@disable this(this);
+	}
+	static struct Holder
+	{
+		NoCopy value;
+		const string s;
+	}
+	auto h1 = Holder(NoCopy(a), a), h2 = Holder(NoCopy("a"), "a");
+	assert(isSameValue(h1, h2));
+	h2.value.s = b;
+	assert(!isSameValue(h1, h2));
+
+	static struct Node { Node[] children; string name; }
+	auto tree = Node([Node(null, a)]);
+	assert(isSameValue(tree, Node([Node(null, "a")])));
+	assert(!isSameValue(tree, Node([Node(null, b)])));
+
+	static struct Buffer { void[4] data; }
+	assert(isSameValue(Buffer(), Buffer()));
+
+	void[] v = a.dup;
+	assert(isSameValue(v, v));
+	assert(!isSameValue(v, cast(void[]) a.dup));
+}
+
+// Test @Optional with a non-copyable field
+debug(ae_unittest) unittest
+{
+	static struct NoCopy
+	{
+		int x;
+		@disable this(this);
+	}
+	static struct S
+	{
+		@Optional NoCopy value;
+	}
+	S s;
+	int[string] result;
+	auto sink = deserializer(&result);
+	Serializer.Impl!Object.read(sink, s);
+	assert(result.length == 0);
 }
 
 // Test @Optional

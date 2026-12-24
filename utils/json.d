@@ -1028,6 +1028,101 @@ debug(ae_unittest) unittest
 
 debug(ae_unittest) unittest
 {
+	enum Kind : string { whole = "whole", part = "part" }
+	static struct S
+	{
+		@JSONOptional Kind kind;
+		@JSONOptional string label = "default";
+		@JSONOptional string nullable;
+	}
+
+	auto kind = "whole".idup;
+	auto label = "default".idup;
+	assert(kind !is cast(string) Kind.init);
+	assert(label !is "default");
+	assert(S(cast(Kind) kind, label).toJson == `{}`);
+	assert(S(Kind.part, "custom").toJson == `{"kind":"part","label":"custom"}`);
+	assert(S(Kind.whole, "default", label[0 .. 0]).toJson == `{"nullable":""}`);
+}
+
+debug(ae_unittest) unittest
+{
+	import std.typecons : Nullable;
+
+	enum Event : string { sent = "sent", received = "received" }
+	static struct Ref { int id; Event event; }
+	static struct S
+	{
+		@JSONOptional Nullable!Ref source;
+		@JSONOptional Nullable!int defaultId = Nullable!int(1);
+	}
+
+	auto source = Nullable!Ref(Ref(7, Event.received));
+	auto payload = &source.get();
+	source.nullify();
+	// Model an equal null with a different default payload representation.
+	payload.event = cast(Event) "sent".idup;
+	assert(source.isNull);
+	assert(S(source).toJson == `{}`, S(source).toJson);
+	assert(S(Nullable!Ref(Ref(7, Event.received)), Nullable!int.init).toJson
+		== `{"source":{"id":7,"event":"received"},"defaultId":null}`);
+}
+
+debug(ae_unittest) unittest
+{
+	static struct Inner { string s = "abc"; float f; }
+	static struct S
+	{
+		@JSONOptional int[] array = [1, 2];
+		@JSONOptional string[] strings = ["x", "y"];
+		@JSONOptional string[2] staticStrings = ["x", "y"];
+		@JSONOptional Inner inner;
+		@JSONOptional Nullable!string nullable = Nullable!string("abc");
+		@JSONOptional const string constString = "abc";
+	}
+
+	auto x = "x".idup, y = "y".idup, abc = "abc".idup;
+	assert(S().toJson == `{}`, S().toJson);
+	auto same = S([1, 2].dup, [x, y], [x, y], Inner(abc), Nullable!string(abc), abc);
+	assert(same.toJson == `{}`, same.toJson);
+	const constSame = same;
+	assert(constSame.toJson == `{}`, constSame.toJson);
+	auto different = S([1, 3], ["x"], ["x", "z"], Inner("abd"), Nullable!string("abd"), "abd");
+	assert(different.toJson ==
+		`{"array":[1,3],"strings":["x"],"staticStrings":["x","z"],"inner":{"s":"abd","f":"nan"},"nullable":"abd","constString":"abd"}`,
+		different.toJson);
+}
+
+debug(ae_unittest) unittest
+{
+	static struct S
+	{
+		@JSONOptional int[] array;
+		@JSONOptional string text = "default";
+		@JSONOptional Nullable!string nullable = Nullable!string("abc");
+	}
+
+	int[] data = [1];
+	assert(S(data[0 .. 0], null, Nullable!string.init).toJson
+		== `{"array":[],"text":null,"nullable":null}`);
+}
+
+debug(ae_unittest) unittest
+{
+	static struct Inner { string s = "abc"; float f; }
+	static struct S
+	{
+		@JSONOptional float scalar;
+		@JSONOptional Inner inner;
+		@JSONOptional float zero = 0.0f;
+	}
+
+	assert(S().toJson == `{}`, S().toJson);
+	assert(S(float.init, Inner("abc".idup, float.init), -0.0f).toJson == `{"zero":-0.0}`);
+}
+
+debug(ae_unittest) unittest
+{
 	static struct S { @JSONOptional float f; }
 	assert(S().toJson == `{}`, S().toJson);
 }
