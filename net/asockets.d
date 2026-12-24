@@ -2025,9 +2025,11 @@ static if (eventLoopMechanism == EventLoopMechanism.iocp)
 
 		@property final void notifyWrite(bool value)
 		{
-			bool was = _notifyWrite;
 			_notifyWrite = value;
-			if (value && !was && conn !is null && _iocpSendBuffer is null)
+			// Not only when the value changes: it is still set while the
+			// completion of the last send is handled, so data which is sent
+			// from handleBufferFlushed would otherwise remain queued.
+			if (value && conn !is null && _iocpSendBuffer is null)
 				socketManager.kickWritable(this);
 		}
 
@@ -10251,6 +10253,40 @@ debug(ae_unittest) package(ae) void loopWithWatchdog(string timeoutMessage)
 	watchdog.daemon = true;
 	scope(exit) if (watchdog.isWaiting()) watchdog.cancel();
 	socketManager.loop();
+}
+
+/// Test: data sent from handleBufferFlushed is transmitted, and calls
+/// handleBufferFlushed again.
+debug(ae_unittest) unittest
+{
+	enum numBlocks = 10;
+	enum blockSize = 1000;
+
+	auto server = new TcpServer;
+	size_t sent, received;
+
+	server.handleAccept = (TcpConnection peer) {
+		server.close();
+		void sendBlock()
+		{
+			if (sent == numBlocks)
+				return peer.disconnect();
+			sent++;
+			peer.send(Data(new ubyte[blockSize]));
+		}
+		peer.handleBufferFlushed = &sendBlock;
+		sendBlock();
+	};
+	auto port = server.listen(0, "127.0.0.1");
+
+	auto client = new TcpConnection;
+	client.handleReadData = (Data data) { received += data.length; };
+	client.connect("127.0.0.1", port);
+
+	loopWithWatchdog("Data sent from handleBufferFlushed was not transmitted");
+
+	assert(sent == numBlocks);
+	assert(received == numBlocks * blockSize);
 }
 
 /// Test: a failing accept() reports the OS error code of that failure
