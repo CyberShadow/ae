@@ -2218,3 +2218,18 @@ debug (NO_CATCH) {} else
 		}, true, false, &checkComplete);
 	}
 }
+
+// Malformed chunked encoding closes the connection, no matter when it is
+// received.
+debug(ae_unittest) unittest
+{
+	enum headers = "POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n";
+	foreach (malformed; ["xyz\r\n", "\r\n", "4\r\nbody!!0\r\n\r\n"])
+		foreach (blocks; [[headers ~ malformed], [headers, malformed]])
+		{
+			auto received = testExchange(blocks, (HttpRequest request, HttpServerConnection conn) {
+				assert(false, "Malformed request was handled");
+			});
+			assert(!received.length, received);
+		}
+}
