@@ -585,10 +585,7 @@ class SChannelAdapter : SSLAdapter
         {
             if (connectionState == ConnectionState.connecting)
             {
-                if (context.kind == SSLContext.Kind.client)
-                    stepClientHandshake();
-                else
-                    stepServerHandshake();
+                stepHandshake();
                 if (connectionState != ConnectionState.connected)
                     return;
             }
@@ -694,6 +691,22 @@ protected:
         return ASC_REQ_SEQUENCE_DETECT | ASC_REQ_REPLAY_DETECT
              | ASC_REQ_CONFIDENTIALITY | ASC_REQ_ALLOCATE_MEMORY
              | ASC_REQ_STREAM | ASC_REQ_EXTENDED_ERROR;
+    }
+
+    /// Feed `rIn` to the handshake state machine.
+    /// Used for the initial handshake and for post-handshake messages.
+    void stepHandshake()
+    {
+        if (context.kind == SSLContext.Kind.client)
+            stepClientHandshake();
+        else
+            stepServerHandshake();
+    }
+
+    /// Decrypt one record in place.
+    SECURITY_STATUS decryptMessage(ref SecBufferDesc desc)
+    {
+        return DecryptMessage(&hCtxt, &desc, 0, null);
     }
 
     private void stepClientHandshake()
@@ -923,7 +936,7 @@ protected:
             desc.cBuffers  = 4;
             desc.pBuffers  = bufs.ptr;
 
-            SECURITY_STATUS s = DecryptMessage(&hCtxt, &desc, 0, null);
+            SECURITY_STATUS s = decryptMessage(desc);
             debug(SCHANNEL) stderr.writefln(
                 "SChannel: DecryptMessage on %d bytes -> 0x%x", in0.length, s);
 
@@ -968,10 +981,7 @@ protected:
                 }
 
                 connectionState = ConnectionState.connecting;
-                if (context.kind == SSLContext.Kind.client)
-                    stepClientHandshake();
-                else
-                    stepServerHandshake();
+                stepHandshake();
 
                 if (connectionState != ConnectionState.connected)
                     return;
@@ -1536,4 +1546,147 @@ debug(ae_unittest) unittest
 
     // Regression: setHostName should not crash after disconnect.
     a.setHostName("localhost");
+}
+
+debug(ae_unittest) import ae.utils.array : asBytes;
+
+// In-memory transport for the tests below. Sent data is queued on the peer until
+// the test calls `deliver`, so tests control which TLS records arrive in one read.
+debug(ae_unittest) private final class TestTransport : IConnection
+{
+    TestTransport peer;
+    ubyte[] incoming;
+
+    private ConnectionState _state = ConnectionState.connected;
+    private ReadDataHandler readDataHandler;
+    private DisconnectHandler disconnectHandler;
+
+    @property ConnectionState state() { return _state; }
+
+    void send(scope Data[] data, int priority = DEFAULT_PRIORITY)
+    {
+        assert(_state == ConnectionState.connected);
+        foreach (datum; data)
+            datum.enter((scope contents) { peer.incoming ~= cast(const(ubyte)[]) contents; });
+    }
+    alias send = IConnection.send;
+
+    void disconnect(string reason = defaultDisconnectReason, DisconnectType type = DisconnectType.requested)
+    {
+        assert(_state.disconnectable, "Attempting to disconnect on a " ~ _state.to!string ~ " transport");
+        _state = ConnectionState.disconnected;
+        if (disconnectHandler)
+            disconnectHandler(reason, type);
+    }
+
+    @property void handleConnect(ConnectHandler value) {}
+    @property void handleReadData(ReadDataHandler value) { readDataHandler = value; }
+    @property void handleDisconnect(DisconnectHandler value) { disconnectHandler = value; }
+    @property void handleBufferFlushed(BufferFlushedHandler value) {}
+
+    /// Deliver the first `length` queued bytes in one read.
+    void deliver(size_t length)
+    {
+        assert(readDataHandler, "Delivering to a paused connection");
+        auto bytes = incoming[0 .. length];
+        incoming = incoming[length .. $];
+        readDataHandler(Data(bytes));
+    }
+
+    /// Deliver everything queued in one read.
+    void deliver() { deliver(incoming.length); }
+}
+
+// SChannel offers no way to send a post-handshake message such as KeyUpdate at will.
+// This adapter treats `postHandshakeMessage` in the ciphertext as one, reporting it as
+// SChannel does. It also reports a TLS alert record as a close_notify, which SChannel does
+// too, but Wine does not. Everything else is handled by SChannel.
+debug(ae_unittest) private final class TestAdapter : SChannelAdapter
+{
+    static immutable ubyte[] postHandshakeMessage = [0x16, 0x03, 0x03, 0x00, 0x02, 0x18, 0x00];
+
+    private bool inPostHandshake;
+
+    this(SChannelContext context, IConnection next) { super(context, next); }
+
+protected:
+    override SECURITY_STATUS decryptMessage(ref SecBufferDesc desc)
+    {
+        auto input = (cast(ubyte*) desc.pBuffers[0].pvBuffer)[0 .. desc.pBuffers[0].cbBuffer];
+        if (input[0] == 0x15)
+            return SEC_I_CONTEXT_EXPIRED;
+        if (input[0] != postHandshakeMessage[0])
+            return super.decryptMessage(desc);
+        inPostHandshake = true;
+        desc.pBuffers[1].BufferType = SECBUFFER_EXTRA;
+        desc.pBuffers[1].cbBuffer = desc.pBuffers[0].cbBuffer;
+        return SEC_I_RENEGOTIATE;
+    }
+
+    override void stepHandshake()
+    {
+        if (!inPostHandshake)
+            return super.stepHandshake();
+        assert(ctxtCreated, "Re-entering the handshake after disconnecting");
+        if (rIn.length < postHandshakeMessage.length)
+            return;
+        assert(rIn[0 .. postHandshakeMessage.length] == postHandshakeMessage);
+        advanceRIn(postHandshakeMessage.length);
+        inPostHandshake = false;
+        handshakeComplete();
+    }
+}
+
+// A connected client and server, whose received data is collected in `serverReceived`.
+debug(ae_unittest) private struct TestPair
+{
+    TestTransport clientTransport, serverTransport;
+    SSLAdapter client, server;
+    string serverReceived;
+
+    @disable this(this);
+
+    /// Create both adapters, without exchanging any data yet.
+    void create(SSLVersion maxVersion = SSLVersion.unspecified)
+    {
+        auto p = new SChannelProvider;
+        auto sc = cast(SChannelContext) p.createContext(SSLContext.Kind.server);
+        sc.setIdentityFromPKCS12(testPfxBytes, "test");
+        auto cc = cast(SChannelContext) p.createContext(SSLContext.Kind.client);
+        cc.setPeerVerify(SSLContext.Verify.none);
+        cc.setMaximumVersion(maxVersion);
+
+        clientTransport = new TestTransport;
+        serverTransport = new TestTransport;
+        clientTransport.peer = serverTransport;
+        serverTransport.peer = clientTransport;
+
+        server = new TestAdapter(sc, serverTransport);
+        server.handleReadData = (Data data) { receive(data); };
+        client = new SChannelAdapter(cc, clientTransport);
+        client.handleReadData = (Data data) { assert(false, "Unexpected data"); };
+    }
+
+    /// Exchange data until both sides have nothing more to say.
+    void handshake()
+    {
+        while (clientTransport.incoming.length || serverTransport.incoming.length)
+        {
+            if (serverTransport.incoming.length) serverTransport.deliver();
+            if (clientTransport.incoming.length) clientTransport.deliver();
+        }
+        assert(client.state == ConnectionState.connected);
+        assert(server.state == ConnectionState.connected);
+    }
+
+    void connect()
+    {
+        create();
+        handshake();
+    }
+
+    void receive(Data data)
+    {
+        data.enter((scope contents) { serverReceived ~= cast(const(char)[]) contents; });
+    }
 }
