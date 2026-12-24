@@ -925,8 +925,10 @@ protected:
 	{
 		// For socket transports, preserve the existing vhost+port-aware
 		// formatting (request "Host:" header → vhost, request "port" → port).
+		// The header is unvalidated: if its port is malformed, use the local one.
 		if (auto se = cast(SocketEndpoint) localEndpoint)
-			return formatAddress(protocol, se.address, r.host, r.port);
+			return formatAddress(protocol, se.address, r.host,
+				r.port.ifThrown!ConvException(ushort(0)));
 		// For non-socket transports, just show the URL form.
 		return protocol ~ "://" ~ localEndpoint.toString();
 	}
@@ -981,6 +983,7 @@ protected:
 
 debug (ae_unittest) import ae.net.http.client;
 debug (ae_unittest) import ae.net.http.responseex;
+debug (ae_unittest) import ae.utils.meta.rcclass : rcClass;
 debug(ae_unittest) unittest
 {
 	int[] replies;
@@ -2005,4 +2008,69 @@ debug(ae_unittest) unittest
 	loopWithWatchdog("Timed out upgrading");
 
 	assert(upgraded);
+}
+
+// Send the given blocks of data to a HTTP server, each one after the server
+// has processed the previous one, and return everything received until the
+// server closes the connection.
+debug(ae_unittest) private string testExchange(string[] blocks,
+	void delegate(HttpRequest, HttpServerConnection) handleRequest, Logger log = Logger.init)
+{
+	auto s = new ObservedHttpServer;
+	auto client = new TcpConnection;
+	string received;
+
+	void sendNext()
+	{
+		if (blocks.length && client.state == ConnectionState.connected)
+		{
+			auto block = blocks[0];
+			blocks = blocks[1 .. $];
+			client.send(Data(block.asBytes));
+		}
+	}
+
+	s.log = log;
+	s.handleRequest = handleRequest;
+	s.handleDataRead = &sendNext;
+	auto port = s.listen(0, "127.0.0.1");
+
+	client.handleConnect = &sendNext;
+	client.handleReadData = (Data data) {
+		received ~= cast(const(char)[]) data.unsafeContents;
+	};
+	client.handleDisconnect = (string reason, DisconnectType type) { s.close(); };
+	client.connect("127.0.0.1", port);
+
+	loopWithWatchdog("The server did not close the connection");
+	return received;
+}
+
+debug(ae_unittest) private final class CTestLogger : CLogger
+{
+	string[] lines;
+
+	this() { super("test"); }
+
+	override void log(in char[] str) { lines ~= str.idup; }
+}
+
+// A malformed port in the Host header does not prevent logging the request.
+debug(ae_unittest) unittest
+{
+	foreach (host; ["localhost:", "localhost:port", "localhost:65536"])
+	{
+		auto log = rcClass!CTestLogger();
+		auto received = testExchange(
+			["GET /logged HTTP/1.1\r\nHost: " ~ host ~ "\r\nConnection: close\r\n\r\n"],
+			(HttpRequest request, HttpServerConnection conn) {
+				// Not under onNewRequest, which catches exceptions
+				socketManager.onNextTick({
+					conn.sendResponse((new HttpResponseEx).serveText("ok"));
+				});
+			}, Logger(log));
+		assert(received.endsWith("\r\n\r\nok"), received);
+		assert(log.lines.canFind!(line => line.canFind("://localhost") && line.canFind("/logged")),
+			log.lines.join("\n"));
+	}
 }
