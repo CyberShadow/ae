@@ -919,6 +919,10 @@ protected:
 
     private void decryptLoop()
     {
+        // Buffer all cleartext, and deliver it in a single `super.onReadData`
+        // call after the loop. The `readDataHandler` may unset itself or
+        // disconnect, after which we can neither deliver more data nor use
+        // the SChannel context.
         Data clearText;
         bool gotData = true;
         while (gotData && rIn.length)
@@ -976,17 +980,11 @@ protected:
                         extraLen = b.cbBuffer;
                 advanceRIn(in0.length - extraLen);
 
-                if (clearText.length)
-                {
-                    super.onReadData(clearText);
-                    clearText = Data.init;
-                }
-
                 inPostHandshake = true;
                 stepHandshake();
 
                 if (inPostHandshake)
-                    return;
+                    break;
                 gotData = true;
                 continue;
             }
@@ -1729,4 +1727,44 @@ debug(ae_unittest) unittest
 
     pair.serverTransport.deliver();
     assert(pair.serverReceived == "request");
+}
+
+// Pausing in the read handler must not cause later data in the same read to be
+// delivered without a handler.
+debug(ae_unittest) unittest
+{
+    TestPair pair;
+    pair.connect();
+
+    pair.server.handleReadData = (Data data) {
+        pair.receive(data);
+        pair.server.handleReadData = null;
+    };
+    pair.client.send(Data("first".asBytes));
+    pair.clientTransport.send(Data(TestAdapter.postHandshakeMessage));
+    pair.client.send(Data("second".asBytes));
+    pair.serverTransport.deliver();
+    assert(pair.serverReceived == "firstsecond");
+
+    pair.server.handleReadData = (Data data) { pair.receive(data); };
+    pair.client.send(Data("third".asBytes));
+    pair.serverTransport.deliver();
+    assert(pair.serverReceived == "firstsecondthird");
+}
+
+// Disconnecting in the read handler must end the processing of the same read.
+debug(ae_unittest) unittest
+{
+    TestPair pair;
+    pair.connect();
+
+    pair.server.handleReadData = (Data data) {
+        pair.receive(data);
+        pair.server.disconnect();
+    };
+    pair.client.send(Data("first".asBytes));
+    pair.clientTransport.send(Data(TestAdapter.postHandshakeMessage));
+    pair.serverTransport.deliver();
+    assert(pair.serverReceived == "first");
+    assert(pair.server.state == ConnectionState.disconnected);
 }
