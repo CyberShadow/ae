@@ -924,6 +924,7 @@ protected:
         // disconnect, after which we can neither deliver more data nor use
         // the SChannel context.
         Data clearText;
+        bool peerClosed;
         bool gotData = true;
         while (gotData && rIn.length)
         {
@@ -952,9 +953,8 @@ protected:
             if (s == SEC_I_CONTEXT_EXPIRED)
             {
                 // Peer sent TLS close_notify alert.
-                if (clearText.length) super.onReadData(clearText);
-                disconnect("Connection terminated by remote peer", DisconnectType.graceful);
-                return;
+                peerClosed = true;
+                break;
             }
 
             if (s == SEC_I_RENEGOTIATE)
@@ -1005,6 +1005,10 @@ protected:
 
         if (clearText.length)
             super.onReadData(clearText);
+
+        // The read handler may have already disconnected.
+        if (peerClosed && connectionState == ConnectionState.connected)
+            disconnect("Connection terminated by remote peer", DisconnectType.graceful);
     }
 
     private void encryptAndSend(scope const(ubyte)[] data, int priority)
@@ -1767,4 +1771,33 @@ debug(ae_unittest) unittest
     pair.serverTransport.deliver();
     assert(pair.serverReceived == "first");
     assert(pair.server.state == ConnectionState.disconnected);
+}
+
+// The peer's close_notify can arrive together with data to which the read
+// handler responds by disconnecting.
+debug(ae_unittest) unittest
+{
+    foreach (disconnectInHandler; [false, true])
+    {
+        TestPair pair;
+        pair.connect();
+
+        size_t disconnects;
+        pair.server.handleDisconnect = (string reason, DisconnectType type) {
+            disconnects++;
+            assert(type == (disconnectInHandler ? DisconnectType.requested : DisconnectType.graceful));
+        };
+        pair.server.handleReadData = (Data data) {
+            pair.receive(data);
+            pair.server.handleReadData = null;
+            if (disconnectInHandler)
+                pair.server.disconnect();
+        };
+        pair.client.send(Data("request".asBytes));
+        pair.client.disconnect();
+        pair.serverTransport.deliver();
+        assert(pair.serverReceived == "request");
+        assert(disconnects == 1);
+        assert(pair.server.state == ConnectionState.disconnected);
+    }
 }
