@@ -481,7 +481,6 @@ public:
 	/// Callers which still need it should keep their own copy (e.g. `.dup`).
 	final void sendResponse(HttpResponse response)
 	{
-		requestProcessing = false;
 		if (!response)
 		{
 			debug (HTTP) debugLog("sendResponse(null) - generating dummy response");
@@ -598,6 +597,7 @@ public:
 	final void closeResponse()
 	{
 		firstRequest = false;
+		requestProcessing = false;
 		if (persistent && acceptMore)
 		{
 			// reset for next request
@@ -1739,9 +1739,11 @@ protected:
 }
 
 // HttpServer.close does not drop a request body which is still being received
-// on a connection which already served a request.
+// on a connection which already served a request, whether that one was answered
+// with sendResponse or closeResponse.
 debug(ae_unittest) unittest
 {
+	foreach (streamed; [false, true])
 	foreach (chunked; [false, true])
 	{
 		enum first = "GET /first HTTP/1.1\r\nHost: localhost\r\n\r\n";
@@ -1761,7 +1763,17 @@ debug(ae_unittest) unittest
 			if (request.resource == "/first")
 			{
 				accepted = conn;
-				conn.sendResponse(response.serveText("first"));
+				if (streamed)
+				{
+					Headers headers;
+					headers["Content-Length"] = "5";
+					conn.sendHeaders(headers, HttpStatusCode.OK);
+					auto data = [Data("first".asBytes)];
+					conn.sendData(data);
+					conn.closeResponse();
+				}
+				else
+					conn.sendResponse(response.serveText("first"));
 			}
 			else
 			{
@@ -1799,4 +1811,56 @@ debug(ae_unittest) unittest
 		assert(secondHandled);
 		assert(received.endsWith("\r\n\r\nsecond"), received);
 	}
+}
+
+// A connection becomes idle after closeResponse, so HttpServer.close closes
+// it, but not while a pipelined request is still being handled.
+debug(ae_unittest) unittest
+{
+	enum first = "GET /first HTTP/1.1\r\nHost: localhost\r\n\r\n";
+	enum second = "GET /second HTTP/1.1\r\nHost: localhost\r\n\r\n";
+
+	auto s = new HttpServer;
+	bool closed;
+	string received;
+
+	void answer(HttpServerConnection conn, string text)
+	{
+		Headers headers;
+		headers["Content-Length"] = to!string(text.length);
+		conn.sendHeaders(headers, HttpStatusCode.OK);
+		auto data = [Data(text.asBytes)];
+		conn.sendData(data);
+		conn.closeResponse();
+	}
+
+	s.handleRequest = (HttpRequest request, HttpServerConnection conn) {
+		if (request.resource == "/first")
+			socketManager.onNextTick({ answer(conn, "first"); });
+		else
+		{
+			assert(!conn.idle);
+			socketManager.onNextTick({
+				assert(!conn.idle);
+				answer(conn, "second");
+				assert(conn.idle, "Connection not idle after closeResponse");
+				s.close();
+				assert(!conn.connected, "Idle connection was not closed");
+				closed = true;
+			});
+		}
+	};
+	auto port = s.listen(0, "127.0.0.1");
+
+	auto client = new TcpConnection;
+	client.handleConnect = { client.send(Data((first ~ second).asBytes)); };
+	client.handleReadData = (Data data) {
+		received ~= cast(const(char)[]) data.unsafeContents;
+	};
+	client.connect("127.0.0.1", port);
+
+	loopWithWatchdog("Timed out closing an idle connection");
+
+	assert(closed);
+	assert(received.canFind("\r\n\r\nfirst") && received.endsWith("\r\n\r\nsecond"), received);
 }
