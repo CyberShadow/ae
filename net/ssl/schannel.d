@@ -941,7 +941,7 @@ protected:
                 "SChannel: DecryptMessage on %d bytes -> 0x%x", in0.length, s);
 
             if (s == SEC_E_INCOMPLETE_MESSAGE)
-                return;
+                break;
 
             if (s == SEC_I_CONTEXT_EXPIRED)
             {
@@ -1689,4 +1689,18 @@ debug(ae_unittest) private struct TestPair
     {
         data.enter((scope contents) { serverReceived ~= cast(const(char)[]) contents; });
     }
+}
+
+// Data must be delivered even if it is followed by an incomplete record.
+debug(ae_unittest) unittest
+{
+    TestPair pair;
+    pair.connect();
+
+    pair.client.send(Data("first".asBytes));
+    pair.client.send(Data("second".asBytes));
+    pair.serverTransport.deliver(pair.serverTransport.incoming.length - 1);
+    assert(pair.serverReceived == "first");
+    pair.serverTransport.deliver();
+    assert(pair.serverReceived == "firstsecond");
 }
