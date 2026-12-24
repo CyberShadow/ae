@@ -1214,6 +1214,7 @@ static if (eventLoopMechanism == EventLoopMechanism.iocp)
 	import core.sys.windows.winsock2 : WSAGetLastError, WSAIoctl;
 	import core.sys.windows.ntdef : NTSTATUS;
 	import ae.sys.windows.iocp;
+	import std.typecons : Nullable;
 	private void _wsaSetLastError(int e) nothrow @nogc { WSASetLastError(e); }
 
 
@@ -1444,6 +1445,7 @@ static if (eventLoopMechanism == EventLoopMechanism.iocp)
 				if (j is conn)
 				{
 					retireIocpOps(conn);
+					conn._iocpDgramCompletion.nullify();
 					sockets = sockets[0 .. i] ~ sockets[i + 1 .. sockets.length];
 					// Drop pending-writable entry too
 					import std.algorithm : remove, SwapStrategy;
@@ -1758,21 +1760,8 @@ static if (eventLoopMechanism == EventLoopMechanism.iocp)
 		if (status == ERROR_OPERATION_ABORTED)
 			return;
 
-		if (status == 0)
-		{
-			// Stash the datagram bytes; doReceive will consume them.
-			conn._iocpDgramData = conn._iocpDgramBuf[0 .. bytes];
-		}
-		// On non-zero status: stash stays null; onReadable/doReceive will
-		// call conn.receive() which will surface the error naturally.
-
-		conn.onReadable();
-
-		conn._iocpDgramData = null; // clear stash in case doReceive didn't run
-
-		// Re-arm if still interested.
-		if (conn.socket !is null && conn.notifyRead && !conn._iocpRecvPending)
-			conn._iocpArmRecv();
+		conn._iocpDgramCompletion = IocpDgramCompletion(status, bytes);
+		conn._iocpDeliverDgram();
 	}
 
 	private void iocpOnSendComplete(GenericSocket conn, DWORD bytes, uint status)
@@ -1950,6 +1939,12 @@ static if (eventLoopMechanism == EventLoopMechanism.iocp)
 
 	// ---- SocketMixin: per-socket IOCP state -----------------------------
 
+	private struct IocpDgramCompletion
+	{
+		uint status;
+		DWORD bytes;
+	}
+
 	private mixin template SocketMixin()
 	{
 		// Per-direction IocpOps owned by this socket.
@@ -1969,7 +1964,11 @@ static if (eventLoopMechanism == EventLoopMechanism.iocp)
 		bool _iocpIsDatagram;
 		// 64 KB recv buffer for WSARecvFrom; allocated lazily on first arm.
 		ubyte[] _iocpDgramBuf;
-		// Stash filled by iocpOnRecvFromComplete before calling onReadable().
+		// A completed WSARecvFrom which has not been delivered yet, because
+		// read interest was off when it arrived. No receive is armed until
+		// it has been, as that would overwrite _iocpDgramBuf.
+		Nullable!IocpDgramCompletion _iocpDgramCompletion;
+		// Stash filled by _iocpDeliverDgram before calling onReadable().
 		// Consumed (and cleared) by ConnectionlessSocketConnection.doReceive.
 		ubyte[] _iocpDgramData;
 		// Source-address output for WSARecvFrom — must stay alive until completion.
@@ -2015,12 +2014,13 @@ static if (eventLoopMechanism == EventLoopMechanism.iocp)
 					if (!_iocpAcceptOp.inFlight)
 						_iocpArmAccept();
 				}
-				else if (!_iocpRecvPending)
-					_iocpArmRecv();
+				else
+					_iocpResumeRecv();
 			}
 			// If turned off, the in-flight WSARecv will eventually
 			// complete (with ERROR_OPERATION_ABORTED if socket closed,
-			// or just naturally with bytes — we ignore in onRecvComplete).
+			// or just naturally with bytes — we ignore in onRecvComplete,
+			// and a datagram is held until interest returns).
 		}
 
 		@property final void notifyWrite(bool value)
@@ -2111,6 +2111,43 @@ static if (eventLoopMechanism == EventLoopMechanism.iocp)
 			_iocpRecvPending = false;
 			// Pretend readable so the connection sees the error.
 			socketManager.kickWritable(this); // TODO: kickReadable would be cleaner
+		}
+
+		/// Read interest is on: queue delivery of a held datagram completion
+		/// if there is one, or else arm a receive unless one is pending.
+		final void _iocpResumeRecv()
+		{
+			if (!_iocpDgramCompletion.isNull)
+				onNextTick(socketManager, &_iocpDeliverDgram);
+			else if (!_iocpRecvPending)
+				_iocpArmRecv();
+		}
+
+		/// Deliver a completed WSARecvFrom, unless it was discarded or read
+		/// interest is off, then arm the next one.
+		final void _iocpDeliverDgram()
+		{
+			if (_iocpDgramCompletion.isNull || !notifyRead)
+				return;
+			auto completion = _iocpDgramCompletion.get;
+			_iocpDgramCompletion.nullify();
+
+			if (completion.status == 0)
+			{
+				// Stash the datagram bytes; doReceive will consume them.
+				_iocpDgramData = _iocpDgramBuf[0 .. completion.bytes];
+			}
+			// On non-zero status the stash stays null, so doReceive calls
+			// conn.receive(). The saved status is not reported: recv() fails
+			// with its own error, or returns the next datagram.
+
+			onReadable();
+
+			_iocpDgramData = null; // clear stash in case doReceive didn't run
+
+			// Re-arm if still interested.
+			if (conn !is null && notifyRead)
+				_iocpResumeRecv();
 		}
 
 		/// Post AcceptEx against a pre-created candidate socket so the IOCP
@@ -5981,10 +6018,9 @@ protected:
 				stderr.flush();
 			}
 
-			// Repository streams already verify connected state, a consumer, and
-			// current interest. ConnectionlessSocketConnection remains tolerant
-			// because an IOCP WSARecvFrom may have consumed a datagram when state
-			// or the read handler changes.
+			// Repository event loops dispatch a connection here only while it has
+			// read interest, which implies connected state and a consumer. IOCP
+			// datagrams which complete without it are held until it returns.
 			if (state == ConnectionState.disconnecting)
 			{
 				debug (ASOCKETS) stderr.writefln("\t\t%s: Discarding received data because we are disconnecting", this);
@@ -7405,6 +7441,197 @@ debug(ae_unittest) version (Windows) unittest
 		socketManager.loop();
 		assert(received, "IOCP UDP: handleReadData was never called");
 	}
+}
+
+// Datagrams arriving while reading is paused are delivered after resuming.
+debug(ae_unittest) unittest
+{
+	import core.time : MonoTime, msecs, seconds;
+
+	// The first datagram is the one which completes a pending IOCP receive;
+	// an empty one must be kept too.
+	foreach (packets; [["first", "second"], ["", "second"]])
+	{
+		auto server = new UdpConnection();
+		server.bind("127.0.0.1", 0);
+
+		auto client = new UdpConnection();
+		client.initialize(server.localAddress.addressFamily);
+		client.remoteAddress = server.localAddress;
+
+		string[] received;
+		void delegate(Data) reader = (Data data) {
+			received ~= cast(string)data.toGC.idup;
+			if (received.length == packets.length)
+			{
+				server.disconnect();
+				client.disconnect();
+			}
+		};
+
+		server.handleReadData = (Data) { assert(false, "read while paused"); };
+		server.handleReadData = null;
+		foreach (packet; packets)
+			client.send(Data(packet.asBytes));
+
+		auto deadline = MonoTime.currTime() + 5.seconds;
+		auto resume = new TimerTask((Timer timer, TimerTask task) {
+			static if (eventLoopMechanism == EventLoopMechanism.iocp)
+				if (server._iocpRecvPending)
+				{
+					assert(MonoTime.currTime() < deadline, "pending datagram receive did not complete");
+					timer.add(task, MonoTime.currTime() + 10.msecs);
+					return;
+				}
+
+			server.handleReadData = reader;
+			server.handleReadData = null;
+			// Runs after any delivery queued by the resume above.
+			onNextTick(socketManager, {
+				assert(received.length == 0, "read after pausing again");
+				static if (eventLoopMechanism == EventLoopMechanism.iocp)
+					assert(!server._iocpDgramCompletion.isNull, "no completion was held");
+
+				server.handleReadData = reader;
+				assert(received.length == 0, "resuming delivered data inline");
+				static if (eventLoopMechanism == EventLoopMechanism.iocp)
+					assert(!server._iocpRecvPending, "receive armed over a held datagram");
+			});
+		});
+		mainTimer.add(resume, MonoTime.currTime() + 10.msecs);
+		loopWithWatchdog("datagrams sent during a pause were not delivered");
+		assert(received == packets);
+	}
+}
+
+// Closing discards a held datagram, so a reopened connection does not see it.
+debug(ae_unittest) unittest
+{
+	import core.time : MonoTime, msecs, seconds;
+
+	auto server = new UdpConnection();
+	server.bind("127.0.0.1", 0);
+
+	auto client = new UdpConnection();
+	client.initialize(server.localAddress.addressFamily);
+	client.remoteAddress = server.localAddress;
+
+	string[] received;
+	server.handleReadData = (Data) { assert(false, "read while paused"); };
+	server.handleReadData = null;
+	client.send(Data("stale".asBytes));
+
+	auto deadline = MonoTime.currTime() + 5.seconds;
+	auto reopen = new TimerTask((Timer timer, TimerTask task) {
+		static if (eventLoopMechanism == EventLoopMechanism.iocp)
+			if (server._iocpRecvPending)
+			{
+				assert(MonoTime.currTime() < deadline, "pending datagram receive did not complete");
+				timer.add(task, MonoTime.currTime() + 10.msecs);
+				return;
+			}
+
+		static if (eventLoopMechanism == EventLoopMechanism.iocp)
+			assert(!server._iocpDgramCompletion.isNull, "no completion was held");
+
+		// Resume, then close before the delivery tick runs.
+		server.handleReadData = (Data) { assert(false, "read from a closed connection"); };
+		server.disconnect();
+		server.handleReadData = null;
+		auto port = server.bind("127.0.0.1", 0);
+		// Set only now: with a handler already set, bind posts the IOCP
+		// receive before the socket is bound, which fails.
+		server.handleReadData = (Data data) {
+			received ~= cast(string)data.toGC.idup;
+			server.disconnect();
+			client.disconnect();
+		};
+		client.remoteAddress = new InternetAddress("127.0.0.1", port);
+		client.send(Data("fresh".asBytes));
+	});
+	mainTimer.add(reopen, MonoTime.currTime() + 10.msecs);
+	loopWithWatchdog("the reopened connection received nothing");
+	assert(received == ["fresh"], "received after reopening: " ~ received.to!string);
+}
+
+// A callback which runs a nested event loop can leave a datagram held when
+// it returns. No receive is armed over it.
+debug(ae_unittest) unittest
+{
+	import core.time : MonoTime, msecs, seconds;
+
+	auto server = new UdpConnection();
+	server.bind("127.0.0.1", 0);
+
+	auto client = new UdpConnection();
+	client.initialize(server.localAddress.addressFamily);
+	client.remoteAddress = server.localAddress;
+
+	auto deadline = MonoTime.currTime() + 5.seconds;
+
+	// Calls `then` once the datagram is sent and, on IOCP, received.
+	void whenReceived(void delegate() then)
+	{
+		mainTimer.add(new TimerTask((Timer timer, TimerTask task) {
+			bool waiting = client.writePending;
+			static if (eventLoopMechanism == EventLoopMechanism.iocp)
+				waiting = waiting || server._iocpRecvPending;
+			if (waiting)
+			{
+				assert(MonoTime.currTime() < deadline, "pending datagram receive did not complete");
+				timer.add(task, MonoTime.currTime() + 10.msecs);
+				return;
+			}
+			then();
+		}), MonoTime.currTime() + 10.msecs);
+	}
+
+	string received;
+	void delegate(Data) reader;
+	reader = (Data data) {
+		received ~= cast(string)data.toGC.idup;
+		if (received == "A")
+		{
+			// Arm a receive, pause, and let it complete in a nested loop.
+			server.handleReadData = null;
+			server.handleReadData = reader;
+			server.handleReadData = null;
+			client.send(Data("B".asBytes));
+			whenReceived({});
+			loopWithWatchdog("the nested loop did not complete the receive");
+			assert(received == "A", "read while paused");
+
+			static if (eventLoopMechanism == EventLoopMechanism.iocp)
+			{
+				assert(!server._iocpDgramCompletion.isNull, "no completion was held");
+				// Runs after this callback returns, before the delivery.
+				onNextTick(socketManager, {
+					assert(!server._iocpRecvPending && !server._iocpDgramCompletion.isNull,
+						"a receive was armed over a held datagram");
+				});
+			}
+			server.handleReadData = reader;
+		}
+		else if (received == "AB")
+			client.send(Data("C".asBytes));
+		else
+		{
+			assert(received == "ABC", "received after a nested loop: " ~ received);
+			server.disconnect();
+			client.disconnect();
+		}
+	};
+
+	server.handleReadData = reader;
+	server.handleReadData = null;
+	client.send(Data("A".asBytes));
+	whenReceived({
+		static if (eventLoopMechanism == EventLoopMechanism.iocp)
+			assert(!server._iocpDgramCompletion.isNull, "no completion was held");
+		server.handleReadData = reader;
+	});
+	loopWithWatchdog("datagrams held across a nested loop were not delivered");
+	assert(received == "ABC", "received after a nested loop: " ~ received);
 }
 
 // ***************************************************************************
