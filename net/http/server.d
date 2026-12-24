@@ -364,19 +364,16 @@ protected:
 	{
 		debug (HTTP) debugLog("Request body complete (%d bytes)", bodyData.bytes.length);
 		inBuffer ~= rest;
-		// Unwire the body adapter; accumulate any further data for pipelining
-		conn.handleReadData = &onBodyAccumulate;
 		processRequest(move(bodyData));
-	}
-
-	final void onBodyAccumulate(Data data)
-	{
-		inBuffer ~= data;
 	}
 
 	final void processRequest(DataVec data)
 	{
 		debug (HTTP) debugLog("processRequest (%d bytes)", data.bytes.length);
+		// Stop reading until the response is finished, so that a pipelined
+		// request is not dispatched before this one is answered.
+		// This also unwires the body adapter, if there was one.
+		conn.handleReadData = null;
 		currentRequest.data = move(data);
 		timeoutActive = false;
 		if (timer)
@@ -1608,4 +1605,108 @@ debug(ae_unittest) unittest
 	assert(remaining == baseline, format(
 		"Fixture descriptors after %s responses and an empty TCP send queue: expected %s, got %s",
 		completed, baseline, remaining));
+}
+
+// A request pipelined during an asynchronous response is dispatched only
+// after that response is closed, whether it arrives together with the first
+// request or while the first one is pending.
+debug(ae_unittest) unittest
+{
+	import ae.sys.timing : setTimeout;
+
+	foreach (withBody; [false, true])
+	foreach (sentTogether; [true, false])
+	{
+		auto first = withBody
+			? "POST /first HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\nbody"
+			: "GET /first HTTP/1.1\r\nHost: localhost\r\n\r\n";
+		enum second = "GET /second HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+
+		auto s = new HttpServer;
+		auto client = new TcpConnection;
+		bool firstAnswered, secondAnswered;
+		string received;
+
+		s.handleRequest = (HttpRequest request, HttpServerConnection conn) {
+			if (request.resource == "/first")
+			{
+				if (!sentTogether)
+					client.send(Data(second.asBytes));
+				// Leave time for the second request to arrive.
+				setTimeout({
+					firstAnswered = true;
+					conn.sendResponse((new HttpResponseEx).serveText("first"));
+				}, 20.msecs);
+			}
+			else
+			{
+				assert(request.resource == "/second", request.resource);
+				assert(firstAnswered, "Pipelined request dispatched before the first was answered");
+				secondAnswered = true;
+				conn.sendResponse((new HttpResponseEx).serveText("second"));
+				s.close();
+			}
+		};
+		auto port = s.listen(0, "127.0.0.1");
+
+		client.handleConnect = {
+			client.send(Data((sentTogether ? first ~ second : first).asBytes));
+		};
+		client.handleReadData = (Data data) {
+			received ~= cast(const(char)[]) data.unsafeContents;
+		};
+		client.connect("127.0.0.1", port);
+
+		loopWithWatchdog("Timed out receiving pipelined responses");
+
+		assert(secondAnswered);
+		auto firstPos = received.indexOf("\r\n\r\nfirst");
+		auto secondPos = received.indexOf("\r\n\r\nsecond");
+		assert(firstPos >= 0 && secondPos > firstPos, received);
+	}
+}
+
+// Data which follows a request that is upgraded asynchronously is not parsed
+// as HTTP: it is either in Upgrade.initialData, or can be read from the
+// upgraded connection.
+debug(ae_unittest) unittest
+{
+	import ae.sys.timing : setTimeout;
+
+	enum request = "GET / HTTP/1.1\r\n" ~
+		"Host: localhost\r\n" ~
+		"Connection: Upgrade\r\n" ~
+		"Upgrade: test\r\n" ~
+		"\r\n";
+	enum early = "early\r\n\r\n";
+	enum late = "late\r\n\r\n";
+
+	auto s = new HttpServer;
+	auto client = new TcpConnection;
+	string received;
+
+	s.handleRequest = (HttpRequest request, HttpServerConnection conn) {
+		client.send(Data(late.asBytes));
+		// Leave time for the data to arrive.
+		setTimeout({
+			auto upgrade = conn.upgrade();
+			s.close();
+			received = upgrade.initialData.joinToGC().as!string.idup;
+			assert(received.startsWith(early), received);
+			upgrade.conn.handleReadData = (Data data) {
+				received ~= cast(const(char)[]) data.unsafeContents;
+				if (received.length == early.length + late.length)
+					upgrade.conn.disconnect();
+			};
+		}, 20.msecs);
+	};
+	auto port = s.listen(0, "127.0.0.1");
+
+	client.handleConnect = { client.send(Data((request ~ early).asBytes)); };
+	client.handleReadData = (Data data) {};
+	client.connect("127.0.0.1", port);
+
+	loopWithWatchdog("Timed out upgrading");
+
+	assert(received == early ~ late, received);
 }
