@@ -2302,8 +2302,12 @@ static if (eventLoopMechanism == EventLoopMechanism.iocp)
 	/// FILE_FLAG_OVERLAPPED (e.g. via CreateNamedPipeW + CreateFileW).
 	/// Setting handlers does not invoke other handlers synchronously.
 	/// Read failures, including immediate EOF, are reported from the event loop.
+	/// Data or EOF from a read which completes while no read handler is set
+	/// is delivered after a handler is set again, on a later tick.
 	public class WindowsPipeConnection : IocpParticipant, IConnection
 	{
+		import std.typecons : Nullable;
+
 		// --- State machine ---------------------------------------------------
 
 		private ConnectionState _state = ConnectionState.disconnected;
@@ -2332,6 +2336,7 @@ static if (eventLoopMechanism == EventLoopMechanism.iocp)
 
 		private ubyte[4096] _readBuf;
 		private bool        _readPending;
+		private Nullable!DWORD _completedRead; // Zero represents EOF.
 
 		// --- Callbacks -------------------------------------------------------
 
@@ -2411,9 +2416,7 @@ static if (eventLoopMechanism == EventLoopMechanism.iocp)
 			onNextTick(socketManager, {
 				if (_connectHandler)
 					_connectHandler();
-				if (_readDataHandler && _state == ConnectionState.connected
-					&& !_readPending)
-					_armRead();
+				startReading();
 			});
 		}
 
@@ -2421,10 +2424,20 @@ static if (eventLoopMechanism == EventLoopMechanism.iocp)
 
 		/// Kept for backward compatibility; setting handleReadData now starts
 		/// reading automatically.
+		/// Does nothing unless a read is wanted. Otherwise, queues delivery of
+		/// a held completion if there is one, or else arms a read.
 		final void startReading()
 		{
-			if (_readDataHandler && _state == ConnectionState.connected && !_readPending)
+			if (!_readDataHandler || _state != ConnectionState.connected || _readPending)
+				return;
+			if (_completedRead.isNull)
 				_armRead();
+			else
+				onNextTick(socketManager, {
+					// The connection may have been closed and reopened since.
+					if (!_completedRead.isNull)
+						_deliverReadAndArm();
+				});
 		}
 
 		// --- IConnection -----------------------------------------------------
@@ -2479,8 +2492,7 @@ static if (eventLoopMechanism == EventLoopMechanism.iocp)
 		@property override void handleReadData(ReadDataHandler value)
 		{
 			_readDataHandler = value;
-			if (value && _state == ConnectionState.connected && !_readPending)
-				_armRead();
+			startReading();
 		}
 
 		@property override void handleDisconnect(DisconnectHandler value)
@@ -2515,18 +2527,19 @@ static if (eventLoopMechanism == EventLoopMechanism.iocp)
 				if (status == ERROR_BROKEN_PIPE || status == ERROR_HANDLE_EOF
 					|| status == ERROR_PIPE_NOT_CONNECTED || (status == 0 && bytes == 0))
 				{
-					_doClose("EOF", DisconnectType.graceful);
+					_completedRead = 0;
+					_deliverReadAndArm();
 					return;
 				}
 				if (status != 0)
 				{
+					// Errors are reported even while paused. No saved data
+					// can be overtaken, as no read is armed while one is held.
 					_doClose("ReadFile failed", DisconnectType.error);
 					return;
 				}
-				if (_readDataHandler)
-					_readDataHandler(Data(_readBuf[0 .. bytes].idup));
-				if (_readDataHandler && _state == ConnectionState.connected && !_readPending)
-					_armRead();
+				_completedRead = bytes;
+				_deliverReadAndArm();
 			}
 			else if (op is &_writeOp)
 			{
@@ -2557,6 +2570,24 @@ static if (eventLoopMechanism == EventLoopMechanism.iocp)
 		override void iocpUserPost(DWORD bytes) {}
 
 		// --- Internals -------------------------------------------------------
+
+		/// Deliver the held completion, unless it cannot be consumed now.
+		/// Called only when one is held: by the read completion handler,
+		/// and by the tick which startReading() queues.
+		private void _deliverReadAndArm()
+		{
+			if (!_readDataHandler || _state != ConnectionState.connected)
+				return;
+			auto bytes = _completedRead.get;
+			_completedRead.nullify();
+			if (!bytes)
+			{
+				_doClose("EOF", DisconnectType.graceful);
+				return;
+			}
+			_readDataHandler(Data(_readBuf[0 .. bytes].idup));
+			startReading();
+		}
 
 		private void _armRead()
 		{
@@ -2640,6 +2671,7 @@ static if (eventLoopMechanism == EventLoopMechanism.iocp)
 			// don't call it a second time (matches Connection semantics).
 			bool callHandler = _state != ConnectionState.disconnecting;
 			_state = ConnectionState.disconnected;
+			_completedRead.nullify();
 			_discardQueues();
 
 			socketManager.retireIocpOps(this);
@@ -3177,7 +3209,7 @@ static if (eventLoopMechanism == EventLoopMechanism.iocp)
 
 	debug(ae_unittest) unittest
 	{
-		// Named-pipe pair helper used by all three subtests below.
+		// Named-pipe pair helper used by the subtests below.
 		import std.utf    : toUTF16z;
 		import std.format : format;
 
@@ -3311,6 +3343,440 @@ static if (eventLoopMechanism == EventLoopMechanism.iocp)
 				"mid-send disconnect did not flush data: got `" ~ received ~ "`");
 			assert(senderDone,   "sender never disconnected");
 			assert(receiverDone, "receiver never disconnected");
+		}
+
+		// A pending read can complete while its consumer is paused.
+		{
+			import core.time : MonoTime, msecs, seconds;
+
+			HANDLE cli;
+			auto srv = makePipePair(cli);
+			auto sender = new WindowsPipeConnection(cli);
+			auto receiver = new WindowsPipeConnection(srv);
+			string received;
+
+			receiver.handleReadData = (Data) { assert(false, "read while paused"); };
+			assert(receiver._readPending);
+			receiver.handleReadData = null;
+			sender.send(Data(cast(immutable ubyte[])"held"));
+
+			auto deadline = MonoTime.currTime() + 5.seconds;
+			auto resume = new TimerTask((Timer timer, TimerTask task) {
+				if (receiver._readPending)
+				{
+					assert(MonoTime.currTime() < deadline, "pending pipe read did not complete");
+					timer.add(task, MonoTime.currTime() + 10.msecs);
+					return;
+				}
+
+				assert(!receiver._completedRead.isNull, "no data was held");
+				receiver.handleReadData = (Data data) {
+					received ~= cast(string)data.unsafeContents.idup;
+				};
+				assert(received.length == 0, "resuming the pipe delivered data inline");
+				sender.handleBufferFlushed = () { sender.disconnect("done"); };
+				sender.send(Data(cast(immutable ubyte[])"tail"));
+			});
+			mainTimer.add(resume, MonoTime.currTime() + 10.msecs);
+			loopWithWatchdog("pipe data held across a pause was not delivered");
+			assert(received == "heldtail", "read across a pause: got `" ~ received ~ "`");
+		}
+
+		// A paused consumer must also observe EOF only after resuming.
+		{
+			import core.time : MonoTime, msecs, seconds;
+
+			HANDLE cli;
+			auto srv = makePipePair(cli);
+			auto receiver = new WindowsPipeConnection(srv);
+			bool disconnected;
+
+			receiver.handleReadData = (Data) { assert(false, "unexpected pipe data"); };
+			receiver.handleDisconnect = (string reason, DisconnectType type) {
+				assert(reason == "EOF" && type == DisconnectType.graceful);
+				disconnected = true;
+			};
+			assert(receiver._readPending);
+			receiver.handleReadData = null;
+			assert(CloseHandle(cli));
+
+			auto deadline = MonoTime.currTime() + 5.seconds;
+			auto resume = new TimerTask((Timer timer, TimerTask task) {
+				assert(!disconnected, "EOF was delivered while the pipe was paused");
+				if (receiver._readPending)
+				{
+					assert(MonoTime.currTime() < deadline, "pending EOF did not complete");
+					timer.add(task, MonoTime.currTime() + 10.msecs);
+					return;
+				}
+
+				assert(!receiver._completedRead.isNull && receiver._completedRead.get == 0, "no EOF was held");
+				receiver.handleReadData = (Data) { assert(false, "unexpected pipe data after resume"); };
+				assert(!disconnected, "resuming the pipe delivered EOF inline");
+			});
+			mainTimer.add(resume, MonoTime.currTime() + 10.msecs);
+			loopWithWatchdog("pipe EOF held across a pause was not delivered");
+			assert(disconnected, "resumed pipe never delivered EOF");
+		}
+
+		// Pausing again before the delivery tick keeps the data, and
+		// resuming repeatedly delivers it exactly once.
+		{
+			import core.time : MonoTime, msecs, seconds;
+
+			HANDLE cli;
+			auto srv = makePipePair(cli);
+			auto sender = new WindowsPipeConnection(cli);
+			auto receiver = new WindowsPipeConnection(srv);
+			string received;
+
+			receiver.handleReadData = (Data) { assert(false, "read while paused"); };
+			receiver.handleReadData = null;
+			sender.send(Data(cast(immutable ubyte[])"held"));
+
+			auto deadline = MonoTime.currTime() + 5.seconds;
+			auto resume = new TimerTask((Timer timer, TimerTask task) {
+				if (receiver._readPending)
+				{
+					assert(MonoTime.currTime() < deadline, "pending pipe read did not complete");
+					timer.add(task, MonoTime.currTime() + 10.msecs);
+					return;
+				}
+
+				assert(!receiver._completedRead.isNull, "no data was held");
+				receiver.handleReadData = (Data) { assert(false, "read after pausing again"); };
+				receiver.handleReadData = null;
+				// Runs after the tick queued by the resume above.
+				onNextTick(socketManager, {
+					assert(!receiver._completedRead.isNull, "pausing again lost the held data");
+					void delegate(Data) reader = (Data data) {
+						received ~= cast(string)data.unsafeContents.idup;
+					};
+					foreach (i; 0 .. 3)
+					{
+						receiver.handleReadData = null;
+						receiver.handleReadData = reader;
+					}
+					assert(received.length == 0, "resuming the pipe delivered data inline");
+					sender.handleBufferFlushed = () { sender.disconnect("done"); };
+					sender.send(Data(cast(immutable ubyte[])"tail"));
+				});
+			});
+			mainTimer.add(resume, MonoTime.currTime() + 10.msecs);
+			loopWithWatchdog("pipe data held across two pauses was not delivered");
+			assert(received == "heldtail", "read across two pauses: got `" ~ received ~ "`");
+		}
+
+		// Disconnecting discards held data, with or without a queued delivery.
+		foreach (resumeFirst; [false, true])
+		{
+			import core.time : MonoTime, msecs, seconds;
+
+			HANDLE cli;
+			auto srv = makePipePair(cli);
+			auto sender = new WindowsPipeConnection(cli);
+			auto receiver = new WindowsPipeConnection(srv);
+			int disconnects;
+
+			receiver.handleReadData = (Data) { assert(false, "read while paused"); };
+			receiver.handleDisconnect = (string, DisconnectType) { disconnects++; };
+			receiver.handleReadData = null;
+			sender.send(Data(cast(immutable ubyte[])"held"));
+
+			auto deadline = MonoTime.currTime() + 5.seconds;
+			auto close = new TimerTask((Timer timer, TimerTask task) {
+				if (receiver._readPending)
+				{
+					assert(MonoTime.currTime() < deadline, "pending pipe read did not complete");
+					timer.add(task, MonoTime.currTime() + 10.msecs);
+					return;
+				}
+
+				assert(!receiver._completedRead.isNull, "no data was held");
+				if (resumeFirst)
+					receiver.handleReadData = (Data) { assert(false, "read after disconnect"); };
+				receiver.disconnect();
+				assert(receiver._completedRead.isNull, "disconnect kept the held data");
+				receiver.handleReadData = (Data) { assert(false, "read after disconnect"); };
+				sender.disconnect();
+			});
+			mainTimer.add(close, MonoTime.currTime() + 10.msecs);
+			loopWithWatchdog("loop did not exit after disconnecting a pipe with held data");
+			assert(disconnects == 1);
+			assert(receiver.state == ConnectionState.disconnected);
+		}
+
+		// A resume tick which outlives its connection does nothing to the
+		// reopened one.
+		{
+			import core.time : MonoTime, msecs, seconds;
+
+			auto name = format(`\\.\pipe\ae-iocp-wpc-reopen-%s`, GetCurrentProcessId());
+			HANDLE makeServer()
+			{
+				auto srv = CreateNamedPipeW(name.toUTF16z,
+					PIPE_ACCESS_DUPLEX_ | FILE_FLAG_OVERLAPPED_,
+					PIPE_TYPE_BYTE_ | PIPE_READMODE_BYTE_ | PIPE_WAIT_
+						| PIPE_REJECT_REMOTE_CLIENTS,
+					PIPE_UNLIMITED_INSTANCES_, 65536, 65536, 0, null);
+				assert(srv != INVALID_HANDLE_VALUE, "CreateNamedPipeW failed");
+				return srv;
+			}
+
+			auto firstServer = makeServer();
+			auto receiver = new WindowsPipeConnection();
+			receiver.connect(name);
+			auto sender = new WindowsPipeConnection(firstServer);
+			bool reopened;
+			string received;
+
+			receiver.handleReadData = (Data) { assert(false, "read while paused"); };
+			assert(receiver._readPending);
+			receiver.handleReadData = null;
+			sender.send(Data(cast(immutable ubyte[])"old"));
+
+			auto deadline = MonoTime.currTime() + 5.seconds;
+			auto reopen = new TimerTask((Timer timer, TimerTask task) {
+				if (receiver._readPending)
+				{
+					assert(MonoTime.currTime() < deadline, "pending pipe read did not complete");
+					timer.add(task, MonoTime.currTime() + 10.msecs);
+					return;
+				}
+
+				assert(!receiver._completedRead.isNull, "no data was held");
+				// Queues a tick, which runs before the new connect callback.
+				receiver.handleReadData = (Data) { assert(false, "read from a closed connection"); };
+				receiver.disconnect();
+				sender.disconnect();
+
+				auto secondServer = makeServer();
+				WindowsPipeConnection secondSender;
+				receiver.handleReadData = (Data data) {
+					received ~= cast(string)data.unsafeContents.idup;
+					receiver.disconnect();
+					secondSender.disconnect();
+				};
+				receiver.handleConnect = {
+					assert(!receiver._readPending, "the stale tick armed a read");
+					reopened = true;
+					secondSender.send(Data(cast(immutable ubyte[])"new"));
+				};
+				receiver.connect(name);
+				secondSender = new WindowsPipeConnection(secondServer);
+			});
+			mainTimer.add(reopen, MonoTime.currTime() + 10.msecs);
+			loopWithWatchdog("the reopened pipe received nothing");
+			assert(reopened, "the pipe was not reopened");
+			assert(received == "new", "received after reopening: got `" ~ received ~ "`");
+		}
+
+		// A peer closing while a disconnecting pipe is still flushing
+		// does not strand the connection.
+		{
+			import core.time : MonoTime, msecs;
+
+			HANDLE cli;
+			auto srv = makePipePair(cli);
+			auto connection = new WindowsPipeConnection(srv);
+			int disconnects;
+
+			connection.handleReadData = (Data) { assert(false, "unexpected pipe data"); };
+			connection.handleDisconnect = (string, DisconnectType type) {
+				assert(type == DisconnectType.requested);
+				disconnects++;
+			};
+			// Larger than the pipe buffer, and the peer never reads.
+			connection.send(Data(new ubyte[1024 * 1024]));
+			connection.disconnect();
+
+			auto closePeer = new TimerTask((Timer timer, TimerTask task) {
+				assert(connection._writePending, "the pipe write is not in flight");
+				assert(connection.state == ConnectionState.disconnecting);
+				assert(CloseHandle(cli));
+			});
+			mainTimer.add(closePeer, MonoTime.currTime() + 10.msecs);
+			loopWithWatchdog("disconnecting pipe did not close after its peer did");
+			assert(connection.state == ConnectionState.disconnected);
+			assert(disconnects == 1);
+		}
+
+		// EOF read while disconnecting leaves the pending write to finish.
+		// A closing peer fails the write too, so post the EOF completion here.
+		{
+			import core.time : MonoTime, msecs, seconds;
+
+			HANDLE cli;
+			auto srv = makePipePair(cli);
+			auto connection = new WindowsPipeConnection(srv);
+			auto peer = new WindowsPipeConnection(cli);
+			int disconnects;
+			size_t received;
+
+			connection.handleDisconnect = (string, DisconnectType type) {
+				assert(type == DisconnectType.requested);
+				disconnects++;
+			};
+			// Larger than the pipe buffer, so it pends until the peer reads.
+			connection.send(Data(new ubyte[1024 * 1024]));
+			connection.disconnect();
+			// Runs after the tick which starts the write.
+			onNextTick(socketManager, {
+				assert(connection.state == ConnectionState.disconnecting);
+				assert(connection._writePending && !connection._readPending);
+				// Cannot arm a read while disconnecting.
+				connection.handleReadData = (Data) { assert(false, "read while disconnecting"); };
+				connection._readPending = true;
+				socketManager.retainIocpOp(&connection._readOp, connection);
+				socketManager.postSyntheticIocpCompletion(&connection._readOp, connection, ERROR_BROKEN_PIPE);
+			});
+
+			auto deadline = MonoTime.currTime() + 5.seconds;
+			auto drain = new TimerTask((Timer timer, TimerTask task) {
+				if (connection._readPending)
+				{
+					assert(MonoTime.currTime() < deadline, "the EOF completion was not processed");
+					timer.add(task, MonoTime.currTime() + 10.msecs);
+					return;
+				}
+
+				assert(connection.state == ConnectionState.disconnecting, "EOF closed a disconnecting pipe");
+				assert(connection._writePending, "the pipe write is not in flight");
+				peer.handleReadData = (Data data) { received += data.length; };
+			});
+			mainTimer.add(drain, MonoTime.currTime() + 10.msecs);
+			loopWithWatchdog("disconnecting pipe did not close after its write finished");
+			assert(connection.state == ConnectionState.disconnected);
+			assert(disconnects == 1);
+			assert(received == 1024 * 1024);
+		}
+
+		// A callback which runs a nested event loop can leave data held when
+		// it returns. No read is armed over it.
+		{
+			import core.time : MonoTime, msecs, seconds;
+
+			HANDLE cli;
+			auto srv = makePipePair(cli);
+			auto sender = new WindowsPipeConnection(cli);
+			auto receiver = new WindowsPipeConnection(srv);
+			auto deadline = MonoTime.currTime() + 5.seconds;
+
+			// Calls `then` once the outstanding read has completed.
+			void whenRead(void delegate() then)
+			{
+				mainTimer.add(new TimerTask((Timer timer, TimerTask task) {
+					if (receiver._readPending)
+					{
+						assert(MonoTime.currTime() < deadline, "pending pipe read did not complete");
+						timer.add(task, MonoTime.currTime() + 10.msecs);
+						return;
+					}
+					then();
+				}), MonoTime.currTime() + 10.msecs);
+			}
+
+			string received;
+			void delegate(Data) reader;
+			reader = (Data data) {
+				received ~= cast(string)data.unsafeContents.idup;
+				if (received == "A")
+				{
+					// Arm a read, pause, and let it complete in a nested loop.
+					receiver.handleReadData = null;
+					receiver.handleReadData = reader;
+					assert(receiver._readPending);
+					receiver.handleReadData = null;
+					sender.send(Data(cast(immutable ubyte[])"B"));
+					whenRead({});
+					loopWithWatchdog("the nested loop did not complete the read");
+					assert(!receiver._completedRead.isNull && received == "A", "no data was held");
+
+					// Runs after this callback returns, before the delivery.
+					onNextTick(socketManager, {
+						assert(!receiver._readPending && !receiver._completedRead.isNull,
+							"a read was armed over held data");
+					});
+					receiver.handleReadData = reader;
+				}
+				else if (received == "AB")
+					sender.send(Data(cast(immutable ubyte[])"C"));
+				else
+				{
+					assert(received == "ABC", "read after a nested loop: got `" ~ received ~ "`");
+					receiver.disconnect();
+					sender.disconnect();
+				}
+			};
+
+			receiver.handleReadData = reader;
+			receiver.handleReadData = null;
+			sender.send(Data(cast(immutable ubyte[])"A"));
+			whenRead({
+				assert(!receiver._completedRead.isNull, "no data was held");
+				receiver.handleReadData = reader;
+			});
+			loopWithWatchdog("data held across a nested loop was not delivered");
+			assert(received == "ABC", "read after a nested loop: got `" ~ received ~ "`");
+		}
+
+		// Data or EOF held by the time the connect callback returns is also
+		// delivered on a later tick.
+		foreach (eof; [false, true])
+		{
+			import core.time : MonoTime, msecs, seconds;
+
+			auto name = format(`\\.\pipe\ae-iocp-wpc-connect-%s-%s`, GetCurrentProcessId(), eof);
+			auto srv = CreateNamedPipeW(name.toUTF16z,
+				PIPE_ACCESS_DUPLEX_ | FILE_FLAG_OVERLAPPED_,
+				PIPE_TYPE_BYTE_ | PIPE_READMODE_BYTE_ | PIPE_WAIT_
+					| PIPE_REJECT_REMOTE_CLIENTS,
+				PIPE_UNLIMITED_INSTANCES_, 65536, 65536, 0, null);
+			assert(srv != INVALID_HANDLE_VALUE, "CreateNamedPipeW failed");
+			auto receiver = new WindowsPipeConnection();
+			WindowsPipeConnection sender;
+			string[] events;
+			bool queuedTickRan;
+
+			void delegate(Data) reader = (Data data) {
+				events ~= cast(string)data.unsafeContents.idup;
+				receiver.disconnect("done");
+				sender.disconnect();
+			};
+			receiver.handleDisconnect = (string reason, DisconnectType) {
+				events ~= reason;
+			};
+			receiver.handleConnect = {
+				receiver.handleReadData = reader;
+				assert(receiver._readPending);
+				receiver.handleReadData = null;
+				if (eof)
+					sender.disconnect();
+				else
+					sender.send(Data(cast(immutable ubyte[])"held"));
+
+				auto deadline = MonoTime.currTime() + 5.seconds;
+				mainTimer.add(new TimerTask((Timer timer, TimerTask task) {
+					if (receiver._readPending)
+					{
+						assert(MonoTime.currTime() < deadline, "pending pipe read did not complete");
+						timer.add(task, MonoTime.currTime() + 10.msecs);
+					}
+				}), MonoTime.currTime() + 10.msecs);
+				loopWithWatchdog("the nested loop did not complete the read");
+				assert(!receiver._completedRead.isNull && events.length == 0, "nothing was held");
+
+				onNextTick(socketManager, {
+					assert(events.length == 0, "delivered ahead of an earlier queued tick");
+					queuedTickRan = true;
+				});
+				receiver.handleReadData = reader;
+			};
+			receiver.connect(name);
+			sender = new WindowsPipeConnection(srv);
+			loopWithWatchdog("the item held in the connect callback was not delivered");
+			assert(queuedTickRan);
+			assert(events == (eof ? ["EOF"] : ["held", "done"]), "unexpected events: " ~ events.to!string);
 		}
 	}
 
