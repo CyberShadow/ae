@@ -207,6 +207,24 @@ public:
 
 	void delegate(HttpRequest request) handleRequest; /// Callback to handle a fully received request.
 
+	/// Called when the connection is disconnected, by either side,
+	/// including while a request is still being handled.
+	/// `connected` is false by then, and the response must be abandoned:
+	/// do not send anything, or call `closeResponse`.
+	///
+	/// Nothing is read while a request is being handled, so a peer which
+	/// goes away in the meantime is noticed only when sending to it fails.
+	/// A handler which may not send anything for a long time needs its own
+	/// timeout.
+	///
+	/// This belongs to the connection, not to the request: it stays set
+	/// across requests on a persistent connection, so a handler which sets
+	/// it should clear or replace it when done. It is also called when
+	/// `closeResponse` itself closes the connection (e.g. a non-persistent
+	/// one). It is not called after `upgrade`, which hands the connection
+	/// over.
+	void delegate(string reason, DisconnectType type) handleDisconnect;
+
 protected:
 	string protocol;
 	DataVec inBuffer;
@@ -231,7 +249,7 @@ protected:
 
 		this.conn = c;
 		conn.handleReadData = &onNewRequest;
-		conn.handleDisconnect = &onDisconnect;
+		conn.handleDisconnect = &onConnectionDisconnect;
 
 		timeoutActive = true;
 	}
@@ -339,12 +357,20 @@ protected:
 		connected = false;
 	}
 
+	private final void onConnectionDisconnect(string reason, DisconnectType type)
+	{
+		onDisconnect(reason, type);
+		// Only now have the subclasses finished their own bookkeeping.
+		if (handleDisconnect)
+			handleDisconnect(reason, type);
+	}
+
 	/// Set up a body framing adapter and feed it any data already
 	/// buffered after the headers.
 	final void setupBodyDecoder(BodyFramingAdapter decoder)
 	{
 		decoder.handleReadData = &onBodyData;
-		decoder.handleDisconnect = &onDisconnect;
+		decoder.handleDisconnect = &onConnectionDisconnect;
 		decoder.handleFinished = &onBodyFinished;
 		bodyData = DataVec.init;
 		// Feed any body data already buffered after the headers.
@@ -1863,4 +1889,120 @@ debug(ae_unittest) unittest
 
 	assert(closed);
 	assert(received.canFind("\r\n\r\nfirst") && received.endsWith("\r\n\r\nsecond"), received);
+}
+
+// handleDisconnect reports a peer which goes away during a streamed response,
+// also when the producer is waiting for handleBufferFlushed.
+debug(ae_unittest) unittest
+{
+	foreach (withBody; [false, true])
+	{
+		auto s = new HttpServer;
+		auto client = new TcpConnection;
+		bool disconnected;
+
+		s.handleRequest = (HttpRequest request, HttpServerConnection conn) {
+			void sendBlock()
+			{
+				assert(!disconnected, "Asked for more data after handleDisconnect");
+				auto block = Data(new ubyte[64 * 1024]);
+				conn.sendData(block.asSlice);
+			}
+
+			conn.handleDisconnect = (string reason, DisconnectType type) {
+				assert(type == DisconnectType.error, reason);
+				assert(!conn.connected);
+				assert(!disconnected, "handleDisconnect called twice");
+				disconnected = true;
+				s.close();
+			};
+			conn.conn.handleBufferFlushed = &sendBlock;
+
+			Headers headers;
+			headers["Content-Length"] = to!string(long.max);
+			conn.sendHeaders(headers, HttpStatusCode.OK);
+			sendBlock();
+		};
+		auto port = s.listen(0, "127.0.0.1");
+
+		client.handleConnect = {
+			client.send(Data((withBody
+				? "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\nbody"
+				: "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").asBytes));
+		};
+		client.handleReadData = (Data data) { client.disconnect(); };
+		client.connect("127.0.0.1", port);
+
+		loopWithWatchdog("handleDisconnect was not called");
+
+		assert(disconnected);
+	}
+}
+
+// handleDisconnect also reports server-side disconnects, after the
+// connection has been removed from HttpServer.connections. This includes
+// requests with a body, whose disconnects pass through the body decoder.
+debug(ae_unittest) unittest
+{
+	foreach (withBody; [false, true])
+	{
+		auto s = new HttpServer;
+		bool disconnected;
+
+		s.handleRequest = (HttpRequest request, HttpServerConnection conn) {
+			conn.handleDisconnect = (string reason, DisconnectType type) {
+				assert(reason == "Test disconnect" && type == DisconnectType.requested, reason);
+				assert(s.connections.iterator.walkLength == 0);
+				disconnected = true;
+			};
+			assert(s.connections.iterator.walkLength == 1);
+			conn.conn.disconnect("Test disconnect");
+			assert(disconnected, "handleDisconnect was not called");
+			s.close();
+		};
+		auto port = s.listen(0, "127.0.0.1");
+
+		auto client = new TcpConnection;
+		client.handleConnect = {
+			client.send(Data((withBody
+				? "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\nbody"
+				: "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").asBytes));
+		};
+		client.handleReadData = (Data data) {};
+		client.connect("127.0.0.1", port);
+
+		loopWithWatchdog("Timed out disconnecting");
+
+		assert(disconnected);
+	}
+}
+
+// handleDisconnect is not called once the connection has been handed over by
+// upgrade.
+debug(ae_unittest) unittest
+{
+	auto s = new HttpServer;
+	bool upgraded;
+
+	s.handleRequest = (HttpRequest request, HttpServerConnection conn) {
+		conn.handleDisconnect = (string reason, DisconnectType type) {
+			assert(false, "handleDisconnect called after upgrade: " ~ reason);
+		};
+		auto upgrade = conn.upgrade();
+		upgrade.conn.disconnect();
+		upgraded = true;
+		s.close();
+	};
+	auto port = s.listen(0, "127.0.0.1");
+
+	auto client = new TcpConnection;
+	client.handleConnect = {
+		client.send(Data("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n".asBytes));
+	};
+	client.handleReadData = (Data data) {};
+	client.connect("127.0.0.1", port);
+
+	loopWithWatchdog("Timed out upgrading");
+
+	assert(upgraded);
 }
