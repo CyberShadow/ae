@@ -534,6 +534,7 @@ class SChannelAdapter : SSLAdapter
     private CtxtHandle hCtxt;
     private bool ctxtCreated;
     private bool ctxtComplete;
+    private bool inPostHandshake;   // a post-handshake message is being processed
     private SecPkgContext_StreamSizes streamSizes;
     private string targetName;      // for InitializeSecurityContextW pszTargetName
     private wstring targetNameW;    // UTF-16 form, NUL-terminated
@@ -583,10 +584,10 @@ class SChannelAdapter : SSLAdapter
 
         try
         {
-            if (connectionState == ConnectionState.connecting)
+            if (connectionState == ConnectionState.connecting || inPostHandshake)
             {
                 stepHandshake();
-                if (connectionState != ConnectionState.connected)
+                if (connectionState != ConnectionState.connected || inPostHandshake)
                     return;
             }
             decryptLoop();
@@ -851,6 +852,7 @@ protected:
     {
         bool firstTime = !ctxtComplete;
         ctxtComplete = true;
+        inPostHandshake = false;
         connectionState = ConnectionState.connected;
 
         if (firstTime)
@@ -980,10 +982,10 @@ protected:
                     clearText = Data.init;
                 }
 
-                connectionState = ConnectionState.connecting;
+                inPostHandshake = true;
                 stepHandshake();
 
-                if (connectionState != ConnectionState.connected)
+                if (inPostHandshake)
                     return;
                 gotData = true;
                 continue;
@@ -1102,6 +1104,7 @@ protected:
             FreeCredentialsHandle(&hCreds);
             credsAcquired = false;
         }
+        inPostHandshake = false;
         rIn          = null;
         targetName   = null;
         targetNameW  = null;
@@ -1605,7 +1608,7 @@ debug(ae_unittest) private final class TestAdapter : SChannelAdapter
 {
     static immutable ubyte[] postHandshakeMessage = [0x16, 0x03, 0x03, 0x00, 0x02, 0x18, 0x00];
 
-    private bool inPostHandshake;
+    private bool inTestMessage;
 
     this(SChannelContext context, IConnection next) { super(context, next); }
 
@@ -1617,7 +1620,7 @@ protected:
             return SEC_I_CONTEXT_EXPIRED;
         if (input[0] != postHandshakeMessage[0])
             return super.decryptMessage(desc);
-        inPostHandshake = true;
+        inTestMessage = true;
         desc.pBuffers[1].BufferType = SECBUFFER_EXTRA;
         desc.pBuffers[1].cbBuffer = desc.pBuffers[0].cbBuffer;
         return SEC_I_RENEGOTIATE;
@@ -1625,14 +1628,14 @@ protected:
 
     override void stepHandshake()
     {
-        if (!inPostHandshake)
+        if (!inTestMessage)
             return super.stepHandshake();
         assert(ctxtCreated, "Re-entering the handshake after disconnecting");
         if (rIn.length < postHandshakeMessage.length)
             return;
         assert(rIn[0 .. postHandshakeMessage.length] == postHandshakeMessage);
         advanceRIn(postHandshakeMessage.length);
-        inPostHandshake = false;
+        inTestMessage = false;
         handshakeComplete();
     }
 }
@@ -1703,4 +1706,27 @@ debug(ae_unittest) unittest
     assert(pair.serverReceived == "first");
     pair.serverTransport.deliver();
     assert(pair.serverReceived == "firstsecond");
+}
+
+// The connection must remain usable while a post-handshake message is incomplete.
+debug(ae_unittest) unittest
+{
+    TestPair pair;
+    pair.connect();
+
+    string clientReceived;
+    pair.client.handleReadData = (Data data) {
+        data.enter((scope contents) { clientReceived ~= cast(const(char)[]) contents; });
+    };
+
+    pair.clientTransport.send(Data(TestAdapter.postHandshakeMessage));
+    pair.client.send(Data("request".asBytes));
+    pair.serverTransport.deliver(1);
+    assert(pair.server.state == ConnectionState.connected);
+    pair.server.send(Data("response".asBytes));
+    pair.clientTransport.deliver();
+    assert(clientReceived == "response");
+
+    pair.serverTransport.deliver();
+    assert(pair.serverReceived == "request");
 }
