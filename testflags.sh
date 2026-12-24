@@ -111,8 +111,29 @@ function check() {
 				dmd -color=on -i -o- -I.. -de "${flags[@]}" all.d)" \
 		   "$name" "$name" "$name"
 }
+
+# Free memory, in KiB: the system's, or what our cgroup or any of its ancestors
+# still allows, if less.
+free_ram=$(awk '/MemFree/ { print $2 }' /proc/meminfo)
+# Find our cgroup by PID. The path in /proc/self/cgroup is relative to the cgroup
+# namespace, which in a container may not match what is mounted at /sys/fs/cgroup.
+cgroup=$(grep -rlsx --include=cgroup.procs "$$" /sys/fs/cgroup | head -n 1 || true)
+while cgroup=${cgroup%/*} ; [[ $cgroup == /sys/fs/cgroup* ]] ; do
+	# The root cgroup, and ones without the memory controller, have no memory.max.
+	[[ -f $cgroup/memory.max ]] || continue
+	read -r max < "$cgroup"/memory.max
+	[[ $max != max ]] || continue
+	current=$(grep -xE '[0-9]+' "$cgroup"/memory.current)
+	# Page cache which the kernel reclaims before OOM-killing is not usage.
+	inactive_file=$(grep '^inactive_file ' "$cgroup"/memory.stat)
+	free=$(( (max - current + ${inactive_file#* }) / 1024 ))
+	if (( free_ram > free )) ; then free_ram=$free ; fi
+done
+
 nproc=$(nproc)
-limit_ram=$(awk '/MemFree/ { printf "%d\n", $2/(2*1024*1024) }' /proc/meminfo)
+# Allow 2 GiB per dmd process. The largest peak RSS seen with dmd 2.114.0 was
+# 1.6 GiB (all flags except -preview=fastdfa); single flags take up to 1.45 GiB.
+limit_ram=$(( free_ram / (2*1024*1024) ))
 if (( nproc > limit_ram )) ; then nproc=$limit_ram ; fi
 if (( nproc < 1 )) ; then nproc=1 ; fi
 check_all | ( xargs -n 1 -d '\n' -P "$nproc" sh -c || true )
