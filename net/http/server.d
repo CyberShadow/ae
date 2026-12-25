@@ -264,6 +264,7 @@ protected:
 
 	final void onNewRequest(Data data)
 	{
+		HttpRequest request; // null until the headers are parsed
 		try
 		{
 			inBuffer ~= data;
@@ -291,7 +292,7 @@ protected:
 					debugLog("> %s: %s", name, value);
 			}
 
-			currentRequest = new HttpRequest;
+			currentRequest = request = new HttpRequest;
 			currentRequest.protocol = protocol;
 			currentRequest.parseRequestLine(reqLine);
 			currentRequest.headers = headers;
@@ -335,6 +336,11 @@ protected:
 			// The request could not be parsed.
 			// (processRequest takes care of exceptions from the handler.)
 			debug (HTTP) debugLog("Exception onNewRequest: %s", e);
+			// Do not answer according to the previous request.
+			currentRequest = request;
+			// We don't know where this request ends,
+			// so what follows can't be interpreted as another one.
+			persistent = false;
 			sendErrorResponse(e);
 		}
 	}
@@ -1041,7 +1047,7 @@ debug(ae_unittest) unittest
 	httpPost("http://127.0.0.1:" ~ to!string(port) ~ "/?" ~ encodeUrlParameters(["a":"2"]), UrlParameters(["b":"3"]), (string s) { assert(s=="5"); }, null);
 	socketManager.loop();
 
-	// Test pipelining, protocol errors
+	// Test pipelining
 	replies = null;
 	closeAfter = 2;
 	port = s.listen(0, "127.0.0.1");
@@ -1053,10 +1059,6 @@ Content-length: 8
 Content-type: application/x-www-form-urlencoded
 
 b=654321" ~
-"GET /derp HTTP/1.1
-Content-length: potato
-
-" ~
 "GET /?a=1234567 HTTP/1.1
 Content-length: 9
 Content-type: application/x-www-form-urlencoded
@@ -2231,5 +2233,28 @@ debug(ae_unittest) unittest
 				assert(false, "Malformed request was handled");
 			});
 			assert(!received.length, received);
+		}
+}
+
+// The connection is closed after a malformed request, and the data after its
+// headers is not interpreted as another request.
+debug (NO_CATCH) {} else
+debug(ae_unittest) unittest
+{
+	enum first = "GET /first HTTP/1.1\r\nHost: localhost\r\n\r\n";
+	enum second = "GET /second HTTP/1.1\r\nHost: localhost\r\n\r\n";
+	foreach (malformed; [
+		"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: x\r\n\r\n",
+		"MALFORMED-REQUEST-LINE\r\n\r\n",
+	])
+		foreach (blocks; [[malformed ~ second], [first, malformed ~ second], [first ~ malformed ~ second]])
+		{
+			auto answered = blocks[0].startsWith(first) ? 1 : 0;
+			auto received = testExchange(blocks, (HttpRequest request, HttpServerConnection conn) {
+				assert(request.resource == "/first", request.resource);
+				conn.sendResponse((new HttpResponseEx).serveText("first"));
+			});
+			assert(received.count(" 500 Internal Server Error\r\n") == 1, received);
+			assert(received.count(" 200 OK\r\n") == answered, received);
 		}
 }
