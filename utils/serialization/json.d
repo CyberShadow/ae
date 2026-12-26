@@ -3082,3 +3082,83 @@ debug(ae_unittest) unittest
 	auto json = toJson!(JsonOptions.init, options)(S());
 	assert(json == `{"s":"","a":null}`, json);
 }
+
+debug(ae_unittest) unittest
+{
+	import ae.utils.json : compatJsonParse = jsonParse;
+	import ae.utils.serialization.json_lexer : tokenize, TokenToEventConverter;
+	import ae.utils.serialization.json_streaming : StreamingJsonParser;
+	import ae.utils.serialization.store : SerializedObject;
+	import std.format : format;
+
+	static void checkBits(double value, string path)
+	{
+		union DoubleBits
+		{
+			double value;
+			ulong bits;
+		}
+
+		enum expected = 0x3f530164840e171aUL;
+		DoubleBits actual;
+		actual.value = value;
+		assert(actual.bits == expected,
+			format("%s: expected %016x, got %016x", path, expected, actual.bits));
+	}
+
+	// Supply runtime text so these checks exercise the runtime conversion.
+	immutable text = "0.00116".idup;
+	checkBits(jsonParse!double(text), "serialization.jsonParse");
+	checkBits(compatJsonParse!double(text), "utils.jsonParse");
+
+	double lexed;
+	auto converter = TokenToEventConverter(tokenize(text));
+	converter.read(deserializer(&lexed));
+	checkBits(lexed, "token replay");
+
+	double streamed;
+	auto parser = new StreamingJsonParser!(immutable char);
+	parser.start(deserializer(&streamed));
+	parser.feed(text[0 .. 4]);
+	parser.feed(text[4 .. $]);
+	parser.endInput();
+	assert(parser.done);
+	checkBits(streamed, "streaming parser");
+
+	auto stored = jsonParse!(SerializedObject!())(text);
+	checkBits(stored.deserializeTo!double, "SerializedObject");
+
+	auto map = jsonParse!(int[double])(`{"0.00116":1}`);
+	assert(map.length == 1);
+	checkBits(map.keys[0], "associative array key");
+}
+
+debug(ae_unittest) unittest
+{
+	foreach (index, text; ["0.42", "0.7", "0.715", "42.00005"])
+	{
+		immutable double[4] expected = [0.42, 0.7, 0.715, 42.00005];
+		double actual = jsonParse!double(text);
+		assert(actual is expected[index], text);
+	}
+}
+
+debug(ae_unittest) unittest
+{
+	import std.meta : AliasSeq;
+
+	static foreach (text; AliasSeq!("0.00116"w, "0.00116"d))
+	{{
+		double actual = jsonParse!double(text.idup);
+		assert(actual is 0.00116);
+	}}
+}
+
+debug(ae_unittest) unittest
+{
+	import ae.utils.json : compatJsonParse = jsonParse;
+
+	enum double direct = jsonParse!double("1.5");
+	enum double compat = compatJsonParse!double("1.5");
+	static assert(direct is 1.5 && compat is 1.5);
+}

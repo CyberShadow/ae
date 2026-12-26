@@ -436,7 +436,15 @@ package T retainText(T, S)(S text) if (isProtocolText!S)
 	static if (isSomeString!T && !is(T == enum))
 		return view.mapNull!(s => to!T(s));
 	else
+	{
+		static if (isFloatingPoint!T && !is(T == enum))
+		{
+			import ae.utils.text.jsonnumber : jsonNumberError, parseJsonFloat;
+			if (jsonNumberError(view) is null)
+				return parseJsonFloat!T(view);
+		}
 		return to!T(view);
+	}
 }
 
 /// True if V is a numeric protocol value.
@@ -1106,9 +1114,8 @@ debug(ae_unittest) package struct NumberSpelling
 }
 
 /// Asserts that `parseFloat(value)`, which deserializes a native `double`
-/// event into a `float`, converts through the event's text. Narrowing
-/// conversions take the text path, so they throw or overflow exactly as
-/// `to!float` does for that text (which depends on the Phobos version).
+/// event into a `float`, produces the same result or conversion exception
+/// as converting the event's text.
 debug(ae_unittest) package void testNarrowingFollowsText(alias parseFloat)(double value)
 {
 	import std.exception : assertThrown, collectException;
