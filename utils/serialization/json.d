@@ -171,41 +171,9 @@ package(ae) void enforceJsonStringChar(C)(C c)
 
 package(ae) void enforceJsonNumber(C)(const(C)[] number)
 {
-	import std.ascii : isDigit;
-
-	size_t pos;
-
-	void consumeDigits()
-	{
-		auto start = pos;
-		while (pos < number.length && isDigit(number[pos]))
-			pos++;
-		enforce(pos > start, "Expected a digit in JSON number");
-	}
-
-	if (pos < number.length && number[pos] == '-')
-		pos++;
-
-	if (pos < number.length && number[pos] == '0')
-		pos++;
-	else
-		consumeDigits();
-
-	if (pos < number.length && number[pos] == '.')
-	{
-		pos++;
-		consumeDigits();
-	}
-
-	if (pos < number.length && (number[pos] == 'e' || number[pos] == 'E'))
-	{
-		pos++;
-		if (pos < number.length && (number[pos] == '+' || number[pos] == '-'))
-			pos++;
-		consumeDigits();
-	}
-
-	enforce(pos == number.length, "Invalid JSON number");
+	import ae.utils.text.jsonnumber : jsonNumberError;
+	auto error = jsonNumberError(number);
+	enforce(error is null, error);
 }
 
 /// Lazily decodes the body of a JSON string, starting after its opening quote.
