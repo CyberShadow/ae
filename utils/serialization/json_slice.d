@@ -38,7 +38,8 @@
  * their $(D JsonSlice) counterparts.
  *
  * Allocation is limited to string getters that decode escapes, copy, or
- * transcode, other conversions performed by $(D std.conv.to), and exceptions.
+ * transcode, long floating-point tokens, one-time numeric locale
+ * initialization, conversions performed by $(D std.conv.to), and exceptions.
  *
  * Navigation checks traversed value starts, colons, separators, and skipped
  * scalar syntax and delimiters. It checks key termination and validates the
@@ -147,7 +148,7 @@ if (is(Unqual!C == char) || is(Unqual!C == wchar) || is(Unqual!C == dchar))
 	}
 
 	/// Converts a scalar to a boolean, number, or string of the requested type.
-	/// Numeric conversions use std.conv.to on the spelling. String targets
+	/// Numeric conversions parse the spelling. String targets
 	/// require a JSON string and a conversion supported by std.conv.to.
 	/// Unescaped input is borrowed when the slice converts implicitly to T.
 	/// Escape decoding, transcoding, and qualifier changes that require copying
@@ -169,7 +170,13 @@ if (is(Unqual!C == char) || is(Unqual!C == wchar) || is(Unqual!C == dchar))
 		else
 		{
 			requireKind(JsonKind.number);
-			return to!T(raw);
+			static if (isFloatingPoint!T)
+			{
+				import ae.utils.text.jsonnumber : parseJsonFloat;
+				return parseJsonFloat!T(raw);
+			}
+			else
+				return to!T(raw);
 		}
 	}
 
@@ -569,7 +576,13 @@ if (is(Unqual!C == char) || is(Unqual!C == wchar) || is(Unqual!C == dchar))
 			else
 			{
 				requireKind(JsonKind.number);
-				return to!T(raw);
+				static if (isFloatingPoint!T)
+				{
+					import ae.utils.text.jsonnumber : parseJsonFloat;
+					return parseJsonFloat!T(raw);
+				}
+				else
+					return to!T(raw);
 			}
 		}
 
@@ -2015,4 +2028,35 @@ debug(ae_unittest) unittest
 			assert(seen == 4);
 			assert(GC.stats().allocatedInCurrentThread == before);
 		}}
+}
+
+debug(ae_unittest) unittest
+{
+	import std.meta : AliasSeq;
+
+	static foreach (text; AliasSeq!("0.00116", "0.00116"w, "0.00116"d))
+	{{
+		alias C = typeof(text[0]);
+		immutable input = text.idup;
+		double view = JsonSlice!C(input).get!double;
+		auto reader = JsonSliceReader!C(input);
+		double streamed = reader.root.get!double;
+		assert(view is 0.00116);
+		assert(streamed is 0.00116);
+	}}
+
+	static double readSlice(string text) @safe pure
+	{
+		return JsonSlice!(immutable char)(text).get!double;
+	}
+
+	static double readSliceReader(string text) @safe pure
+	{
+		auto reader = JsonSliceReader!(immutable char)(text);
+		return reader.root.get!double;
+	}
+
+	enum double view = readSlice("1.5");
+	enum double streamed = readSliceReader("1.5");
+	static assert(view is 1.5 && streamed is 1.5);
 }
